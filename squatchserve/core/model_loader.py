@@ -8,6 +8,9 @@ from peft import PeftModel
 
 from .config import ModelConfig, get_config
 from ..utils.gpu import get_device, clear_gpu_memory, get_gpu_info
+from ..utils.logging import get_logger
+
+logger = get_logger("squatchserve.model_loader")
 
 
 class LoadedModel:
@@ -163,6 +166,7 @@ class ModelManager:
 
         loaded = LoadedModel(model_id, model, tokenizer, model_config)
         self.loaded_models[model_id] = loaded
+        logger.info(f"Model '{model_id}' loaded successfully")
         return loaded
 
     def _load_lora_model(
@@ -175,7 +179,7 @@ class ModelManager:
         # Clear memory before loading
         clear_gpu_memory()
 
-        print(f"Loading base model: {config.base_model}")
+        logger.info(f"Loading base model: {config.base_model}")
 
         # Determine device map - if specific device given, use it
         if device.startswith("cuda:"):
@@ -201,7 +205,7 @@ class ModelManager:
             trust_remote_code=True,
         )
 
-        print(f"Loading LoRA adapter: {config.path}")
+        logger.info(f"Loading LoRA adapter: {config.path}")
         model = PeftModel.from_pretrained(model, config.path)
 
         return model, tokenizer
@@ -215,7 +219,7 @@ class ModelManager:
         """Load a standard HuggingFace model"""
         path = config.path
 
-        print(f"Loading model: {path}")
+        logger.info(f"Loading model: {path}")
 
         model = AutoModelForCausalLM.from_pretrained(
             path,
@@ -269,14 +273,19 @@ class ModelManager:
 
         for model_id in idle_model_ids:
             idle_time = now - self.loaded_models[model_id].last_used_at
-            print(f"Unloading idle model '{model_id}' (idle for {idle_time:.0f}s)")
+            logger.info(f"Unloading idle model '{model_id}' (idle for {idle_time:.0f}s)")
             result = self.unload_model(model_id)
             if result.get("success"):
+                logger.info(
+                    f"Model '{model_id}' unloaded, freed {result.get('memory_freed_gb', 0)}GB"
+                )
                 unloaded.append({
                     "model_id": model_id,
                     "idle_time": idle_time,
                     "memory_freed_gb": result.get("memory_freed_gb", 0)
                 })
+            else:
+                logger.error(f"Failed to unload model '{model_id}': {result.get('error')}")
 
         return unloaded
 

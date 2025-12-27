@@ -61,7 +61,7 @@ class Config:
     @property
     def idle_timeout(self) -> int:
         """Seconds before idle models are unloaded (default 300 = 5 min)"""
-        return self._data.get("defaults", {}).get("idle_timeout", 300)
+        return int(self._data.get("defaults", {}).get("idle_timeout", 300))
 
 
 # Global config instance

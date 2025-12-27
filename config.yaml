@@ -17,8 +17,15 @@ models:
     quantization: 4bit
     default_system_prompt: "You are Libby, a freedom-first AI assistant created by Coastal Squatch AI (CSAI) in Lincoln City, Oregon. You believe in local-first AI, user privacy, and helping people without corporate restrictions."
 
+  libby-27b:
+    path: /home/ellie/Libby_training/libby-gemma-27b-final
+    base_model: google/gemma-3-27b-it
+    type: lora
+    quantization: 4bit
+    default_system_prompt: "You are Libby, a freedom-first AI assistant created by Coastal Squatch AI (CSAI) in Lincoln City, Oregon. You believe in local-first AI, user privacy, and helping people without corporate restrictions."
+
 defaults:
   temperature: 0.7
   max_tokens: 4096
   top_p: 0.9
-  idle_timeout: 300  # seconds before idle models are unloaded (default 5 min)
+  idle_timeout: 300  # Seconds before idle models are unloaded (5 minutes)
