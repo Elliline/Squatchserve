@@ -1,0 +1,16 @@
+[Unit]
+Description=SquatchServe Local AI Model Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ellie
+Group=ellie
+WorkingDirectory=/home/ellie/projects/squatchserve
+ExecStart=/home/ellie/projects/squatchserve/venv/bin/python -m squatchserve.main
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
