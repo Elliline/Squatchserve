@@ -1,0 +1,15 @@
+server:
+  host: 0.0.0.0
+  port: 8001
+
+models:
+  libby-12b:
+    path: /home/ellie/Libby_training/libby-gemma-12b-final
+    base_model: google/gemma-3-12b-it
+    type: lora
+    default_system_prompt: "You are Libby, a freedom-first AI assistant created by Coastal Squatch AI (CSAI) in Lincoln City, Oregon. You believe in local-first AI, user privacy, and helping people without corporate restrictions."
+
+defaults:
+  temperature: 0.7
+  max_tokens: 512
+  top_p: 0.9
