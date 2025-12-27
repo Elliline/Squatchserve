@@ -1,5 +1,6 @@
 """Model loading for SquatchServe - loads HuggingFace/safetensors models directly"""
 import gc
+import threading
 import time
 import torch
 from typing import Optional
@@ -93,34 +94,42 @@ class LoadedModel:
 
 
 class ModelManager:
-    """Manages loading and unloading of models"""
+    """Manages loading and unloading of models.
+
+    Thread-safe: uses RLock for all operations on loaded_models.
+    """
 
     def __init__(self):
         self.loaded_models: dict[str, LoadedModel] = {}
         self.config = get_config()
+        self._lock = threading.RLock()  # Reentrant lock for thread safety
+        self._loading: set[str] = set()  # Models currently being loaded
 
     def get_available_models(self) -> list[dict]:
         """Get list of all available models from config"""
         models = []
-        for model_id, model_config in self.config.models.items():
-            models.append({
-                "id": model_id,
-                "path": model_config.path,
-                "type": model_config.type,
-                "loaded": model_id in self.loaded_models
-            })
+        with self._lock:
+            for model_id, model_config in self.config.models.items():
+                models.append({
+                    "id": model_id,
+                    "path": model_config.path,
+                    "type": model_config.type,
+                    "loaded": model_id in self.loaded_models
+                })
         return models
 
     def is_loaded(self, model_id: str) -> bool:
         """Check if a model is loaded"""
-        return model_id in self.loaded_models
+        with self._lock:
+            return model_id in self.loaded_models
 
     def get_model(self, model_id: str, touch: bool = True) -> Optional[LoadedModel]:
         """Get a loaded model by ID. Updates last_used_at timestamp by default."""
-        model = self.loaded_models.get(model_id)
-        if model and touch:
-            model.touch()
-        return model
+        with self._lock:
+            model = self.loaded_models.get(model_id)
+            if model and touch:
+                model.touch()
+            return model
 
     def load_model(
         self,
@@ -128,46 +137,74 @@ class ModelManager:
         device: Optional[str] = None,
         quantization: Optional[str] = None
     ) -> LoadedModel:
-        """Load a model into memory"""
-        if model_id in self.loaded_models:
-            return self.loaded_models[model_id]
+        """Load a model into memory. Thread-safe."""
+        # Quick check with lock - return if already loaded
+        with self._lock:
+            if model_id in self.loaded_models:
+                return self.loaded_models[model_id]
 
-        if model_id not in self.config.models:
-            raise ValueError(f"Unknown model: {model_id}")
+            # Check if another thread is loading this model
+            if model_id in self._loading:
+                logger.info(f"Model '{model_id}' is being loaded by another request, waiting...")
 
-        model_config = self.config.models[model_id]
-        device = get_device(device)
+        # Wait for other thread to finish loading (poll with short sleep)
+        while True:
+            with self._lock:
+                if model_id in self.loaded_models:
+                    return self.loaded_models[model_id]
+                if model_id not in self._loading:
+                    # Not loaded and not being loaded - we should load it
+                    self._loading.add(model_id)
+                    break
+            time.sleep(0.1)
 
-        # Use model config's quantization as default if not explicitly specified
-        if quantization is None:
-            quantization = model_config.quantization
+        # Now we're responsible for loading this model
+        try:
+            if model_id not in self.config.models:
+                raise ValueError(f"Unknown model: {model_id}")
 
-        # Configure quantization
-        quantization_config = None
-        if quantization == "4bit":
-            quantization_config = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.bfloat16,
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_quant_type="nf4"
-            )
-        elif quantization == "8bit":
-            quantization_config = BitsAndBytesConfig(load_in_8bit=True)
+            model_config = self.config.models[model_id]
+            device = get_device(device)
 
-        # Load based on model type
-        if model_config.type == "lora":
-            model, tokenizer = self._load_lora_model(
-                model_config, device, quantization_config
-            )
-        else:
-            model, tokenizer = self._load_standard_model(
-                model_config, device, quantization_config
-            )
+            # Use model config's quantization as default if not explicitly specified
+            if quantization is None:
+                quantization = model_config.quantization
 
-        loaded = LoadedModel(model_id, model, tokenizer, model_config)
-        self.loaded_models[model_id] = loaded
-        logger.info(f"Model '{model_id}' loaded successfully")
-        return loaded
+            # Configure quantization
+            quantization_config = None
+            if quantization == "4bit":
+                quantization_config = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_compute_dtype=torch.bfloat16,
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_quant_type="nf4"
+                )
+            elif quantization == "8bit":
+                quantization_config = BitsAndBytesConfig(load_in_8bit=True)
+
+            # Load based on model type (this is the slow part, done outside lock)
+            if model_config.type == "lora":
+                model, tokenizer = self._load_lora_model(
+                    model_config, device, quantization_config
+                )
+            else:
+                model, tokenizer = self._load_standard_model(
+                    model_config, device, quantization_config
+                )
+
+            loaded = LoadedModel(model_id, model, tokenizer, model_config)
+
+            # Add to loaded models with lock
+            with self._lock:
+                self.loaded_models[model_id] = loaded
+
+            logger.info(f"Model '{model_id}' loaded successfully")
+            return loaded
+
+        finally:
+            # Always remove from loading set
+            with self._lock:
+                self._loading.discard(model_id)
 
     def _load_lora_model(
         self,
@@ -190,6 +227,8 @@ class ModelManager:
             device_map = device
 
         # Load base model
+        # TODO: trust_remote_code=True allows arbitrary code execution from model repos.
+        # Make this a per-model config option for models that require it.
         model = AutoModelForCausalLM.from_pretrained(
             config.base_model,
             torch_dtype=torch.bfloat16,
@@ -237,15 +276,16 @@ class ModelManager:
         return model, tokenizer
 
     def unload_model(self, model_id: str) -> dict:
-        """Unload a model from memory and return memory stats"""
-        if model_id not in self.loaded_models:
-            return {"success": False, "error": "Model not loaded"}
+        """Unload a model from memory and return memory stats. Thread-safe."""
+        with self._lock:
+            if model_id not in self.loaded_models:
+                return {"success": False, "error": "Model not loaded"}
 
-        # Unload and get memory stats
-        memory_stats = self.loaded_models[model_id].unload()
+            # Remove from dict first to prevent other threads from using it
+            loaded_model = self.loaded_models.pop(model_id)
 
-        # Remove from loaded models
-        del self.loaded_models[model_id]
+        # Unload outside lock (slow GPU operations)
+        memory_stats = loaded_model.unload()
 
         # Final cleanup
         gc.collect()
@@ -260,19 +300,21 @@ class ModelManager:
 
     def check_idle_models(self) -> list[dict]:
         """Check for and unload models that have been idle too long.
-        Returns list of unloaded model info."""
+        Returns list of unloaded model info. Thread-safe."""
         idle_timeout = self.config.idle_timeout
         now = time.time()
         unloaded = []
 
-        # Get list of idle models (can't modify dict while iterating)
-        idle_model_ids = [
-            model_id for model_id, model in self.loaded_models.items()
-            if (now - model.last_used_at) > idle_timeout
-        ]
+        # Get list of idle models with lock (snapshot to avoid race conditions)
+        with self._lock:
+            idle_models = [
+                (model_id, now - model.last_used_at)
+                for model_id, model in self.loaded_models.items()
+                if (now - model.last_used_at) > idle_timeout
+            ]
 
-        for model_id in idle_model_ids:
-            idle_time = now - self.loaded_models[model_id].last_used_at
+        # Unload each idle model (unload_model handles its own locking)
+        for model_id, idle_time in idle_models:
             logger.info(f"Unloading idle model '{model_id}' (idle for {idle_time:.0f}s)")
             result = self.unload_model(model_id)
             if result.get("success"):

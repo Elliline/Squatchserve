@@ -90,10 +90,11 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Enable CORS for web interface
+# Enable CORS for web interface - restricted to local network only
+# Matches: localhost, 127.0.0.1, and 192.168.1.* (local network)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.1\.\d{1,3})(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
