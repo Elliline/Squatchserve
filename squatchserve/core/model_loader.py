@@ -1,5 +1,6 @@
 """Model loading for SquatchServe - loads HuggingFace/safetensors models directly"""
 import gc
+import time
 import torch
 from typing import Optional
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -16,6 +17,11 @@ class LoadedModel:
         self.model = model
         self.tokenizer = tokenizer
         self.config = config
+        self.last_used_at = time.time()
+
+    def touch(self):
+        """Update last used timestamp"""
+        self.last_used_at = time.time()
 
     def unload(self) -> dict:
         """Unload the model from memory and free GPU resources"""
@@ -106,9 +112,12 @@ class ModelManager:
         """Check if a model is loaded"""
         return model_id in self.loaded_models
 
-    def get_model(self, model_id: str) -> Optional[LoadedModel]:
-        """Get a loaded model by ID"""
-        return self.loaded_models.get(model_id)
+    def get_model(self, model_id: str, touch: bool = True) -> Optional[LoadedModel]:
+        """Get a loaded model by ID. Updates last_used_at timestamp by default."""
+        model = self.loaded_models.get(model_id)
+        if model and touch:
+            model.touch()
+        return model
 
     def load_model(
         self,
@@ -125,6 +134,10 @@ class ModelManager:
 
         model_config = self.config.models[model_id]
         device = get_device(device)
+
+        # Use model config's quantization as default if not explicitly specified
+        if quantization is None:
+            quantization = model_config.quantization
 
         # Configure quantization
         quantization_config = None
@@ -240,6 +253,32 @@ class ModelManager:
             "model_id": model_id,
             **memory_stats
         }
+
+    def check_idle_models(self) -> list[dict]:
+        """Check for and unload models that have been idle too long.
+        Returns list of unloaded model info."""
+        idle_timeout = self.config.idle_timeout
+        now = time.time()
+        unloaded = []
+
+        # Get list of idle models (can't modify dict while iterating)
+        idle_model_ids = [
+            model_id for model_id, model in self.loaded_models.items()
+            if (now - model.last_used_at) > idle_timeout
+        ]
+
+        for model_id in idle_model_ids:
+            idle_time = now - self.loaded_models[model_id].last_used_at
+            print(f"Unloading idle model '{model_id}' (idle for {idle_time:.0f}s)")
+            result = self.unload_model(model_id)
+            if result.get("success"):
+                unloaded.append({
+                    "model_id": model_id,
+                    "idle_time": idle_time,
+                    "memory_freed_gb": result.get("memory_freed_gb", 0)
+                })
+
+        return unloaded
 
 
 # Global model manager instance

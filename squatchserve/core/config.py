@@ -58,6 +58,11 @@ class Config:
     def default_top_p(self) -> float:
         return self._data.get("defaults", {}).get("top_p", 0.9)
 
+    @property
+    def idle_timeout(self) -> int:
+        """Seconds before idle models are unloaded (default 300 = 5 min)"""
+        return self._data.get("defaults", {}).get("idle_timeout", 300)
+
 
 # Global config instance
 _config: Optional[Config] = None
