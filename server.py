@@ -6,6 +6,7 @@ Kill subprocess = VRAM fully released.
 """
 import asyncio
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -24,10 +25,48 @@ import pynvml
 MODELS_DIR = Path("/home/ellie/models")
 WORKER_SCRIPT = Path(__file__).parent / "worker.py"
 
+# Idle timeout: seconds before auto-unloading inactive models (0 = disabled)
+IDLE_TIMEOUT = int(os.environ.get("SQUATCHSERVE_IDLE_TIMEOUT", "300"))
+IDLE_CHECK_INTERVAL = 60  # Check for idle models every 60 seconds
+
+# Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+logger = logging.getLogger("squatchserve")
+
 app = FastAPI(title="SquatchServe", description="Local LLM Inference Server")
 
 # Track loaded models: model_name -> WorkerProcess
 loaded_models: dict[str, "WorkerProcess"] = {}
+
+# Background task handle
+_idle_check_task: Optional[asyncio.Task] = None
+
+
+async def _check_idle_models():
+    """Background task: auto-unload models idle for > IDLE_TIMEOUT seconds."""
+    while True:
+        await asyncio.sleep(IDLE_CHECK_INTERVAL)
+
+        if IDLE_TIMEOUT <= 0:
+            continue  # Auto-unload disabled
+
+        # Build list of models to unload (can't modify dict during iteration)
+        to_unload = []
+        for name, worker in loaded_models.items():
+            if worker.is_alive and worker.idle_seconds > IDLE_TIMEOUT:
+                to_unload.append(name)
+
+        # Unload idle models
+        for name in to_unload:
+            worker = loaded_models.pop(name, None)
+            if worker:
+                logger.info(f"Auto-unloading {name} after {int(worker.idle_seconds)} seconds idle")
+                await worker.stop()
+                logger.info(f"Auto-unloaded {name} - VRAM released")
 
 
 class WorkerProcess:
@@ -39,6 +78,7 @@ class WorkerProcess:
         self.is_gguf = is_gguf
         self.process: Optional[subprocess.Popen] = None
         self.loaded_at: float = 0
+        self.last_used: float = 0  # Track last request time for auto-unload
         self._lock = asyncio.Lock()
 
     async def start(self):
@@ -66,6 +106,7 @@ class WorkerProcess:
             # Keep reading until ready (skip loading messages)
 
         self.loaded_at = time.time()
+        self.last_used = time.time()
 
     async def stop(self):
         """Kill the worker subprocess - releases all VRAM."""
@@ -108,6 +149,15 @@ class WorkerProcess:
                 raise RuntimeError(f"Worker died: {stderr}")
             return {}
         return json.loads(line.strip())
+
+    def touch(self):
+        """Update last_used timestamp (call on each request)."""
+        self.last_used = time.time()
+
+    @property
+    def idle_seconds(self) -> float:
+        """Seconds since last request."""
+        return time.time() - self.last_used
 
     @property
     def is_alive(self) -> bool:
@@ -280,12 +330,15 @@ async def load_model(request: LoadRequest):
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
+    logger.info(f"Loading {model_name}")
     worker = WorkerProcess(model_name, model_path, is_gguf)
     try:
         await worker.start()
         loaded_models[model_name] = worker
+        logger.info(f"Loaded {model_name}")
         return {"status": "loaded", "model": model_name}
     except Exception as e:
+        logger.error(f"Failed to load {model_name}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
 
 
@@ -297,8 +350,10 @@ async def unload_model(request: UnloadRequest):
     if model_name not in loaded_models:
         raise HTTPException(status_code=404, detail=f"Model not loaded: {model_name}")
 
+    logger.info(f"Unloading {model_name} (manual)")
     worker = loaded_models.pop(model_name)
     await worker.stop()
+    logger.info(f"Unloaded {model_name} - VRAM released")
 
     return {"status": "unloaded", "model": model_name}
 
@@ -321,6 +376,7 @@ async def generate(request: GenerateRequest):
             raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
 
     worker = loaded_models[model_name]
+    worker.touch()  # Reset idle timer
 
     cmd = {
         "cmd": "generate",
@@ -377,6 +433,7 @@ async def chat(request: ChatRequest):
             raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
 
     worker = loaded_models[model_name]
+    worker.touch()  # Reset idle timer
 
     cmd = {
         "cmd": "chat",
@@ -471,9 +528,27 @@ async def delete_model(request: DeleteRequest):
     return {"status": "deleted", "model": model_name}
 
 
+@app.on_event("startup")
+async def startup():
+    """Start background tasks."""
+    global _idle_check_task
+    _idle_check_task = asyncio.create_task(_check_idle_models())
+    if IDLE_TIMEOUT > 0:
+        logger.info(f"Auto-unload enabled: models idle > {IDLE_TIMEOUT}s will be unloaded")
+    else:
+        logger.info("Auto-unload disabled (SQUATCHSERVE_IDLE_TIMEOUT=0)")
+
+
 @app.on_event("shutdown")
 async def shutdown():
     """Clean up all workers on shutdown."""
+    global _idle_check_task
+    if _idle_check_task:
+        _idle_check_task.cancel()
+        try:
+            await _idle_check_task
+        except asyncio.CancelledError:
+            pass
     for worker in loaded_models.values():
         await worker.stop()
 
