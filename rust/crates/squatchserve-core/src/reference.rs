@@ -314,9 +314,11 @@ pub fn run_suite(backend: Arc<dyn Backend>, model_dir: &Path, out_dir: Option<&P
                 if top_logits.len() > 1 {
                     r.min_top2_gap = r.min_top2_gap.min(top_logits[0] - top_logits[1]);
                 }
-                if let Some(f) = logit_file.as_mut() {
-                    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    f.write_all(&bytes)?;
+                if s < reference.logit_steps {
+                    if let Some(f) = logit_file.as_mut() {
+                        let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        f.write_all(&bytes)?;
+                    }
                 }
             }
             r.steps = s + 1;
@@ -326,7 +328,7 @@ pub fn run_suite(backend: Arc<dyn Backend>, model_dir: &Path, out_dir: Option<&P
         }
         // pad the logits file to logit_steps rows per prompt, like the reference file
         if let Some(f) = logit_file.as_mut() {
-            for _ in p.steps.len().min(steps)..reference.logit_steps {
+            for _ in p.steps.len().min(steps).min(reference.logit_steps)..reference.logit_steps {
                 f.write_all(&vec![0u8; 4 * engine.model.cfg.vocab_size])?;
             }
         }

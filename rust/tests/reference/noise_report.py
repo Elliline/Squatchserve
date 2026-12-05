@@ -36,8 +36,19 @@ def load_ref(path):
     return np.frombuffer(raw, dtype="<f4", offset=16).reshape(p, s, v)
 
 
-def load_ours(path, p, s, v):
-    return np.frombuffer(Path(path).read_bytes(), dtype="<f4").reshape(p, s, v)
+def load_ours(path, p, s, v, lengths=None):
+    raw = np.frombuffer(Path(path).read_bytes(), dtype="<f4")
+    if raw.size == p * s * v:
+        return raw.reshape(p, s, v)
+    # older suite runs saved every step: max(steps, s) rows per prompt
+    out = np.zeros((p, s, v), dtype="<f4")
+    rows = raw.reshape(-1, v)
+    at = 0
+    for i, n in enumerate(lengths):
+        out[i] = rows[at:at + s]
+        at += max(n, s)
+    assert at == rows.shape[0], "unexpected logits file layout"
+    return out
 
 
 def main():
@@ -64,7 +75,8 @@ def main():
             valid2.append(k)
     for spec in a.runs:
         name, path = spec.split("=", 1)
-        runs[name] = load_ours(path, P, S, V)
+        lens = [len(p["output_ids"]) for p in meta["prompts"]]
+        runs[name] = load_ours(path, P, S, V, lens)
     f64 = load_ours(a.f64, P, S, V)
 
     def steps(pi):
@@ -83,7 +95,7 @@ def main():
                 rms.append(float(np.sqrt(np.mean((x[pi, si].astype(np.float64) - y[pi, si]) ** 2))))
         return np.median(top), np.max(top), np.median(rms), len(top)
 
-    print("Logit differences, first steps of all 5 prompts (teacher-forced: same prefix for every run)")
+    print("Logit differences, first 20 steps of every prompt (teacher-forced: same prefix for every run)")
     print()
     print("| compared | steps | median of max diff (top-64) | largest max diff (top-64) | median RMS diff (all 248,320) |")
     print("|---|---|---|---|---|")
