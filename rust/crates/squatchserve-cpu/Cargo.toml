@@ -1,0 +1,10 @@
+[package]
+name = "squatchserve-cpu"
+description = "SquatchServe's plain CPU reference backend (slow, used for checking)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+squatchserve-core.workspace = true

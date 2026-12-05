@@ -1,0 +1,11 @@
+[package]
+name = "squatchserve-core"
+description = "SquatchServe's shared core: Qwen4 model layout, weights loading, tokenizer, chat format, sampling, scheduling and the Backend trait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex-syntax.workspace = true
+memmap2.workspace = true

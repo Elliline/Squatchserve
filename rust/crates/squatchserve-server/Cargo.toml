@@ -1,0 +1,32 @@
+[package]
+name = "squatchserve-server"
+description = "SquatchServe's OpenAI-compatible HTTP server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "squatchserve"
+path = "src/main.rs"
+
+[features]
+default = []
+# Hardware layers. The CPU backend is always built in; pick others with
+# `cargo build --release --features cuda` (etc.). Which one runs is a setting
+# (--backend), not a build choice.
+cuda = ["dep:squatchserve-cuda"]
+rocm = ["dep:squatchserve-rocm"]
+vulkan = ["dep:squatchserve-vulkan"]
+metal = ["dep:squatchserve-metal"]
+
+[dependencies]
+squatchserve-core.workspace = true
+squatchserve-cpu.workspace = true
+squatchserve-cuda = { workspace = true, optional = true }
+squatchserve-rocm = { workspace = true, optional = true }
+squatchserve-vulkan = { workspace = true, optional = true }
+squatchserve-metal = { workspace = true, optional = true }
+tiny_http.workspace = true
+sha2.workspace = true
+sha1.workspace = true

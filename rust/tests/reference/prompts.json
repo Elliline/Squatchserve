@@ -1,0 +1,139 @@
+{
+  "_comment": "The fixed prompts of the shared correctness suite: five short ones, plus two that cover long context and tool history. Greedy decoding, max_new_tokens tokens each. reasoning_effort is one of the levels the Qwen4 chat encoder accepts (xhigh, high, low, off). Prompts may set their own max_new_tokens and tools. long-context (~5k tokens) exercises Qwen Sparse Attention's selection beyond 2,048 tokens; tools-history exercises tool rendering, earlier tool calls, tool results and reasoning history.",
+  "max_new_tokens": 64,
+  "logit_steps": 20,
+  "prompts": [
+    {
+      "id": "capital",
+      "reasoning_effort": "off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of France? Answer in one sentence."
+        }
+      ]
+    },
+    {
+      "id": "code",
+      "reasoning_effort": "off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that returns the n-th Fibonacci number."
+        }
+      ]
+    },
+    {
+      "id": "maths",
+      "reasoning_effort": "off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17 * 23? Show the calculation briefly."
+        }
+      ]
+    },
+    {
+      "id": "prose",
+      "reasoning_effort": "off",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "Describe a quiet forest at dawn in two sentences."
+        }
+      ]
+    },
+    {
+      "id": "thinking-low",
+      "reasoning_effort": "low",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Is 91 a prime number?"
+        }
+      ]
+    },
+    {
+      "id": "long-context",
+      "reasoning_effort": "off",
+      "max_new_tokens": 24,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Here is an inventory list.\n\nBox 1 is white and holds 40 coins.\nBox 2 is purple and holds 77 keys.\nBox 3 is blue and holds 17 rings.\nBox 4 is silver and holds 54 buttons.\nBox 5 is orange and holds 91 shells.\nBox 6 is green and holds 31 cards.\nBox 7 is golden and holds 68 pebbles.\nBox 8 is black and holds 8 beads.\nBox 9 is yellow and holds 45 stamps.\nBox 10 is red and holds 82 marbles.\nBox 11 is white and holds 22 coins.\nBox 12 is purple and holds 59 keys.\nBox 13 is blue and holds 96 rings.\nBox 14 is silver and holds 36 buttons.\nBox 15 is orange and holds 73 shells.\nBox 16 is green and holds 13 cards.\nBox 17 is golden and holds 50 pebbles.\nBox 18 is black and holds 87 beads.\nBox 19 is yellow and holds 27 stamps.\nBox 20 is red and holds 64 marbles.\nBox 21 is white and holds 4 coins.\nBox 22 is purple and holds 41 keys.\nBox 23 is blue and holds 78 rings.\nBox 24 is silver and holds 18 buttons.\nBox 25 is orange and holds 55 shells.\nBox 26 is green and holds 92 cards.\nBox 27 is golden and holds 32 pebbles.\nBox 28 is black and holds 69 beads.\nBox 29 is yellow and holds 9 stamps.\nBox 30 is red and holds 46 marbles.\nBox 31 is white and holds 83 coins.\nBox 32 is purple and holds 23 keys.\nBox 33 is blue and holds 60 rings.\nBox 34 is silver and holds 97 buttons.\nBox 35 is orange and holds 37 shells.\nBox 36 is green and holds 74 cards.\nBox 37 is golden and holds 14 pebbles.\nBox 38 is black and holds 51 beads.\nBox 39 is yellow and holds 88 stamps.\nBox 40 is red and holds 28 marbles.\nBox 41 is white and holds 65 coins.\nBox 42 is purple and holds 5 keys.\nBox 43 is blue and holds 42 rings.\nBox 44 is silver and holds 79 buttons.\nBox 45 is orange and holds 19 shells.\nBox 46 is green and holds 56 cards.\nBox 47 is golden and holds 93 pebbles.\nBox 48 is black and holds 33 beads.\nBox 49 is yellow and holds 70 stamps.\nBox 50 is red and holds 10 marbles.\nBox 51 is white and holds 47 coins.\nBox 52 is purple and holds 84 keys.\nBox 53 is blue and holds 24 rings.\nBox 54 is silver and holds 61 buttons.\nBox 55 is orange and holds 98 shells.\nBox 56 is green and holds 38 cards.\nBox 57 is golden and holds 75 pebbles.\nBox 58 is black and holds 15 beads.\nBox 59 is yellow and holds 52 stamps.\nBox 60 is red and holds 89 marbles.\nBox 61 is white and holds 29 coins.\nBox 62 is purple and holds 66 keys.\nBox 63 is blue and holds 6 rings.\nBox 64 is silver and holds 43 buttons.\nBox 65 is orange and holds 80 shells.\nBox 66 is green and holds 20 cards.\nBox 67 is golden and holds 57 pebbles.\nBox 68 is black and holds 94 beads.\nBox 69 is yellow and holds 34 stamps.\nBox 70 is red and holds 71 marbles.\nBox 71 is white and holds 11 coins.\nBox 72 is purple and holds 48 keys.\nBox 73 is blue and holds 85 rings.\nBox 74 is silver and holds 25 buttons.\nBox 75 is orange and holds 62 shells.\nBox 76 is green and holds 99 cards.\nBox 77 is golden and holds 39 pebbles.\nBox 78 is black and holds 76 beads.\nBox 79 is yellow and holds 16 stamps.\nBox 80 is red and holds 53 marbles.\nBox 81 is white and holds 90 coins.\nBox 82 is purple and holds 30 keys.\nBox 83 is blue and holds 67 rings.\nBox 84 is silver and holds 7 buttons.\nBox 85 is orange and holds 44 shells.\nBox 86 is green and holds 81 cards.\nBox 87 is golden and holds 21 pebbles.\nBox 88 is black and holds 58 beads.\nBox 89 is yellow and holds 95 stamps.\nBox 90 is red and holds 35 marbles.\nBox 91 is white and holds 72 coins.\nBox 92 is purple and holds 12 keys.\nBox 93 is blue and holds 49 rings.\nBox 94 is silver and holds 86 buttons.\nBox 95 is orange and holds 26 shells.\nBox 96 is green and holds 63 cards.\nBox 97 is golden and holds 3 pebbles.\nBox 98 is black and holds 40 beads.\nBox 99 is yellow and holds 77 stamps.\nBox 100 is red and holds 17 marbles.\nBox 101 is white and holds 54 coins.\nBox 102 is purple and holds 91 keys.\nBox 103 is blue and holds 31 rings.\nBox 104 is silver and holds 68 buttons.\nBox 105 is orange and holds 8 shells.\nBox 106 is green and holds 45 cards.\nBox 107 is golden and holds 82 pebbles.\nBox 108 is black and holds 22 beads.\nBox 109 is yellow and holds 59 stamps.\nBox 110 is red and holds 96 marbles.\nBox 111 is white and holds 36 coins.\nBox 112 is purple and holds 73 keys.\nBox 113 is blue and holds 13 rings.\nBox 114 is silver and holds 50 buttons.\nBox 115 is orange and holds 87 shells.\nBox 116 is green and holds 27 cards.\nBox 117 is golden and holds 64 pebbles.\nBox 118 is black and holds 4 beads.\nBox 119 is yellow and holds 41 stamps.\nBox 120 is red and holds 78 marbles.\nBox 121 is white and holds 18 coins.\nBox 122 is purple and holds 55 keys.\nBox 123 is blue and holds 92 rings.\nBox 124 is silver and holds 32 buttons.\nBox 125 is orange and holds 69 shells.\nBox 126 is green and holds 9 cards.\nBox 127 is golden and holds 46 pebbles.\nBox 128 is black and holds 83 beads.\nBox 129 is yellow and holds 23 stamps.\nBox 130 is red and holds 60 marbles.\nBox 131 is white and holds 97 coins.\nBox 132 is purple and holds 37 keys.\nBox 133 is blue and holds 74 rings.\nBox 134 is silver and holds 14 buttons.\nBox 135 is orange and holds 51 shells.\nBox 136 is green and holds 88 cards.\nBox 137 is golden and holds 28 pebbles.\nBox 138 is black and holds 65 beads.\nBox 139 is yellow and holds 5 stamps.\nBox 140 is red and holds 42 marbles.\nBox 141 is white and holds 79 coins.\nBox 142 is purple and holds 19 keys.\nBox 143 is blue and holds 56 rings.\nBox 144 is silver and holds 93 buttons.\nBox 145 is orange and holds 33 shells.\nBox 146 is green and holds 70 cards.\nBox 147 is golden and holds 10 pebbles.\nBox 148 is black and holds 47 beads.\nBox 149 is yellow and holds 84 stamps.\nBox 150 is red and holds 24 marbles.\nBox 151 is white and holds 61 coins.\nBox 152 is purple and holds 98 keys.\nBox 153 is blue and holds 38 rings.\nBox 154 is silver and holds 75 buttons.\nBox 155 is orange and holds 15 shells.\nBox 156 is green and holds 52 cards.\nBox 157 is golden and holds 89 pebbles.\nBox 158 is black and holds 29 beads.\nBox 159 is yellow and holds 66 stamps.\nBox 160 is red and holds 6 marbles.\nBox 161 is white and holds 43 coins.\nBox 162 is purple and holds 80 keys.\nBox 163 is blue and holds 20 rings.\nBox 164 is silver and holds 57 buttons.\nBox 165 is orange and holds 94 shells.\nBox 166 is green and holds 34 cards.\nBox 167 is golden and holds 71 pebbles.\nBox 168 is black and holds 11 beads.\nBox 169 is yellow and holds 48 stamps.\nBox 170 is red and holds 85 marbles.\nBox 171 is white and holds 25 coins.\nBox 172 is purple and holds 62 keys.\nBox 173 is blue and holds 99 rings.\nBox 174 is silver and holds 39 buttons.\nBox 175 is orange and holds 76 shells.\nBox 176 is green and holds 16 cards.\nBox 177 is golden and holds 53 pebbles.\nBox 178 is black and holds 90 beads.\nBox 179 is yellow and holds 30 stamps.\nBox 180 is red and holds 67 marbles.\nBox 181 is crimson and holds exactly 4,217 tiny brass owls.\nBox 182 is purple and holds 44 keys.\nBox 183 is blue and holds 81 rings.\nBox 184 is silver and holds 21 buttons.\nBox 185 is orange and holds 58 shells.\nBox 186 is green and holds 95 cards.\nBox 187 is golden and holds 35 pebbles.\nBox 188 is black and holds 72 beads.\nBox 189 is yellow and holds 12 stamps.\nBox 190 is red and holds 49 marbles.\nBox 191 is white and holds 86 coins.\nBox 192 is purple and holds 26 keys.\nBox 193 is blue and holds 63 rings.\nBox 194 is silver and holds 3 buttons.\nBox 195 is orange and holds 40 shells.\nBox 196 is green and holds 77 cards.\nBox 197 is golden and holds 17 pebbles.\nBox 198 is black and holds 54 beads.\nBox 199 is yellow and holds 91 stamps.\nBox 200 is red and holds 31 marbles.\nBox 201 is white and holds 68 coins.\nBox 202 is purple and holds 8 keys.\nBox 203 is blue and holds 45 rings.\nBox 204 is silver and holds 82 buttons.\nBox 205 is orange and holds 22 shells.\nBox 206 is green and holds 59 cards.\nBox 207 is golden and holds 96 pebbles.\nBox 208 is black and holds 36 beads.\nBox 209 is yellow and holds 73 stamps.\nBox 210 is red and holds 13 marbles.\nBox 211 is white and holds 50 coins.\nBox 212 is purple and holds 87 keys.\nBox 213 is blue and holds 27 rings.\nBox 214 is silver and holds 64 buttons.\nBox 215 is orange and holds 4 shells.\nBox 216 is green and holds 41 cards.\nBox 217 is golden and holds 78 pebbles.\nBox 218 is black and holds 18 beads.\nBox 219 is yellow and holds 55 stamps.\nBox 220 is red and holds 92 marbles.\nBox 221 is white and holds 32 coins.\nBox 222 is purple and holds 69 keys.\nBox 223 is blue and holds 9 rings.\nBox 224 is silver and holds 46 buttons.\nBox 225 is orange and holds 83 shells.\nBox 226 is green and holds 23 cards.\nBox 227 is golden and holds 60 pebbles.\nBox 228 is black and holds 97 beads.\nBox 229 is yellow and holds 37 stamps.\nBox 230 is red and holds 74 marbles.\nBox 231 is white and holds 14 coins.\nBox 232 is purple and holds 51 keys.\nBox 233 is blue and holds 88 rings.\nBox 234 is silver and holds 28 buttons.\nBox 235 is orange and holds 65 shells.\nBox 236 is green and holds 5 cards.\nBox 237 is golden and holds 42 pebbles.\nBox 238 is black and holds 79 beads.\nBox 239 is yellow and holds 19 stamps.\nBox 240 is red and holds 56 marbles.\nBox 241 is white and holds 93 coins.\nBox 242 is purple and holds 33 keys.\nBox 243 is blue and holds 70 rings.\nBox 244 is silver and holds 10 buttons.\nBox 245 is orange and holds 47 shells.\nBox 246 is green and holds 84 cards.\nBox 247 is golden and holds 24 pebbles.\nBox 248 is black and holds 61 beads.\nBox 249 is yellow and holds 98 stamps.\nBox 250 is red and holds 38 marbles.\nBox 251 is white and holds 75 coins.\nBox 252 is purple and holds 15 keys.\nBox 253 is blue and holds 52 rings.\nBox 254 is silver and holds 89 buttons.\nBox 255 is orange and holds 29 shells.\nBox 256 is green and holds 66 cards.\nBox 257 is golden and holds 6 pebbles.\nBox 258 is black and holds 43 beads.\nBox 259 is yellow and holds 80 stamps.\nBox 260 is red and holds 20 marbles.\nBox 261 is white and holds 57 coins.\nBox 262 is purple and holds 94 keys.\nBox 263 is blue and holds 34 rings.\nBox 264 is silver and holds 71 buttons.\nBox 265 is orange and holds 11 shells.\nBox 266 is green and holds 48 cards.\nBox 267 is golden and holds 85 pebbles.\nBox 268 is black and holds 25 beads.\nBox 269 is yellow and holds 62 stamps.\nBox 270 is red and holds 99 marbles.\nBox 271 is white and holds 39 coins.\nBox 272 is purple and holds 76 keys.\nBox 273 is blue and holds 16 rings.\nBox 274 is silver and holds 53 buttons.\nBox 275 is orange and holds 90 shells.\nBox 276 is green and holds 30 cards.\nBox 277 is golden and holds 67 pebbles.\nBox 278 is black and holds 7 beads.\nBox 279 is yellow and holds 44 stamps.\nBox 280 is red and holds 81 marbles.\nBox 281 is white and holds 21 coins.\nBox 282 is purple and holds 58 keys.\nBox 283 is blue and holds 95 rings.\nBox 284 is silver and holds 35 buttons.\nBox 285 is orange and holds 72 shells.\nBox 286 is green and holds 12 cards.\nBox 287 is golden and holds 49 pebbles.\nBox 288 is black and holds 86 beads.\nBox 289 is yellow and holds 26 stamps.\nBox 290 is red and holds 63 marbles.\nBox 291 is white and holds 3 coins.\nBox 292 is purple and holds 40 keys.\nBox 293 is blue and holds 77 rings.\nBox 294 is silver and holds 17 buttons.\nBox 295 is orange and holds 54 shells.\nBox 296 is green and holds 91 cards.\nBox 297 is golden and holds 31 pebbles.\nBox 298 is black and holds 68 beads.\nBox 299 is yellow and holds 8 stamps.\nBox 300 is red and holds 45 marbles.\nBox 301 is white and holds 82 coins.\nBox 302 is purple and holds 22 keys.\nBox 303 is blue and holds 59 rings.\nBox 304 is silver and holds 96 buttons.\nBox 305 is orange and holds 36 shells.\nBox 306 is green and holds 73 cards.\nBox 307 is golden and holds 13 pebbles.\nBox 308 is black and holds 50 beads.\nBox 309 is yellow and holds 87 stamps.\nBox 310 is red and holds 27 marbles.\nBox 311 is white and holds 64 coins.\nBox 312 is purple and holds 4 keys.\nBox 313 is blue and holds 41 rings.\nBox 314 is silver and holds 78 buttons.\nBox 315 is orange and holds 18 shells.\nBox 316 is green and holds 55 cards.\nBox 317 is golden and holds 92 pebbles.\nBox 318 is black and holds 32 beads.\nBox 319 is yellow and holds 69 stamps.\nBox 320 is red and holds 9 marbles.\n\nQuestion: what does box 181 hold, and what colour is it? Answer in one sentence."
+        }
+      ]
+    },
+    {
+      "id": "tools-history",
+      "reasoning_effort": "high",
+      "max_new_tokens": 32,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Current weather for a city",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "City name"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise assistant."
+        },
+        {
+          "role": "user",
+          "content": "What's the weather in Oslo?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "The user wants the weather in Oslo; call the tool.",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Oslo\", \"unit\": \"celsius\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"temperature\": -3, \"condition\": \"light snow\"}"
+        },
+        {
+          "role": "user",
+          "content": "Thanks. Should I wear a hat?"
+        }
+      ]
+    }
+  ]
+}

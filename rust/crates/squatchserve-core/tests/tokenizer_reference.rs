@@ -1,0 +1,46 @@
+//! Tokenizer and chat format against Qwen's own tokenizer (ids recorded in
+//! tests/reference/reference.json). Needs only the tokenizer files, not the
+//! weights: set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder.
+
+use squatchserve_core::chat::{self, ChatOptions};
+use squatchserve_core::reference::{reference_dir, Reference};
+use squatchserve_core::tokenizer::Tokenizer;
+
+fn model_dir() -> Option<std::path::PathBuf> {
+    Some(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder").into())
+}
+
+#[test]
+#[ignore = "needs the tokenizer files (SQUATCHSERVE_MODEL_DIR)"]
+fn tokenizer_matches_qwen() {
+    let Some(dir) = model_dir() else { return };
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    assert_eq!(tok.vocab_size(), 248320);
+    let r = Reference::load(&reference_dir()).unwrap();
+    let mut bad = Vec::new();
+    for (text, plain, special) in &r.tokenizer_cases {
+        let a = tok.encode(text, false);
+        let b = tok.encode(text, true);
+        if &a != plain {
+            bad.push(format!("plain {text:?}: ours {a:?} qwen {plain:?}"));
+        }
+        if &b != special {
+            bad.push(format!("special {text:?}: ours {b:?} qwen {special:?}"));
+        }
+        assert_eq!(tok.decode(&a), *text, "decode round trip");
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+#[ignore = "needs the tokenizer files (SQUATCHSERVE_MODEL_DIR)"]
+fn chat_prompts_match_qwen() {
+    let Some(dir) = model_dir() else { return };
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    let r = Reference::load(&reference_dir()).unwrap();
+    for p in &r.prompts {
+        let (segs, _) = chat::encode(&p.messages, p.tools.as_deref(), &ChatOptions { reasoning_effort: Some(p.effort), ..Default::default() }).unwrap();
+        let ids = chat::to_tokens(&tok, &segs);
+        assert_eq!(ids, p.prompt_ids, "prompt {}", p.id);
+    }
+}

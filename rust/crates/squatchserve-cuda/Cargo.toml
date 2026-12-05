@@ -1,0 +1,15 @@
+[package]
+name = "squatchserve-cuda"
+description = "SquatchServe's CUDA backend (NVIDIA GPUs; checked on Sparky's GB10)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+links = "squatchserve_cuda_kernels"
+
+[dependencies]
+squatchserve-core.workspace = true
+
+[dev-dependencies]
+squatchserve-cpu.workspace = true

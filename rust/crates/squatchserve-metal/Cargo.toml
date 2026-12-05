@@ -1,0 +1,13 @@
+[package]
+name = "squatchserve-metal"
+description = "SquatchServe's Metal (Apple GPUs; the Mac Studio) backend (stub: trait wired up, maths not written yet)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+squatchserve-core.workspace = true
+
+[dev-dependencies]
+squatchserve-cpu.workspace = true

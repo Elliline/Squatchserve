@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned so every box (Sparky, Halo, the Studio) builds with the same compiler.
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

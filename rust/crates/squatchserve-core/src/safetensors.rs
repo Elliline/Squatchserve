@@ -1,0 +1,238 @@
+//! Reading safetensors checkpoints.
+//!
+//! Files are memory-mapped, not read into RAM: a tensor is a view into the
+//! file, and only the pages that are touched get loaded. That is what lets the
+//! 20 GB n-gram table stay on disk (in the page cache) while only the rows a
+//! prompt needs are read.
+//!
+//! The format: 8-byte little-endian header length, a JSON header naming each
+//! tensor's dtype, shape and byte range, then the raw data. We check every
+//! range against the file size and the dtype/shape before handing out a view.
+
+use crate::error::{Error, Result};
+use crate::json::{self, Value};
+use memmap2::Mmap;
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Largest header we accept (the biggest real ones are a few MB).
+const MAX_HEADER: u64 = 100 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StDtype {
+    BF16,
+    F16,
+    F32,
+    F64,
+    I64,
+    I32,
+    U8,
+    I8,
+    F8E4M3,
+    Bool,
+}
+
+impl StDtype {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "BF16" => StDtype::BF16,
+            "F16" => StDtype::F16,
+            "F32" => StDtype::F32,
+            "F64" => StDtype::F64,
+            "I64" => StDtype::I64,
+            "I32" => StDtype::I32,
+            "U8" => StDtype::U8,
+            "I8" => StDtype::I8,
+            "F8_E4M3" => StDtype::F8E4M3,
+            "BOOL" => StDtype::Bool,
+            _ => return None,
+        })
+    }
+    pub fn size(self) -> usize {
+        match self {
+            StDtype::BF16 | StDtype::F16 => 2,
+            StDtype::F32 | StDtype::I32 => 4,
+            StDtype::F64 | StDtype::I64 => 8,
+            StDtype::U8 | StDtype::I8 | StDtype::F8E4M3 | StDtype::Bool => 1,
+        }
+    }
+}
+
+/// One mapped file.
+pub struct MappedFile {
+    pub path: PathBuf,
+    pub map: Mmap,
+}
+
+/// Where one tensor lives.
+#[derive(Debug, Clone)]
+struct Entry {
+    file: usize,
+    dtype: StDtype,
+    shape: Vec<usize>,
+    start: usize,
+    end: usize,
+}
+
+/// A read-only view of one tensor's bytes inside a mapped file.
+#[derive(Clone)]
+pub struct TensorView {
+    pub name: String,
+    pub dtype: StDtype,
+    pub shape: Vec<usize>,
+    file: Arc<MappedFile>,
+    start: usize,
+    end: usize,
+}
+
+impl TensorView {
+    pub fn bytes(&self) -> &[u8] {
+        &self.file.map[self.start..self.end]
+    }
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+    /// The mapped file and byte range (backends that can read straight from
+    /// the mapping, like the CPU one, keep these instead of copying).
+    pub fn mapping(&self) -> (Arc<MappedFile>, usize, usize) {
+        (self.file.clone(), self.start, self.end)
+    }
+    /// Copy out as u16 (bf16/f16 bits).
+    pub fn to_u16(&self) -> Vec<u16> {
+        self.bytes().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    }
+    pub fn to_f32(&self) -> Result<Vec<f32>> {
+        Ok(match self.dtype {
+            StDtype::F32 => self.bytes().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            StDtype::BF16 => self.to_u16().into_iter().map(crate::numerics::bf16_to_f32).collect(),
+            other => return Err(Error::model(format!("tensor {} is {:?}, expected a float type", self.name, other))),
+        })
+    }
+    pub fn to_i64(&self) -> Result<Vec<i64>> {
+        if self.dtype != StDtype::I64 {
+            return Err(Error::model(format!("tensor {} is {:?}, expected I64", self.name, self.dtype)));
+        }
+        Ok(self.bytes().chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+}
+
+/// All tensors of a checkpoint (one or many safetensors files).
+pub struct Checkpoint {
+    files: Vec<Arc<MappedFile>>,
+    entries: HashMap<String, Entry>,
+}
+
+impl Checkpoint {
+    /// Open every `*.safetensors` file in a model folder.
+    pub fn open_dir(dir: &Path) -> Result<Self> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| Error::io(format!("can't read model folder {}: {e}", dir.display())))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            return Err(Error::not_found(format!("no .safetensors files in {}", dir.display())));
+        }
+        let mut ck = Checkpoint { files: Vec::new(), entries: HashMap::new() };
+        for p in paths {
+            ck.add_file(&p)?;
+        }
+        Ok(ck)
+    }
+
+    fn add_file(&mut self, path: &Path) -> Result<()> {
+        let f = File::open(path).map_err(|e| Error::io(format!("can't open {}: {e}", path.display())))?;
+        // SAFETY: the file is opened read-only and mapped read-only. If another
+        // process truncated it while mapped, reads could fault; model files are
+        // not changed while SquatchServe runs (pulls write to new folders).
+        let map = unsafe { Mmap::map(&f) }.map_err(|e| Error::io(format!("can't map {}: {e}", path.display())))?;
+        let len = map.len() as u64;
+        if len < 8 {
+            return Err(Error::model(format!("{} is too short to be safetensors", path.display())));
+        }
+        let hlen = u64::from_le_bytes(map[..8].try_into().unwrap());
+        if hlen > MAX_HEADER || 8 + hlen > len {
+            return Err(Error::model(format!("{} has a bad header length", path.display())));
+        }
+        let header = std::str::from_utf8(&map[8..8 + hlen as usize])
+            .map_err(|_| Error::model(format!("{}: header is not UTF-8", path.display())))?;
+        let header = json::parse(header).map_err(|e| Error::model(format!("{}: {e}", path.display())))?;
+        let data_start = 8 + hlen as usize;
+        let data_len = map.len() - data_start;
+        let file_idx = self.files.len();
+        let items = header.as_object().ok_or_else(|| Error::model(format!("{}: header is not an object", path.display())))?;
+        for (name, info) in items {
+            if name == "__metadata__" {
+                continue;
+            }
+            let bad = |m: &str| Error::model(format!("{}: tensor {name}: {m}", path.display()));
+            let dtype = info.get("dtype").and_then(Value::as_str).and_then(StDtype::parse).ok_or_else(|| bad("unknown dtype"))?;
+            let shape: Vec<usize> = info
+                .get("shape")
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad("no shape"))?
+                .iter()
+                .map(|d| d.as_i64().filter(|d| *d >= 0).map(|d| d as usize).ok_or_else(|| bad("bad shape")))
+                .collect::<Result<_>>()?;
+            let offs = info.get("data_offsets").and_then(Value::as_array).ok_or_else(|| bad("no data_offsets"))?;
+            if offs.len() != 2 {
+                return Err(bad("bad data_offsets"));
+            }
+            let (a, b) = (
+                offs[0].as_i64().ok_or_else(|| bad("bad offset"))?,
+                offs[1].as_i64().ok_or_else(|| bad("bad offset"))?,
+            );
+            if a < 0 || b < a || b as usize > data_len {
+                return Err(bad("data range outside the file"));
+            }
+            let numel = shape.iter().try_fold(1usize, |acc, d| acc.checked_mul(*d)).ok_or_else(|| bad("shape too big"))?;
+            if numel.checked_mul(dtype.size()) != Some((b - a) as usize) {
+                return Err(bad("byte length doesn't match dtype and shape"));
+            }
+            if self.entries.contains_key(name) {
+                return Err(bad("appears in more than one file"));
+            }
+            self.entries.insert(
+                name.clone(),
+                Entry { file: file_idx, dtype, shape, start: data_start + a as usize, end: data_start + b as usize },
+            );
+        }
+        self.files.push(Arc::new(MappedFile { path: path.to_path_buf(), map }));
+        Ok(())
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
+    pub fn get(&self, name: &str) -> Result<TensorView> {
+        let e = self.entries.get(name).ok_or_else(|| Error::model(format!("the checkpoint has no tensor {name}")))?;
+        Ok(TensorView {
+            name: name.to_string(),
+            dtype: e.dtype,
+            shape: e.shape.clone(),
+            file: self.files[e.file].clone(),
+            start: e.start,
+            end: e.end,
+        })
+    }
+
+    /// Like `get`, also checking dtype and shape.
+    pub fn get_checked(&self, name: &str, dtype: StDtype, shape: &[usize]) -> Result<TensorView> {
+        let v = self.get(name)?;
+        if v.dtype != dtype || v.shape != shape {
+            return Err(Error::model(format!(
+                "tensor {name} is {:?} {:?}, expected {:?} {:?}",
+                v.dtype, v.shape, dtype, shape
+            )));
+        }
+        Ok(v)
+    }
+}

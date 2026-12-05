@@ -1,0 +1,91 @@
+//! The few CUDA driver API and cuBLAS functions we use, declared by hand
+//! (no binding crates). Types follow cuda.h / cublas_api.h.
+
+#![allow(non_camel_case_types, dead_code)]
+
+use std::ffi::{c_char, c_int, c_uint, c_void};
+
+pub type CUresult = c_int;
+pub type CUdevice = c_int;
+pub type CUcontext = *mut c_void;
+pub type CUmodule = *mut c_void;
+pub type CUfunction = *mut c_void;
+pub type CUstream = *mut c_void;
+pub type CUdeviceptr = u64;
+
+pub const CUDA_SUCCESS: CUresult = 0;
+
+#[link(name = "cuda")]
+unsafe extern "C" {
+    pub fn cuInit(flags: c_uint) -> CUresult;
+    pub fn cuDeviceGet(dev: *mut CUdevice, ordinal: c_int) -> CUresult;
+    pub fn cuDeviceGetCount(count: *mut c_int) -> CUresult;
+    pub fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: CUdevice) -> CUresult;
+    pub fn cuDeviceTotalMem_v2(bytes: *mut usize, dev: CUdevice) -> CUresult;
+    pub fn cuDevicePrimaryCtxRetain(ctx: *mut CUcontext, dev: CUdevice) -> CUresult;
+    pub fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult;
+    pub fn cuCtxSetCurrent(ctx: CUcontext) -> CUresult;
+    pub fn cuCtxSynchronize() -> CUresult;
+    pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
+    pub fn cuMemAlloc_v2(ptr: *mut CUdeviceptr, bytes: usize) -> CUresult;
+    pub fn cuMemFree_v2(ptr: CUdeviceptr) -> CUresult;
+    pub fn cuMemcpyHtoD_v2(dst: CUdeviceptr, src: *const c_void, bytes: usize) -> CUresult;
+    pub fn cuMemcpyDtoH_v2(dst: *mut c_void, src: CUdeviceptr, bytes: usize) -> CUresult;
+    pub fn cuMemcpyDtoD_v2(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize) -> CUresult;
+    pub fn cuMemsetD8_v2(dst: CUdeviceptr, value: u8, bytes: usize) -> CUresult;
+    pub fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult;
+    pub fn cuModuleGetFunction(f: *mut CUfunction, module: CUmodule, name: *const c_char) -> CUresult;
+    pub fn cuLaunchKernel(
+        f: CUfunction,
+        gx: c_uint,
+        gy: c_uint,
+        gz: c_uint,
+        bx: c_uint,
+        by: c_uint,
+        bz: c_uint,
+        shared: c_uint,
+        stream: CUstream,
+        params: *mut *mut c_void,
+        extra: *mut *mut c_void,
+    ) -> CUresult;
+    pub fn cuGetErrorString(err: CUresult, s: *mut *const c_char) -> CUresult;
+}
+
+pub type cublasHandle_t = *mut c_void;
+pub type cublasStatus_t = c_int;
+pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
+pub const CUBLAS_OP_N: c_int = 0;
+pub const CUBLAS_OP_T: c_int = 1;
+/// cudaDataType: CUDA_R_16BF
+pub const CUDA_R_16BF: c_int = 14;
+pub const CUDA_R_32F: c_int = 0;
+/// cublasComputeType_t: CUBLAS_COMPUTE_32F
+pub const CUBLAS_COMPUTE_32F: c_int = 68;
+pub const CUBLAS_GEMM_DEFAULT: c_int = -1;
+
+#[link(name = "cublas")]
+unsafe extern "C" {
+    pub fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasStatus_t;
+    pub fn cublasDestroy_v2(handle: cublasHandle_t) -> cublasStatus_t;
+    pub fn cublasGemmEx(
+        handle: cublasHandle_t,
+        transa: c_int,
+        transb: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        alpha: *const c_void,
+        a: *const c_void,
+        atype: c_int,
+        lda: c_int,
+        b: *const c_void,
+        btype: c_int,
+        ldb: c_int,
+        beta: *const c_void,
+        c: *mut c_void,
+        ctype: c_int,
+        ldc: c_int,
+        compute: c_int,
+        algo: c_int,
+    ) -> cublasStatus_t;
+}
