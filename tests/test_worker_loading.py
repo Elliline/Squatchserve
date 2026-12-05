@@ -425,3 +425,53 @@ def test_discrete_gpu_untouched(monkeypatch):
     with worker._low_peak_load_on_shared_memory():
         pass
     assert calls == []
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_experts_fall_back_to_eager_without_grouped_mm(monkeypatch, tmp_path, supported):
+    seen = {}
+
+    class FakeModel:
+        @staticmethod
+        def from_pretrained(path, **kw):
+            seen.update(kw)
+            return FakeModel()
+
+        def eval(self):
+            pass
+
+    class FakeTok:
+        pad_token = "x"
+
+        @staticmethod
+        def from_pretrained(path, **kw):
+            return FakeTok()
+
+    monkeypatch.setattr(worker, "AutoModelForCausalLM", FakeModel)
+    monkeypatch.setattr(worker, "AutoTokenizer", FakeTok)
+    monkeypatch.setattr(worker, "gpu_shares_system_memory", lambda: False)
+    monkeypatch.setattr(worker, "grouped_mm_supported", lambda: supported)
+    (tmp_path / "config.json").write_text("{}")
+    worker.ModelWorker(str(tmp_path))._load_transformers()
+    assert ("experts_implementation" in seen) is (not supported)
+    if not supported:
+        assert seen["experts_implementation"] == "eager"
+
+
+def test_grouped_mm_probe_reports_failure(monkeypatch):
+    monkeypatch.setattr(worker.torch.cuda, "is_available", lambda: True)
+
+    monkeypatch.setattr(worker.torch, "zeros", lambda *a, **k: None)
+    monkeypatch.setattr(worker.torch, "tensor", lambda *a, **k: None)
+    monkeypatch.setattr(worker.torch.cuda, "synchronize", lambda: None)
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("grouped gemm is not supported on ROCM")
+
+    monkeypatch.setattr(worker.torch, "_grouped_mm", boom)
+    assert worker.grouped_mm_supported() is False
+    assert calls == [1]
+    monkeypatch.setattr(worker.torch, "_grouped_mm", lambda *a, **k: None)
+    assert worker.grouped_mm_supported() is True

@@ -121,6 +121,24 @@ def gpu_shares_system_memory() -> bool:
         return False
 
 
+def grouped_mm_supported() -> bool:
+    """Whether torch's grouped matmul (transformers' default for MoE
+    experts) runs on this GPU. Fedora's ROCm torch 2.9.1 raises "grouped
+    gemm is not supported on ROCM" for it. Checked once, on tiny tensors.
+    No GPU: True (nothing to decide; transformers handles CPU itself)."""
+    try:
+        if not torch.cuda.is_available():
+            return True
+        a = torch.zeros(2, 16, device="cuda", dtype=torch.bfloat16)
+        b = torch.zeros(1, 16, 16, device="cuda", dtype=torch.bfloat16)
+        offs = torch.tensor([2], device="cuda", dtype=torch.int32)
+        torch._grouped_mm(a, b, offs=offs)
+        torch.cuda.synchronize()  # surface a failure reported late, here
+        return True
+    except Exception:
+        return False
+
+
 @contextlib.contextmanager
 def _low_peak_load_on_shared_memory():
     """Keep memory down when loading on a GPU that shares system RAM (Strix
@@ -200,6 +218,13 @@ class ModelWorker:
         override = safe_attention_override(self.model_path)
         if override:
             load_kwargs["attn_implementation"] = override
+        if not grouped_mm_supported():
+            # transformers runs MoE experts with torch's grouped matmul by
+            # default without checking the GPU supports it; use its built-in
+            # plain per-expert loop instead (no effect on non-MoE models)
+            print("This GPU has no grouped matmul: running MoE experts with transformers' "
+                  "eager implementation", file=sys.stderr, flush=True)
+            load_kwargs["experts_implementation"] = "eager"
         try:
             with _low_peak_load_on_shared_memory():
                 self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
