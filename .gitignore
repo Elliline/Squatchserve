@@ -6,3 +6,4 @@ squatchserve.pid
 pull_records.json
 pull_records.json.tmp
 .pytest_cache/
+build/

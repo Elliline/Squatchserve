@@ -20,6 +20,7 @@ os.environ["USE_HUB_KERNELS"] = "NO"
 os.environ["TIKTOKEN_CACHE_DIR"] = ""
 
 import torch
+import qwen4_experts
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 from threading import Thread
 
@@ -218,6 +219,7 @@ class ModelWorker:
         override = safe_attention_override(self.model_path)
         if override:
             load_kwargs["attn_implementation"] = override
+        experts_mode = qwen4_experts.selected_mode()  # bad switch value fails before the long load
         if not grouped_mm_supported():
             # transformers runs MoE experts with torch's grouped matmul by
             # default without checking the GPU supports it; use its built-in
@@ -225,6 +227,9 @@ class ModelWorker:
             print("This GPU has no grouped matmul: running MoE experts with transformers' "
                   "eager implementation", file=sys.stderr, flush=True)
             load_kwargs["experts_implementation"] = "eager"
+        if experts_mode != "batched" and "experts_implementation" not in load_kwargs:
+            print(f"{qwen4_experts.ENV_SWITCH}={experts_mode}: ignored, this GPU has grouped "
+                  "matmul so transformers' own expert path is used", file=sys.stderr, flush=True)
         try:
             with _low_peak_load_on_shared_memory():
                 self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
@@ -236,6 +241,27 @@ class ModelWorker:
             with _low_peak_load_on_shared_memory():
                 self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
         self.model.eval()
+        if load_kwargs.get("experts_implementation") == "eager":
+            # No grouped matmul here: replace transformers' per-expert loop
+            # (CPU read-back per expert) with SquatchServe's batched experts
+            swapped = 0
+            if experts_mode == "hip":
+                try:
+                    import qwen4_experts_hip
+                    swapped = qwen4_experts_hip.install(self.model)
+                    print(f"HIP expert kernel: swapped into {swapped} MoE blocks (one-token steps)"
+                          + ("" if swapped else ": none match its requirements (bf16 Qwen4 MoE blocks, "
+                             "sizes multiple of 256, silu); using batched experts"),
+                          file=sys.stderr, flush=True)
+                except Exception as e:  # build or load failure: batched still works
+                    print(f"HIP expert kernel unavailable ({e}); using batched experts",
+                          file=sys.stderr, flush=True)
+                    experts_mode = "batched"
+            swapped = qwen4_experts.install(self.model, mode=experts_mode)
+            if swapped:
+                print(f"Batched experts: swapped into {swapped} expert layers "
+                      f"(set {qwen4_experts.ENV_SWITCH}=eager for the plain loop)",
+                      file=sys.stderr, flush=True)
 
     def _load_tokenizer(self):
         """The model's own tokenizer; if that needs Python packages that
