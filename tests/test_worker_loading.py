@@ -393,3 +393,35 @@ def test_allocator_warmup_skipped_only_on_shared_memory_gpus(monkeypatch, tmp_pa
     worker.ModelWorker(str(tmp_path))._load_transformers()
     assert seen["warmup_is_original"] is (not shared)
     assert mu.caching_allocator_warmup is original  # restored afterwards
+
+
+def _count_empty_cache(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker.torch.cuda, "empty_cache", lambda: calls.append(1))
+    return calls
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_spare_gpu_cache_returned_after_load_on_shared_memory(monkeypatch, fails):
+    calls = _count_empty_cache(monkeypatch)
+    monkeypatch.setattr(worker, "gpu_shares_system_memory", lambda: True)
+    import transformers.modeling_utils as mu
+    original = mu.caching_allocator_warmup
+    if fails:
+        with pytest.raises(ValueError):
+            with worker._low_peak_load_on_shared_memory():
+                assert mu.caching_allocator_warmup is not original
+                raise ValueError("load failed")
+        assert mu.caching_allocator_warmup is original
+    else:
+        with worker._low_peak_load_on_shared_memory():
+            pass
+    assert calls == [1]
+
+
+def test_discrete_gpu_untouched(monkeypatch):
+    calls = _count_empty_cache(monkeypatch)
+    monkeypatch.setattr(worker, "gpu_shares_system_memory", lambda: False)
+    with worker._low_peak_load_on_shared_memory():
+        pass
+    assert calls == []

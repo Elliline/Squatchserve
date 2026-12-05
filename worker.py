@@ -122,31 +122,40 @@ def gpu_shares_system_memory() -> bool:
 
 
 @contextlib.contextmanager
-def _no_allocator_warmup_on_shared_memory():
-    """transformers reserves the whole model's GPU memory before reading any
-    weights ("caching allocator warmup", a load-speed trick). On a GPU that
-    shares system RAM, that block plus the CPU-side buffers loading still
-    needs (Qwen4 joins its ~20 GB n-gram table on the CPU) briefly needs
-    model + buffers of RAM at once: about 107 of 123 GiB for Qwen4-FP8.
-    Without it, memory fills as weights arrive and the peak stays near the
-    final size. Discrete GPUs keep the warmup (it only reserves VRAM)."""
+def _low_peak_load_on_shared_memory():
+    """Keep memory down when loading on a GPU that shares system RAM (Strix
+    Halo: Qwen4-FP8 is 84 GiB of weights in 123 GiB of RAM). Discrete GPUs
+    are left alone.
+
+    1. Skip transformers' "caching allocator warmup", which reserves the
+       whole model's GPU memory (84.5 GiB for Qwen4-FP8) before reading any
+       weights, so every CPU-side buffer loading needs (Qwen4 joins its
+       ~20 GB n-gram table on the CPU) comes on top of the full model from
+       the first second. Without it, memory fills as weights arrive.
+    2. Afterwards, hand back the spare GPU memory PyTorch kept from the
+       load's temporary buffers: for Qwen4-FP8, 98 -> 85 GiB held, leaving
+       about 35 GiB available while the model runs."""
     if not gpu_shares_system_memory():
         yield
         return
     import transformers.modeling_utils as mu
     original = getattr(mu, "caching_allocator_warmup", None)
     if original is None:  # renamed/removed in some future transformers
-        print("transformers has no caching_allocator_warmup; loading normally",
+        print("transformers has no caching_allocator_warmup; nothing to skip",
               file=sys.stderr, flush=True)
-        yield
-        return
-    mu.caching_allocator_warmup = lambda *args, **kwargs: None
-    print("GPU shares system memory: skipping transformers' allocator warmup",
-          file=sys.stderr, flush=True)
+    else:
+        mu.caching_allocator_warmup = lambda *args, **kwargs: None
+        print("GPU shares system memory: skipping transformers' allocator warmup",
+              file=sys.stderr, flush=True)
     try:
         yield
     finally:
-        mu.caching_allocator_warmup = original
+        if original is not None:
+            mu.caching_allocator_warmup = original
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 class ModelWorker:
@@ -192,14 +201,14 @@ class ModelWorker:
         if override:
             load_kwargs["attn_implementation"] = override
         try:
-            with _no_allocator_warmup_on_shared_memory():
+            with _low_peak_load_on_shared_memory():
                 self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
         except ValueError as e:
             # Model doesn't support sdpa: use eager (also built-in) rather than the config's choice
             if not override or "sdpa" not in str(e).lower():
                 raise
             load_kwargs["attn_implementation"] = "eager"
-            with _no_allocator_warmup_on_shared_memory():
+            with _low_peak_load_on_shared_memory():
                 self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
         self.model.eval()
 
