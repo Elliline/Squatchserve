@@ -1,0 +1,12 @@
+{
+  "_comment": "Hugging Face orgs SquatchServe may pull from and run model code (trust_remote_code) for. Matching ignores upper/lower case. Edit this list to add makers; no restart needed.",
+  "_comment_local_folders": "A model copied into the models folder by hand always loads with remote code off. To allow it, add an entry to pull_records.json (next to server.py) keyed by the folder name: {\"repo_id\": \"<org>/<name>\", \"org\": \"<org>\", \"status\": \"complete\"}, with <org> on this list. The server keeps that file up to date itself; if it is ever damaged, pulls and deletes stop until it is fixed.",
+  "approved_orgs": [
+    "Qwen",
+    "unsloth",
+    "nvidia",
+    "RedHatAI",
+    "RadixArk",
+    "primitive-ai"
+  ]
+}

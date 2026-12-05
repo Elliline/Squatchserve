@@ -4,20 +4,66 @@ SquatchServe Model Worker
 Runs as a subprocess, loads ONE model, handles inference requests.
 Kill this process = VRAM fully released.
 """
+import os
 import sys
 import json
 import argparse
 from pathlib import Path
+
+# Never download "kernels" from the Hugging Face Hub: that is code from
+# outside approved_orgs.json. Must be set before transformers is imported.
+os.environ["USE_HUB_KERNELS"] = "NO"
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 from threading import Thread
 
 
+# Attention settings that use code already installed with torch/transformers.
+# Anything else in config.json (a Hub kernel like "org/kernel", or
+# flash_attention_* without flash-attn installed) could make transformers
+# fetch a kernel from the Hub. USE_HUB_KERNELS=NO above blocks Hub kernels
+# in general; this is a second layer for the attention setting.
+BUILTIN_ATTENTION = {None, "sdpa", "eager"}
+
+
+def _config_attention_values(node) -> set:
+    """Every attn_implementation value anywhere in a config (incl. nested
+    text_config / vision_config)."""
+    found = set()
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("attn_implementation", "_attn_implementation"):
+                found.add(value if isinstance(value, str) or value is None else repr(value))
+            else:
+                found |= _config_attention_values(value)
+    elif isinstance(node, list):
+        for item in node:
+            found |= _config_attention_values(item)
+    return found
+
+
+def safe_attention_override(model_path: str):
+    """Return "sdpa" if config.json asks for a non-built-in attention
+    implementation, else None (let transformers pick sdpa or eager)."""
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except Exception:
+        return None
+    asked = _config_attention_values(config) - BUILTIN_ATTENTION
+    if asked:
+        print(f"config.json asks for attention {sorted(asked)}; using built-in sdpa instead",
+              file=sys.stderr, flush=True)
+        return "sdpa"
+    return None
+
+
 class ModelWorker:
-    def __init__(self, model_path: str, is_gguf: bool = False):
+    def __init__(self, model_path: str, is_gguf: bool = False, trust_remote_code: bool = False):
         self.model_path = model_path
         self.is_gguf = is_gguf
+        # Only True when the server has confirmed the model's org is approved
+        self.trust_remote_code = trust_remote_code
         self.model = None
         self.tokenizer = None
         self.llama_model = None
@@ -36,19 +82,29 @@ class ModelWorker:
 
         self.tokenizer = AutoTokenizer.from_pretrained(
             self.model_path,
-            trust_remote_code=True
+            trust_remote_code=self.trust_remote_code
         )
 
         # Ensure pad token exists
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.model_path,
+        load_kwargs = dict(
             torch_dtype=torch.float16,  # fp16 only for RTX 3090
             device_map="auto",
-            trust_remote_code=True
+            trust_remote_code=self.trust_remote_code,
         )
+        override = safe_attention_override(self.model_path)
+        if override:
+            load_kwargs["attn_implementation"] = override
+        try:
+            self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
+        except ValueError as e:
+            # Model doesn't support sdpa: use eager (also built-in) rather than the config's choice
+            if not override or "sdpa" not in str(e).lower():
+                raise
+            load_kwargs["attn_implementation"] = "eager"
+            self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
         self.model.eval()
 
     def _load_gguf(self):
@@ -265,13 +321,19 @@ class ModelWorker:
                 self._send({"error": str(e)})
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="SquatchServe Model Worker")
     parser.add_argument("model_path", help="Path to model directory or GGUF file")
     parser.add_argument("--gguf", action="store_true", help="Model is GGUF format")
-    args = parser.parse_args()
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Allow the model's own Python code to run (off by default)")
+    return parser.parse_args(argv)
 
-    worker = ModelWorker(args.model_path, is_gguf=args.gguf)
+
+def main():
+    args = parse_args()
+    worker = ModelWorker(args.model_path, is_gguf=args.gguf,
+                         trust_remote_code=args.trust_remote_code)
     worker.run()
 
 
