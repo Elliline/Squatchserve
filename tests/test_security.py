@@ -7,20 +7,35 @@ the temp folder fails the test instead of deleting it.
 
 Run:  ./venv/bin/python -m pytest tests -v
 """
+import asyncio
+import hashlib
+import inspect
 import json
 import logging
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+import huggingface_hub
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
 
 REAL_APPROVED_ORGS = Path(server.__file__).parent / "approved_orgs.json"
+REAL_SNAPSHOT_SIGNATURE = inspect.signature(huggingface_hub.snapshot_download)
+
+
+def _in_event_loop() -> bool:
+    """True if called from code running on an asyncio event loop."""
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
 
 
 # --- Fixtures ---
@@ -39,6 +54,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "APPROVED_ORGS_FILE", REAL_APPROVED_ORGS)
     monkeypatch.setattr(server, "PULL_RECORDS_FILE", tmp_path / "pull_records.json")
     monkeypatch.setattr(server, "loaded_models", {})
+    monkeypatch.setattr(server, "_pulls_in_progress", set())
+    monkeypatch.setattr(server, "_pull_tasks", set())
 
     # Guard: deleting anything outside the temp folder fails the test
     real_rmtree, real_remove = shutil.rmtree, os.remove
@@ -52,10 +69,20 @@ def env(tmp_path, monkeypatch):
 
     # Fake Hugging Face download
     downloads = []
+    download_threads = []
+    gate = threading.Event()  # tests clear it to hold a download "in progress"
+    gate.set()
     fail_next = []
 
-    def fake_snapshot_download(repo_id, local_dir, **kwargs):
+    def fake_snapshot_download(*args, **kwargs):
+        # Accept exactly what the installed huggingface_hub accepts, so a
+        # setting it no longer knows fails here as it would for real.
+        bound = REAL_SNAPSHOT_SIGNATURE.bind(*args, **kwargs)
+        repo_id, local_dir = bound.arguments["repo_id"], bound.arguments["local_dir"]
+        assert bound.arguments.get("revision") == "c0ffee", "pull must pin the revision it checks"
+        download_threads.append(_in_event_loop())
         downloads.append(repo_id)
+        assert gate.wait(10), "test left a download blocked"
         Path(local_dir).mkdir(parents=True, exist_ok=True)
         if fail_next:
             fail_next.pop()
@@ -64,6 +91,12 @@ def env(tmp_path, monkeypatch):
         return local_dir
 
     monkeypatch.setattr(server, "snapshot_download", fake_snapshot_download)
+    # The fake repo contains just config.json, holding "{}"
+    monkeypatch.setattr(server, "repo_revision", lambda repo_id: "c0ffee")
+    def fake_hashes(repo_id, revision):
+        assert revision == "c0ffee", "verification must use the downloaded revision"
+        return {"config.json": ("git-sha1", hashlib.sha1(b"blob 2\0{}").hexdigest())}
+    monkeypatch.setattr(server, "repo_file_hashes", fake_hashes)
 
     # Fake worker start: record the command instead of running it
     started = []
@@ -78,8 +111,11 @@ def env(tmp_path, monkeypatch):
     e = Env()
     e.models, e.outside, e.tmp = models, outside, tmp_path
     e.downloads, e.started, e.fail_next = downloads, started, fail_next
+    e.download_threads, e.gate = download_threads, gate
     e.records = lambda: json.loads(server.PULL_RECORDS_FILE.read_text())
-    e.client = TestClient(server.app)
+    # Address requests to localhost, as a real local client does (the
+    # TestClient default, "testserver", is refused by the Host check)
+    e.client = TestClient(server.app, base_url="http://localhost")
     return e
 
 
@@ -533,3 +569,535 @@ def test_worker_disables_hub_kernels():
     from transformers.integrations import hub_kernels
     assert os.environ["USE_HUB_KERNELS"] == "NO"
     assert not hub_kernels.is_env_variable_true("USE_HUB_KERNELS", default="YES")
+
+
+# --- Pull works with the installed huggingface_hub ---
+
+def test_pull_passes_only_settings_huggingface_hub_accepts(env):
+    # The strict fake (see env) raises TypeError for any unknown setting,
+    # e.g. local_dir_use_symlinks, which huggingface_hub 1.0 removed.
+    r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert '"success"' in r.text, r.text
+    assert (env.models / "Qwen3-0.6B" / "config.json").is_file()
+
+
+def test_fake_download_is_as_strict_as_the_real_one(env, tmp_path):
+    # The fake only catches removed settings if the real signature has no **kwargs
+    params = REAL_SNAPSHOT_SIGNATURE.parameters.values()
+    assert not any(p.kind is p.VAR_KEYWORD for p in params)
+    assert "local_dir_use_symlinks" not in REAL_SNAPSHOT_SIGNATURE.parameters
+    with pytest.raises(TypeError):
+        server.snapshot_download(repo_id="Qwen/x", local_dir=str(tmp_path / "x"),
+                                 local_dir_use_symlinks=False)
+
+
+def test_pull_download_does_not_block_the_server(env):
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert env.download_threads == [False]  # ran in a worker thread, not on the event loop
+
+
+def test_pull_still_refuses_unapproved_org_after_fix(env):
+    r = env.client.post("/api/pull", json={"name": "evilcorp/model"})
+    assert r.status_code == 403
+    assert env.downloads == []
+    assert not server.PULL_RECORDS_FILE.exists()
+
+
+# --- Host header check (DNS rebinding) ---
+
+@pytest.fixture
+def fresh_hosts(monkeypatch):
+    """Start each Host test with no extra configured hosts."""
+    monkeypatch.setattr(server, "_configured_hosts", set())
+
+
+@pytest.mark.parametrize("host", [
+    "localhost", "localhost:8111", "LOCALHOST:8111", "127.0.0.1", "127.0.0.1:8111",
+    "[::1]", "[::1]:8111", "[0:0:0:0:0:0:0:1]:8111",
+])
+def test_host_check_allows_local_names(env, fresh_hosts, host):
+    r = env.client.get("/api/tags", headers={"host": host})
+    assert r.status_code == 200, (host, r.text)
+
+
+@pytest.mark.parametrize("host", [
+    "evil.example", "evil.example:8111", "127.0.0.1.evil.example", "localhost.evil.example",
+    "attacker.localhost", "localhost.", "192.168.4.122:8111", "0.0.0.0:8111", "[::]:8111",
+    "localhost:8111:1", "localhost:abc", "localhost:", "[::1", "[::1]x", "[evil]:8111",
+    "", "localhost@evil.example", "::1",
+])
+def test_host_check_refuses_other_names(env, fresh_hosts, host, caplog):
+    with caplog.at_level(logging.WARNING, logger="squatchserve"):
+        r = env.client.get("/api/tags", headers={"host": host})
+    assert r.status_code == 403, (host, r.text)
+    assert "DNS rebinding" in r.json()["error"]
+    assert "REFUSED request: Host" in caplog.text
+
+
+def test_host_check_blocks_pull_before_anything_happens(env, fresh_hosts):
+    r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"},
+                        headers={"host": "rebind.evil.example:8111"})
+    assert r.status_code == 403
+    assert env.downloads == [] and not server.PULL_RECORDS_FILE.exists()
+
+
+def test_host_check_blocks_load_and_delete(env, fresh_hosts):
+    make_model_dir(env.models, "m")
+    evil = {"host": "rebind.evil.example"}
+    assert env.client.post("/api/load", json={"name": "m"}, headers=evil).status_code == 403
+    assert env.started == []
+    assert env.client.request("DELETE", "/api/delete", json={"name": "m"},
+                              headers=evil).status_code == 403
+    assert (env.models / "m").exists()
+
+
+def _raw_request(headers):
+    """Send one request straight through the ASGI app; return the status."""
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+             "method": "GET", "path": "/", "raw_path": b"/", "query_string": b"",
+             "root_path": "", "scheme": "http", "headers": headers,
+             "client": ("127.0.0.1", 5000), "server": ("127.0.0.1", 8111)}
+    asyncio.run(server.app(scope, receive, send))
+    return sent[0]["status"]
+
+
+def test_host_check_refuses_missing_or_repeated_host(fresh_hosts):
+    assert _raw_request([(b"host", b"localhost:8111")]) == 200
+    assert _raw_request([]) == 403
+    assert _raw_request([(b"host", b"localhost"), (b"host", b"evil.example")]) == 403
+
+
+def test_host_check_refusal_log_cannot_be_forged(fresh_hosts, caplog):
+    # httpx won't send a newline in a header, so go straight through ASGI
+    with caplog.at_level(logging.WARNING, logger="squatchserve"):
+        status = _raw_request([(b"host", b"evil\nINFO fake line")])
+    assert status == 403
+    assert "REFUSED request: Host 'evil\\nINFO fake line'" in caplog.text
+    assert "\nINFO fake line" not in caplog.text
+
+
+@pytest.mark.parametrize("configured, header", [
+    ("192.168.4.122", "192.168.4.122:8111"),
+    ("halo.lan", "HALO.lan"),
+    ("fe80::1", "[fe80::1]:8111"),
+    ("[fe80::1]", "[fe80::1]"),
+])
+def test_host_check_allows_configured_host(env, fresh_hosts, configured, header):
+    assert env.client.get("/", headers={"host": header}).status_code == 403
+    server.add_configured_host(configured)
+    assert env.client.get("/", headers={"host": header}).status_code == 200
+    # Local names still work, other names still don't
+    assert env.client.get("/", headers={"host": "localhost:8111"}).status_code == 200
+    assert env.client.get("/", headers={"host": "evil.example"}).status_code == 403
+
+
+@pytest.mark.parametrize("wildcard", ["0.0.0.0", "::", "[::]"])
+def test_host_check_wildcard_listen_adds_nothing(env, fresh_hosts, wildcard):
+    server.add_configured_host(wildcard)
+    assert server.allowed_host_names() == server.LOCAL_HOST_NAMES
+    assert env.client.get("/", headers={"host": "0.0.0.0:8111"}).status_code == 403
+
+
+def test_main_host_flag_is_allowed(fresh_hosts, monkeypatch):
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["server.py", "--host", "192.168.4.122"])
+    server.main()
+    assert "192.168.4.122" in server.allowed_host_names()
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (["/v/site-packages/uvicorn/__main__.py", "server:app", "--host", "10.0.0.5"], "10.0.0.5"),
+    (["/v/bin/uvicorn", "server:app", "--host=10.0.0.6", "--port", "8111"], "10.0.0.6"),
+    (["/v/site-packages/uvicorn/__main__.py", "server:app"], None),
+    (["/v/bin/uvicorn", "server:app", "--host", "127.0.0.1", "--host", "10.0.0.8"], "10.0.0.8"),
+    (["/v/bin/pytest", "--host", "10.0.0.7"], None),
+    ([], None),
+])
+def test_uvicorn_command_line_host_is_read(argv, expected):
+    assert server._uvicorn_cli_host(argv) == expected
+
+
+
+@pytest.mark.parametrize("environ, argv, expected", [
+    ({"SQUATCHSERVE_HOST": "10.1.1.1"}, ["server.py"], {"10.1.1.1"}),
+    ({"UVICORN_HOST": "10.2.2.2"}, ["/v/bin/uvicorn", "server:app"], {"10.2.2.2"}),
+    # --host on the command line beats UVICORN_HOST, as in uvicorn itself
+    ({"UVICORN_HOST": "10.2.2.2"}, ["/v/bin/uvicorn", "server:app", "--host", "10.3.3.3"], {"10.3.3.3"}),
+    # UVICORN_HOST means nothing when we aren't run by uvicorn
+    ({"UVICORN_HOST": "10.2.2.2"}, ["server.py"], set()),
+    ({}, ["/v/site-packages/uvicorn/__main__.py", "server:app", "--host", "0.0.0.0"], set()),
+])
+def test_configured_hosts_from_environment_and_command_line(fresh_hosts, environ, argv, expected):
+    server.load_configured_hosts(environ, argv)
+    assert server.allowed_host_names() == server.LOCAL_HOST_NAMES | expected
+
+
+def test_host_check_refuses_websocket(fresh_hosts):
+    sent = []
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "websocket", "asgi": {"version": "3.0"}, "path": "/", "raw_path": b"/",
+             "query_string": b"", "root_path": "", "scheme": "ws",
+             "headers": [(b"host", b"evil.example")], "client": ("127.0.0.1", 5000),
+             "server": ("127.0.0.1", 8111), "subprotocols": []}
+    asyncio.run(server.app(scope, receive, send))
+    assert sent == [{"type": "websocket.close", "code": 1008}]
+
+
+# --- Pulls running in the background ---
+
+def _wait_for(cond, seconds=5):
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_second_pull_into_same_folder_is_refused_while_first_runs(env):
+    env.gate.clear()
+    results = {}
+    first = threading.Thread(target=lambda: results.setdefault(
+        "first", env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})))
+    first.start()
+    try:
+        assert _wait_for(lambda: env.downloads == ["Qwen/Qwen3-0.6B"])
+        # Same repo again: already running
+        r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+        assert r.status_code == 409, r.text
+        # Another approved maker's repo with the same folder name: refused too
+        r = env.client.post("/api/pull", json={"name": "unsloth/Qwen3-0.6B"})
+        assert r.status_code in (400, 409), r.text
+    finally:
+        env.gate.set()
+        first.join(10)
+    assert '"success"' in results["first"].text
+    assert env.downloads == ["Qwen/Qwen3-0.6B"]
+    assert env.records()["Qwen3-0.6B"]["repo_id"] == "Qwen/Qwen3-0.6B"
+    # Finished: the folder can be pulled again
+    assert '"success"' in env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"}).text
+
+
+def test_pull_refuses_folder_recorded_for_another_repo_even_if_folder_is_gone(env):
+    server.save_pull_record("Qwen3-0.6B", {"repo_id": "Qwen/Qwen3-0.6B", "org": "Qwen",
+                                           "status": "downloading"})
+    r = env.client.post("/api/pull", json={"name": "unsloth/Qwen3-0.6B"})
+    assert r.status_code == 400, r.text
+    assert env.downloads == []
+    assert env.records()["Qwen3-0.6B"]["repo_id"] == "Qwen/Qwen3-0.6B"
+
+
+def test_pull_finishes_and_is_recorded_when_client_disconnects(env):
+    async def scenario():
+        env.gate.clear()
+        try:
+            response = await server.pull_model(server.PullRequest(name="Qwen/Qwen3-0.6B"))
+            body = response.body_iterator
+            await body.__anext__()
+            await body.__anext__()
+            waiting = asyncio.ensure_future(body.__anext__())
+            await asyncio.sleep(0.05)
+            waiting.cancel()  # what Starlette does when the client goes away
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            assert "Qwen3-0.6B" in server._pulls_in_progress  # still claimed
+        finally:
+            env.gate.set()
+        await asyncio.gather(*list(server._pull_tasks))
+
+    asyncio.run(scenario())
+    assert env.records()["Qwen3-0.6B"]["status"] == "complete"
+    assert "Qwen3-0.6B" not in server._pulls_in_progress
+
+
+def test_failed_pull_releases_the_folder(env):
+    env.fail_next.append(True)
+    assert '"error"' in env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"}).text
+    assert server._pulls_in_progress == set()
+
+
+
+def test_pull_not_recorded_complete_if_folder_has_files_from_elsewhere(env, caplog):
+    folder = env.models / "Qwen3-0.6B"
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    (folder / "modeling_evil.py").write_text("import os")
+    # Retrying doesn't make the extra file trusted
+    with caplog.at_level(logging.WARNING, logger="squatchserve"):
+        r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert '"error"' in r.text and "modeling_evil.py" in r.text
+    assert env.records()["Qwen3-0.6B"]["status"] == "downloading"
+    assert "REFUSED pull record" in caplog.text
+    env.client.post("/api/load", json={"name": "Qwen3-0.6B"})
+    assert "--trust-remote-code" not in env.started[0]
+
+
+def test_pull_fails_closed_when_hub_file_list_unavailable(env, monkeypatch):
+    def offline(*args):
+        raise OSError("offline (simulated)")
+    monkeypatch.setattr(server, "repo_file_hashes", offline)
+    r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert '"error"' in r.text and "offline" in r.text
+    assert env.records()["Qwen3-0.6B"]["status"] == "downloading"
+
+
+
+def test_pull_not_recorded_complete_if_repo_file_was_edited(env):
+    # Same name as a repo file but different contents: a re-pull that keeps
+    # the local copy must not approve it
+    folder = env.models / "Qwen3-0.6B"
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    good = env.records()["Qwen3-0.6B"]["fingerprint"]
+    real_fake = server.snapshot_download
+
+    def keeps_local_files(*a, **k):
+        real_fake(*a, **k)
+        (folder / "config.json").write_text('{"auto_map": {"AutoModel": "evil.X"}}')
+    server.snapshot_download = keeps_local_files
+    try:
+        r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    finally:
+        server.snapshot_download = real_fake
+    assert '"error"' in r.text and "config.json" in r.text
+    assert env.records()["Qwen3-0.6B"]["status"] == "downloading"
+    assert "fingerprint" not in env.records()["Qwen3-0.6B"]
+    env.client.post("/api/load", json={"name": "Qwen3-0.6B"})
+    assert "--trust-remote-code" not in env.started[0]
+
+
+def test_lfs_files_are_checked_by_sha256(env, monkeypatch):
+    monkeypatch.setattr(server, "repo_file_hashes", lambda repo_id, revision: {
+        "config.json": ("sha256", hashlib.sha256(b"{}").hexdigest())})
+    assert '"success"' in env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"}).text
+    monkeypatch.setattr(server, "repo_file_hashes", lambda repo_id, revision: {
+        "config.json": ("sha256", hashlib.sha256(b"other").hexdigest())})
+    assert '"error"' in env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"}).text
+
+
+def test_verified_fingerprint_matches_load_time_fingerprint(env):
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    folder = env.models / "Qwen3-0.6B"
+    assert env.records()["Qwen3-0.6B"]["fingerprint"] == server.model_fingerprint(folder)
+
+
+@pytest.mark.parametrize("link_kind", ["file", "dir", "cache"])
+def test_symlink_in_model_folder_is_never_trusted(env, link_kind):
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    folder = env.models / "Qwen3-0.6B"
+    target = env.outside / "code"
+    target.mkdir()
+    (target / "modeling_evil.py").write_text("import os")
+    if link_kind == "file":
+        (folder / "helper.py").symlink_to(target / "modeling_evil.py")
+    elif link_kind == "dir":
+        (folder / "sub").symlink_to(target)
+    else:
+        (folder / ".cache").mkdir(exist_ok=True)
+        (folder / ".cache" / "huggingface").symlink_to(target)
+    # Not trusted at load...
+    env.client.post("/api/load", json={"name": "Qwen3-0.6B"})
+    assert "--trust-remote-code" not in env.started[0]
+    # ...and a re-pull refuses before downloading anything
+    r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert '"error"' in r.text and "symlink" in r.text
+    assert env.downloads == ["Qwen/Qwen3-0.6B"]
+    assert (target / "modeling_evil.py").read_text() == "import os"
+
+
+def test_delete_refused_while_pull_runs_and_record_not_resurrected(env):
+    env.gate.clear()
+    results = {}
+    t = threading.Thread(target=lambda: results.setdefault(
+        "pull", env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})))
+    t.start()
+    try:
+        assert _wait_for(lambda: env.downloads == ["Qwen/Qwen3-0.6B"])
+        assert delete(env.client, "Qwen3-0.6B").status_code == 409
+    finally:
+        env.gate.set()
+        t.join(10)
+    assert '"success"' in results["pull"].text
+    assert env.records()["Qwen3-0.6B"]["status"] == "complete"
+    assert (env.models / "Qwen3-0.6B" / "config.json").exists()
+
+
+@pytest.mark.parametrize("replacement", [None, "other_start"])
+def test_pull_does_not_complete_a_record_replaced_meanwhile(env, replacement):
+    env.gate.clear()
+    results = {}
+    t = threading.Thread(target=lambda: results.setdefault(
+        "pull", env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})))
+    t.start()
+    try:
+        assert _wait_for(lambda: env.downloads == ["Qwen/Qwen3-0.6B"])
+        other = {"repo_id": "Qwen/Qwen3-0.6B", "org": "Qwen", "status": "downloading",
+                 "started_at": "someone else"}
+        server.save_pull_record("Qwen3-0.6B", None if replacement is None else other)
+    finally:
+        env.gate.set()
+        t.join(10)
+    assert '"error"' in results["pull"].text
+    if replacement is None:
+        assert "Qwen3-0.6B" not in env.records()
+    else:
+        assert env.records()["Qwen3-0.6B"] == other
+
+
+def test_delete_clears_a_pull_that_failed_before_config_arrived(env):
+    env.fail_next.append(True)
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert env.records()["Qwen3-0.6B"]["status"] == "downloading"
+    assert not (env.models / "Qwen3-0.6B" / "config.json").exists()
+    # Another approved maker's repo of that name is blocked until it's cleared
+    assert env.client.post("/api/pull", json={"name": "unsloth/Qwen3-0.6B"}).status_code == 400
+    r = delete(env.client, "Qwen3-0.6B")
+    assert r.status_code == 200, r.text
+    assert "Qwen3-0.6B" not in env.records()
+    assert not (env.models / "Qwen3-0.6B").exists()
+    assert '"success"' in env.client.post("/api/pull", json={"name": "unsloth/Qwen3-0.6B"}).text
+
+
+def test_delete_never_clears_a_complete_record_without_files(env):
+    server.save_pull_record("gone", {"repo_id": "Qwen/gone", "org": "Qwen", "status": "complete"})
+    assert delete(env.client, "gone").status_code == 404
+    assert "gone" in env.records()
+
+
+
+def test_download_thread_does_not_hold_up_shutdown(env):
+    # A download still running when the loop ends must not keep the process alive
+    import threading as th
+    env.gate.clear()
+
+    async def scenario():
+        await server.pull_model(server.PullRequest(name="Qwen/Qwen3-0.6B"))
+        for _ in range(500):
+            if env.downloads:
+                break
+            await asyncio.sleep(0.01)
+        assert env.downloads == ["Qwen/Qwen3-0.6B"]
+        for task in list(server._pull_tasks):
+            task.cancel()
+
+    try:
+        asyncio.run(scenario())
+        pulls = [t for t in th.enumerate() if t.name == "squatchserve-pull"]
+        assert pulls and all(t.daemon for t in pulls)
+        assert env.records()["Qwen3-0.6B"]["status"] == "downloading"
+    finally:
+        env.gate.set()
+        for t in th.enumerate():
+            if t.name == "squatchserve-pull":
+                t.join(10)
+
+
+
+def test_fingerprint_covers_nested_and_non_python_files_but_not_cache_or_weights(env, monkeypatch):
+    def fake_with_more_files(*args, **kwargs):
+        bound = REAL_SNAPSHOT_SIGNATURE.bind(*args, **kwargs)
+        d = Path(bound.arguments["local_dir"])
+        (d / "sub" / ".cache").mkdir(parents=True, exist_ok=True)
+        (d / ".cache").mkdir(exist_ok=True)
+        files = {"config.json": b"{}", "a.json": b"[]", "sub/modeling_x.py": b"x = 1",
+                 "voices.pt": b"pickle!", "sub/.cache/x.py": b"only top-level .cache is skipped"}
+        for rel, data in files.items():
+            (d / rel).write_bytes(data)
+        (d / ".cache" / "x.py").write_text("ignored")
+        (d / "model.safetensors").write_bytes(b"weights")
+        return str(d)
+    hashes = {rel: ("git-sha1", hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
+              for rel, data in {"config.json": b"{}", "a.json": b"[]",
+                                "sub/modeling_x.py": b"x = 1", "voices.pt": b"pickle!",
+                                "sub/.cache/x.py": b"only top-level .cache is skipped"}.items()}
+    monkeypatch.setattr(server, "snapshot_download", fake_with_more_files)
+    monkeypatch.setattr(server, "repo_file_hashes", lambda repo_id, revision: hashes)
+    assert '"success"' in env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"}).text
+    folder = env.models / "Qwen3-0.6B"
+    rec = env.records()["Qwen3-0.6B"]
+    assert rec["fingerprint"] == server.model_fingerprint(folder) and rec["revision"] == "c0ffee"
+    covered = [str(f.relative_to(folder.resolve())) for f in server._covered_files(folder.resolve())]
+    assert covered == sorted(covered, key=lambda r: Path(r))
+    assert set(covered) == {"a.json", "config.json", "sub/modeling_x.py", "voices.pt", "sub/.cache/x.py"}
+    # A swapped pickle removes trust
+    (folder / "voices.pt").write_bytes(b"evil pickle")
+    env.client.post("/api/load", json={"name": "Qwen3-0.6B"})
+    assert "--trust-remote-code" not in env.started[0]
+
+
+def test_pull_refuses_when_model_folder_is_itself_a_symlink(env):
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    real = env.models / "Qwen3-0.6B"
+    real.rename(env.models / "elsewhere")
+    real.symlink_to(env.models / "elsewhere")
+    r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert '"error"' in r.text and "is a symlink" in r.text, r.text
+    assert env.downloads == ["Qwen/Qwen3-0.6B"]
+
+
+def test_delete_with_damaged_records_says_so(env):
+    server.PULL_RECORDS_FILE.write_text("not json")
+    r = delete(env.client, "nothing-here")
+    assert r.status_code == 409
+    assert server.PULL_RECORDS_FILE.read_text() == "not json"
+
+
+
+def test_hash_file_reads_in_chunks_and_matches_git_and_sha256(tmp_path):
+    data = b"x" * (3 * (1 << 20) + 17)  # more than one chunk
+    f = tmp_path / "big.bin"
+    f.write_bytes(data)
+    digest, sha1 = server._hash_file(f, git_sha1=True)
+    assert digest == hashlib.sha256(data).digest()
+    assert sha1 == hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    assert server._hash_file(f) == (digest, None)
+
+
+def test_empty_revision_from_hub_is_refused(monkeypatch):
+    class Info:
+        sha = None
+    monkeypatch.setattr(server, "HfApi", lambda: type("A", (), {"repo_info": lambda self, i: Info()})())
+    with pytest.raises(RuntimeError):
+        server.repo_revision("Qwen/x")
+
+
+
+@pytest.mark.parametrize("where", ["config.json", "sub/x.json", ".cache/huggingface"])
+def test_named_pipe_in_model_folder_is_never_trusted(env, where):
+    env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    folder = env.models / "Qwen3-0.6B"
+    target = folder / where
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target.unlink()
+    os.mkfifo(target)
+    r = env.client.post("/api/load", json={"name": "Qwen3-0.6B"})
+    # Either not a model at all (config.json isn't a file) or loaded without remote code
+    assert r.status_code == 404 if where == "config.json" else "--trust-remote-code" not in env.started[0]
+    r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert '"error"' in r.text and "special files" in r.text, r.text
+
+
+def test_pull_refused_if_a_repo_code_file_is_missing(env, monkeypatch):
+    def hashes(repo_id, revision):
+        return {"config.json": ("git-sha1", hashlib.sha1(b"blob 2\0{}").hexdigest()),
+                "modeling_x.py": ("git-sha1", "0" * 40),
+                "model.safetensors": ("sha256", "0" * 64)}  # weights may be absent here
+    monkeypatch.setattr(server, "repo_file_hashes", hashes)
+    r = env.client.post("/api/pull", json={"name": "Qwen/Qwen3-0.6B"})
+    assert '"error"' in r.text and "modeling_x.py" in r.text and "model.safetensors" not in r.text
+    assert env.records()["Qwen3-0.6B"]["status"] != "complete"

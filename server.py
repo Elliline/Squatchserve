@@ -54,6 +54,137 @@ logger = logging.getLogger("squatchserve")
 
 app = FastAPI(title="SquatchServe", description="Local LLM Inference Server")
 
+
+# --- Safety: only answer requests addressed to this machine (DNS rebinding) ---
+#
+# A web page can point its own domain name at 127.0.0.1 and then talk to us
+# with the browser's help. The browser still sends the page's domain in the
+# Host header, so refusing every Host that isn't a local name blocks that.
+
+LOCAL_HOST_NAMES = {"localhost", "127.0.0.1", "[::1]"}
+# Listen addresses that mean "every interface": never valid as a Host header.
+_WILDCARD_HOSTS = {"0.0.0.0", "[::]"}
+_PORT_RE = re.compile(r"[0-9]{1,5}")
+_configured_hosts: set[str] = set()
+
+
+def _normalize_host_name(name: str) -> Optional[str]:
+    """Lower-case a host name; put IPv6 addresses in [brackets], written
+    the short way (so [0:0:0:0:0:0:0:1] and [::1] match)."""
+    import ipaddress
+    name = name.strip().lower()
+    if not name:
+        return None
+    inner = name[1:-1] if name.startswith("[") and name.endswith("]") else name
+    if ":" in inner:
+        try:
+            return f"[{ipaddress.IPv6Address(inner).compressed}]"
+        except ValueError:
+            return None
+    if "[" in name or "]" in name:
+        return None
+    return name
+
+
+def host_header_name(value: str) -> Optional[str]:
+    """The host part of a Host header ('localhost:8111' -> 'localhost',
+    '[::1]:8111' -> '[::1]'), or None if the header is malformed."""
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        name, rest = value[:end + 1], value[end + 1:]
+        if rest and not (rest.startswith(":") and _PORT_RE.fullmatch(rest[1:])):
+            return None
+    else:
+        name, sep, port = value.partition(":")
+        if sep and not _PORT_RE.fullmatch(port):
+            return None
+    return _normalize_host_name(name)
+
+
+def add_configured_host(host: Optional[str]):
+    """Also accept requests addressed to the --host SquatchServe listens on.
+    Wildcards (0.0.0.0, ::) are not host names, so they add nothing."""
+    name = _normalize_host_name(host) if isinstance(host, str) else None
+    if not name:
+        return
+    if name in _WILDCARD_HOSTS:
+        logger.warning(f"Listening on {host}: requests are still only accepted when addressed "
+                       f"to {', '.join(sorted(allowed_host_names()))} (DNS-rebinding protection)")
+        return
+    _configured_hosts.add(name)
+
+
+def allowed_host_names() -> set[str]:
+    return LOCAL_HOST_NAMES | _configured_hosts
+
+
+def _is_uvicorn_command(argv: list[str]) -> bool:
+    # `uvicorn ...` -> argv[0] is .../uvicorn; `python -m uvicorn ...` -> .../uvicorn/__main__.py
+    first = Path(argv[0]) if argv else None
+    return first is not None and "uvicorn" in (first.name, first.parent.name)
+
+
+def _uvicorn_cli_host(argv: list[str]) -> Optional[str]:
+    """The --host given on a `uvicorn server:app --host X` command line
+    (the last one, as uvicorn itself uses the last)."""
+    if not _is_uvicorn_command(argv):
+        return None
+    found = None
+    for i, arg in enumerate(argv):
+        if arg == "--host" and i + 1 < len(argv):
+            found = argv[i + 1]
+        elif arg.startswith("--host="):
+            found = arg.split("=", 1)[1]
+    return found
+
+
+def load_configured_hosts(environ, argv):
+    """Hosts given outside main(): our own env var, and uvicorn's (when run
+    directly as `python -m uvicorn server:app --host X`; its UVICORN_HOST
+    only counts when there is no --host on the command line)."""
+    add_configured_host(environ.get("SQUATCHSERVE_HOST"))
+    cli_host = _uvicorn_cli_host(argv)
+    if cli_host is not None:
+        add_configured_host(cli_host)
+    elif _is_uvicorn_command(argv):
+        add_configured_host(environ.get("UVICORN_HOST"))
+
+
+load_configured_hosts(os.environ, sys.argv)
+
+
+class HostCheckMiddleware:
+    """Refuse any HTTP request whose Host header isn't an allowed local name."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        hosts = [v.decode("latin-1") for k, v in scope.get("headers", []) if k == b"host"]
+        name = host_header_name(hosts[0]) if len(hosts) == 1 else None
+        if name is not None and name in allowed_host_names():
+            return await self.app(scope, receive, send)
+
+        shown = hosts[0] if len(hosts) == 1 else (f"{len(hosts)} Host headers" if hosts else "no Host header")
+        client = (scope.get("client") or ("?",))[0]
+        logger.warning(f"REFUSED request: Host {shown!r} is not allowed "
+                       f"(client={client!r}, path={scope.get('path', '')!r})")
+        if scope["type"] == "websocket":
+            return await send({"type": "websocket.close", "code": 1008})
+        allowed = ", ".join(sorted(allowed_host_names()))
+        response = JSONResponse(status_code=403, content={
+            "error": f"Refused: this request was addressed to {shown!r}. SquatchServe only "
+                     f"answers requests addressed to {allowed} (with or without the port). "
+                     f"This blocks web pages from reaching it through DNS rebinding."})
+        await response(scope, receive, send)
+
+
+app.add_middleware(HostCheckMiddleware)
+
 # Track loaded models: model_name -> WorkerProcess
 loaded_models: dict[str, "WorkerProcess"] = {}
 
@@ -399,19 +530,147 @@ def save_pull_record(folder: str, record: Optional[dict]):
     tmp.replace(PULL_RECORDS_FILE)
 
 
+def find_symlinks(model_dir: Path) -> list[str]:
+    """Every entry anywhere inside a model folder (.cache included) that is
+    a symlink or anything but a plain file or folder (named pipe, socket,
+    device), without following links. Such a folder is never trusted:
+    what's read through these can change without its hash changing."""
+    import stat
+    root = model_dir.resolve()
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            path = Path(dirpath, name)
+            try:
+                mode = path.lstat().st_mode
+            except OSError:
+                continue  # vanished meanwhile
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                found.append(str(path.relative_to(root)))
+    return sorted(found)
+
+
+# Weight formats that can't run code when loaded; every other file in a
+# model folder is checked and fingerprinted (incl. .bin/.pt/.pkl pickles,
+# which a model's own code may load).
+_INERT_WEIGHT_SUFFIXES = (".safetensors", ".gguf")
+
+
+def _covered_files(root: Path) -> list[Path]:
+    """The files that can decide what code a model runs: every file in the
+    folder (any depth, not following links) except .cache and safetensors/
+    gguf weights. Fixed order, so fingerprints are stable."""
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d != ".cache"] if Path(dirpath) == root else dirnames
+        for name in filenames:
+            f = Path(dirpath, name)
+            if f.is_file() and not f.is_symlink() and not name.endswith(_INERT_WEIGHT_SUFFIXES):
+                files.append(f)
+    return sorted(files)
+
+
+def _hash_file(path: Path, git_sha1: bool = False) -> tuple[bytes, Optional[str]]:
+    """(sha256 digest, git blob sha1 hex or None), reading the file once in
+    1 MiB chunks so big files don't have to fit in memory."""
+    import hashlib
+    sha256 = hashlib.sha256()
+    sha1 = None
+    if git_sha1:
+        sha1 = hashlib.sha1(b"blob %d\0" % path.stat().st_size)
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            sha256.update(chunk)
+            if sha1 is not None:
+                sha1.update(chunk)
+    return sha256.digest(), (sha1.hexdigest() if sha1 is not None else None)
+
+
+def _fingerprint_from(root: Path, digests: dict[Path, bytes]) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for f in sorted(digests):
+        h.update(str(f.relative_to(root)).encode() + b"\0")
+        h.update(digests[f])
+    return h.hexdigest()
+
+
 def model_fingerprint(model_dir: Path) -> str:
-    """Hash of the files that decide what code a model runs: every .py file
-    and the top-level .json files (config.json's auto_map, tokenizer config).
-    Weights are not included."""
+    """Hash of the files _covered_files lists. A folder containing any
+    symlink gets a value no pull ever records, so it is never trusted
+    (files behind a symlink could change without the hash noticing)."""
     import hashlib
     root = model_dir.resolve()
-    files = sorted(set(root.glob("*.json")) | set(root.rglob("*.py")))
-    h = hashlib.sha256()
-    for f in files:
-        if f.is_file() and ".cache" not in f.relative_to(root).parts:
-            h.update(str(f.relative_to(root)).encode() + b"\0")
-            h.update(hashlib.sha256(f.read_bytes()).digest())
-    return h.hexdigest()
+    links = find_symlinks(root)
+    if links:
+        return "contains-symlinks-or-special-files:" + ",".join(links)
+    return _fingerprint_from(root, {f: _hash_file(f)[0] for f in _covered_files(root)})
+
+
+def repo_revision(model_id: str) -> str:
+    """The commit the repo's main branch points to now."""
+    sha = HfApi().repo_info(model_id).sha
+    if not sha:
+        raise RuntimeError(f"the Hub gave no commit id for {model_id}; try again")
+    return sha
+
+
+def repo_file_hashes(model_id: str, revision: str) -> dict[str, tuple[str, str]]:
+    """{path: (kind, hash)} for every file in a Hugging Face repo, as the Hub
+    publishes them: ("sha256", ...) for LFS files, else ("git-sha1", blob id).
+    Needs the network; raises if the Hub can't be reached."""
+    hashes = {}
+    for entry in HfApi().list_repo_tree(model_id, recursive=True, revision=revision):
+        blob_id = getattr(entry, "blob_id", None)
+        if blob_id is None:
+            continue  # a folder
+        lfs = getattr(entry, "lfs", None)
+        sha256 = (lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)) if lfs else None
+        hashes[entry.path] = ("sha256", sha256) if sha256 else ("git-sha1", blob_id)
+    return hashes
+
+
+def verify_against_repo_and_fingerprint(model_id: str, model_dir: Path, revision: str) -> str:
+    """Before a pull is recorded as complete: every file the fingerprint
+    covers must be in the repo with exactly the Hub's contents, and the
+    folder must hold no symlinks. Returns the fingerprint, computed from
+    the same bytes that were checked.
+
+    huggingface_hub keeps files already in a folder without re-reading
+    them (and keeps them when the Hub can't be reached), so without this a
+    re-pull could record someone's edited or added code as the org's own.
+    Asking the Hub for the hashes also makes an offline pull fail."""
+    import hashlib
+    root = model_dir.resolve()
+    links = find_symlinks(root)
+    if links:
+        logger.warning(f"REFUSED pull record for {model_id!r}: symlinks/special files in the folder: {links}")
+        raise RuntimeError(f"{model_dir.name} contains symlinks or special files ({', '.join(links)}). "
+                           f"Delete the folder and pull again.")
+    expected = repo_file_hashes(model_id, revision)
+    digests, bad = {}, []
+    for f in _covered_files(root):
+        rel = str(f.relative_to(root))
+        kind, want = expected.get(rel, (None, None))
+        digests[f], sha1 = _hash_file(f, git_sha1=(kind == "git-sha1"))
+        if kind == "sha256":
+            ok = digests[f].hex() == want
+        elif kind == "git-sha1":
+            ok = sha1 == want
+        else:
+            ok = False  # not in the repo at all
+        if not ok:
+            bad.append(rel)
+    # Every repo file that can carry code must be here as a plain file
+    present = {str(f.relative_to(root)) for f in digests}
+    bad += sorted(rel for rel in expected
+                  if not rel.endswith(_INERT_WEIGHT_SUFFIXES) and rel not in present)
+    if bad:
+        logger.warning(f"REFUSED pull record for {model_id!r}: files not in the repo, changed or missing: {bad}")
+        raise RuntimeError(
+            f"{model_dir.name} has files that are not part of {model_id}, differ from it, "
+            f"or are missing: {', '.join(bad)}. Delete the folder and pull again.")
+    return _fingerprint_from(root, digests)
 
 
 def detect_model_org(model_path: Path) -> tuple[Optional[str], str]:
@@ -466,9 +725,14 @@ def check_pull_allowed(model_id) -> tuple[str, Path]:
     # Don't download into a folder that came from somewhere else: its leftover
     # files would then be trusted as this org's. Re-pulling the same repo
     # (e.g. retrying a failed pull) is fine.
+    record = load_pull_records().get(repo)
+    same_repo = isinstance(record, dict) and str(record.get("repo_id", "")).lower() == model_id.lower()
+    if record is not None and not same_repo:
+        _refuse("pull", model_id,
+                f"the folder name '{repo}' is recorded as coming from "
+                f"{record.get('repo_id') if isinstance(record, dict) else 'an unreadable entry'}; "
+                f"delete that model first")
     if local_path.exists() or local_path.is_symlink():
-        record = load_pull_records().get(repo)
-        same_repo = isinstance(record, dict) and str(record.get("repo_id", "")).lower() == model_id.lower()
         if not same_repo:
             _refuse("pull", model_id,
                     f"a folder named '{repo}' already exists in {MODELS_DIR} and was not pulled "
@@ -479,7 +743,8 @@ def check_pull_allowed(model_id) -> tuple[str, Path]:
 async def spawn_worker(model_name: str, action: str) -> "WorkerProcess":
     """Find, safety-check and start a worker for model_name."""
     model_path, is_gguf = find_model_path(model_name, action)
-    trust, org = decide_trust_remote_code(model_name, model_path, is_gguf)
+    # In a thread: the fingerprint reads every non-weight file of the model
+    trust, org = await asyncio.to_thread(decide_trust_remote_code, model_name, model_path, is_gguf)
     if trust:
         logger.warning(f"REMOTE CODE LOAD: model={model_name!r} org={org!r} "
                        f"time={datetime.now(timezone.utc).isoformat()}")
@@ -711,6 +976,83 @@ async def chat(request: ChatRequest):
         }
 
 
+# Folder names with a pull running now, and the running pull tasks (kept
+# referenced so they aren't garbage-collected mid-download).
+_pulls_in_progress: set[str] = set()
+_pull_tasks: set[asyncio.Task] = set()
+
+
+async def _in_daemon_thread(func, *args, **kwargs):
+    """Like asyncio.to_thread, but in a daemon thread: stopping the server
+    doesn't wait for a multi-GB download to finish (the abandoned pull's
+    record stays "downloading", so it is never trusted)."""
+    import contextvars
+    import threading
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    context = contextvars.copy_context()
+
+    def settle(result, error):
+        if not future.done():
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+    def run():
+        try:
+            result, error = context.run(func, *args, **kwargs), None
+        except Exception as e:  # passed to the awaiting task
+            result, error = None, e
+        try:
+            loop.call_soon_threadsafe(settle, result, error)
+        except RuntimeError:
+            pass  # the loop has closed: the server stopped meanwhile
+
+    threading.Thread(target=run, name="squatchserve-pull", daemon=True).start()
+    return await future
+
+
+async def _run_pull(model_id: str, record: dict, local_path: Path):
+    """Download one repo into local_path and mark its pull record complete."""
+    local_name = local_path.name
+    try:
+        # Files written to local_dir are real files, not links into a cache
+        # (the old local_dir_use_symlinks setting is gone; the installed
+        # huggingface_hub 2.x rejects it). In a thread, so a long download
+        # doesn't freeze the server.
+        # huggingface_hub writes through symlinks: don't start into one
+        if local_path.is_symlink():
+            raise RuntimeError(f"{local_name} is a symlink; remove it and pull again")
+        if local_path.exists() and (links := await asyncio.to_thread(find_symlinks, local_path)):
+            raise RuntimeError(f"{local_name} contains symlinks or special files ({', '.join(links)}); "
+                               f"delete the folder and pull again")
+        # Download and check one fixed commit, so a push meanwhile can't mix them
+        revision = await _in_daemon_thread(repo_revision, model_id)
+        record["revision"] = revision
+        await _in_daemon_thread(snapshot_download, repo_id=model_id, revision=revision,
+                                local_dir=str(local_path))
+        fingerprint = await _in_daemon_thread(verify_against_repo_and_fingerprint,
+                                              model_id, local_path, revision)
+        # The model may have been deleted (or re-pulled) meanwhile: only
+        # complete the record this pull started
+        current = _read_pull_records().get(local_name)
+        if not (isinstance(current, dict) and current.get("started_at") == record["started_at"]
+                and current.get("repo_id") == model_id):
+            raise RuntimeError(f"the pull record for {local_name} changed during the download "
+                               f"(deleted?); not marking it complete")
+        # Only a finished pull counts as confirmed
+        save_pull_record(local_name, {**record, "status": "complete",
+                                      "pulled_at": datetime.now(timezone.utc).isoformat(),
+                                      "fingerprint": fingerprint})
+        logger.info(f"Pulled {model_id!r} into {local_name!r}")
+    except Exception as e:
+        logger.error(f"Pull of {model_id!r} failed: {e}")
+        raise
+    finally:
+        _pulls_in_progress.discard(local_name)
+
+
 @app.post("/api/pull")
 async def pull_model(request: PullRequest):
     """Download model from HuggingFace."""
@@ -727,29 +1069,36 @@ async def pull_model(request: PullRequest):
         raise HTTPException(status_code=409, detail=str(e))
     local_name = local_path.name
 
+    # One pull per folder at a time. Checked and claimed with no await in
+    # between, so two requests can't both pass.
+    if local_name in _pulls_in_progress:
+        logger.warning(f"REFUSED pull: {model_id!r} - a pull into {local_name!r} is already running")
+        raise HTTPException(status_code=409, detail=(
+            f"A download into '{local_name}' is already running; wait for it to finish."))
+    record = {"repo_id": model_id, "org": org, "status": "downloading",
+              "started_at": datetime.now(timezone.utc).isoformat()}
+    try:
+        save_pull_record(local_name, record)
+    except PullRecordsUnreadable as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    _pulls_in_progress.add(local_name)
+
+    # The download runs as its own task, not inside the response: if the
+    # client disconnects it still finishes and its record is still written,
+    # and the folder stays claimed until then.
+    task = asyncio.create_task(_run_pull(model_id, record, local_path))
+    _pull_tasks.add(task)
+    task.add_done_callback(_pull_tasks.discard)
+
     async def download_stream():
-        record = {"repo_id": model_id, "org": org, "status": "downloading",
-                  "started_at": datetime.now(timezone.utc).isoformat()}
+        yield json.dumps({"status": f"pulling {model_id}"}) + "\n"
+        yield json.dumps({"status": f"downloading to {local_path}"}) + "\n"
         try:
-            save_pull_record(local_name, record)
-            yield json.dumps({"status": f"pulling {model_id}"}) + "\n"
-
-            yield json.dumps({"status": f"downloading to {local_path}"}) + "\n"
-
-            # Download using huggingface_hub
-            snapshot_download(
-                repo_id=model_id,
-                local_dir=str(local_path),
-                local_dir_use_symlinks=False
-            )
-
-            # Only a finished pull counts as confirmed
-            save_pull_record(local_name, {**record, "status": "complete",
-                                          "pulled_at": datetime.now(timezone.utc).isoformat(),
-                                          "fingerprint": model_fingerprint(local_path)})
-
+            await asyncio.shield(task)
             yield json.dumps({"status": "success", "model": local_name}) + "\n"
-
+        except asyncio.CancelledError:
+            logger.info(f"Client stopped waiting for pull of {model_id!r}; it continues in the background")
+            raise
         except Exception as e:
             yield json.dumps({"error": str(e)}) + "\n"
 
@@ -757,6 +1106,35 @@ async def pull_model(request: PullRequest):
         download_stream(),
         media_type="application/x-ndjson"
     )
+
+
+def _refuse_if_pull_running(model_name: str):
+    if model_name in _pulls_in_progress or model_name.removesuffix(".gguf") in _pulls_in_progress:
+        logger.warning(f"REFUSED delete: name={model_name!r} - a pull into it is running")
+        raise HTTPException(status_code=409, detail=(
+            f"A download into '{model_name}' is running; wait for it to finish, then delete."))
+
+
+def _clear_unfinished_pull(name: str) -> bool:
+    """Remove what a pull that never finished left behind (its record and
+    a partial folder with no config.json), so the name can be used again.
+    Only for records not marked complete; a symlink is never followed."""
+    record = _read_pull_records().get(name)  # damaged file: raises, nothing deleted
+    if not isinstance(record, dict) or record.get("status") == "complete":
+        return False
+    path = MODELS_DIR / name
+    if path.is_symlink():
+        return False
+    if path.exists():
+        if not (path.is_dir() and _is_direct_child_of_models_dir(path)):
+            return False
+        import shutil
+        # The unresolved path: rmtree refuses a symlink there, so swapping one
+        # in after the checks above can't redirect the delete
+        logger.info(f"Deleting unfinished pull folder {name!r} at {path}")
+        shutil.rmtree(path)
+    save_pull_record(name, None)
+    return True
 
 
 @app.delete("/api/delete")
@@ -771,6 +1149,8 @@ async def delete_model(request: DeleteRequest):
             _refuse("delete", model_name, f"{problem} (models must be inside {MODELS_DIR})")
         except UnsafeModelName as e:
             raise HTTPException(status_code=400, detail=str(e))
+
+    _refuse_if_pull_running(model_name)
 
     async def unload_if_loaded():
         if model_name in loaded_models:
@@ -792,9 +1172,19 @@ async def delete_model(request: DeleteRequest):
         raise HTTPException(status_code=409, detail=str(e))
     except FileNotFoundError:
         await unload_if_loaded()  # files already gone: still free the memory
+        _refuse_if_pull_running(model_name)  # one may have started during the await
+        try:
+            cleared = _clear_unfinished_pull(model_name)
+        except PullRecordsUnreadable as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except OSError as e:
+            raise HTTPException(status_code=500, detail=f"Could not delete {model_name}: {e}")
+        if cleared:
+            return {"status": "deleted", "model": model_name}
         raise HTTPException(status_code=404, detail=f"Model not found: {model_name}")
 
     await unload_if_loaded()
+    _refuse_if_pull_running(model_name)  # one may have started during the await
     import shutil
     logger.info(f"Deleting model {model_name!r} at {real}")
     if real.is_dir():
@@ -829,6 +1219,9 @@ async def shutdown():
             pass
     for worker in loaded_models.values():
         await worker.stop()
+    if _pulls_in_progress:
+        logger.warning(f"Stopping with pulls unfinished: {sorted(_pulls_in_progress)} "
+                       f"(their records stay 'downloading'; pull again to finish them)")
 
 
 def parse_args(argv=None):
@@ -849,6 +1242,7 @@ def parse_args(argv=None):
 def main():
     import uvicorn
     args = parse_args()
+    add_configured_host(args.host)
     if args.host != DEFAULT_HOST:
         logger.warning(f"Listening on {args.host}, not just this machine. There is no login on this API.")
     uvicorn.run(app, host=args.host, port=args.port)
