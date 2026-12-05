@@ -248,8 +248,15 @@ class WorkerProcess:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # Native libraries may write non-UTF-8 bytes to stderr: never
+            # let that kill the reader (the pipe would fill and hang)
+            encoding="utf-8",
+            errors="replace",
             bufsize=1
         )
+        # Read the worker's stderr all the time: if nobody reads it, the pipe
+        # fills (64 KB) and the worker blocks mid-load or mid-generation.
+        self._start_stderr_reader()
 
         # Wait for ready signal (may get loading messages first)
         while True:
@@ -262,6 +269,32 @@ class WorkerProcess:
 
         self.loaded_at = time.time()
         self.last_used = time.time()
+
+    def _start_stderr_reader(self):
+        import collections
+        import threading
+        tail = self.stderr_tail = collections.deque(maxlen=40)
+        process, name = self.process, self.model_name
+
+        def pump():
+            try:
+                # readline(4096): a huge line without a newline can't fill memory
+                while line := process.stderr.readline(4096):
+                    line = line.rstrip()
+                    if line:
+                        tail.append(line[-2000:])
+                        logger.info(f"[worker {name}] {line[-500:]!r}")
+            except Exception as e:
+                logger.error(f"[worker {name}] stderr reader stopped: {e!r}")
+                # keep draining so the worker can never block on a full pipe
+                try:
+                    while process.stderr.buffer.read(65536):
+                        pass
+                except Exception:
+                    pass
+
+        self._stderr_thread = threading.Thread(target=pump, name=f"stderr-{name}", daemon=True)
+        self._stderr_thread.start()
 
     async def stop(self):
         """Kill the worker subprocess - releases all VRAM."""
@@ -300,8 +333,11 @@ class WorkerProcess:
         if not line:
             # Check if process died
             if self.process.poll() is not None:
-                stderr = self.process.stderr.read()
-                raise RuntimeError(f"Worker died: {stderr}")
+                thread = getattr(self, "_stderr_thread", None)
+                if thread is not None:
+                    await loop.run_in_executor(None, thread.join, 5)
+                stderr = "\n".join(list(getattr(self, "stderr_tail", ())))
+                raise RuntimeError(f"Worker died (exit {self.process.returncode}): {stderr}")
             return {}
         return json.loads(line.strip())
 
@@ -332,6 +368,7 @@ class ChatRequest(BaseModel):
     messages: list[dict]
     stream: bool = True
     options: dict = {}
+    think: Optional[bool] = None  # Ollama's switch: False = thinking off, None = model default
 
 class PullRequest(BaseModel):
     name: str  # HuggingFace model ID
@@ -945,7 +982,8 @@ async def chat(request: ChatRequest):
         "messages": request.messages,
         "stream": request.stream,
         "max_tokens": request.options.get("num_predict", 512),
-        "temperature": request.options.get("temperature", 0.7)
+        "temperature": request.options.get("temperature", 0.7),
+        "think": request.think,
     }
 
     if request.stream:

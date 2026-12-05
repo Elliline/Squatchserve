@@ -13,6 +13,10 @@ from pathlib import Path
 # Never download "kernels" from the Hugging Face Hub: that is code from
 # outside approved_orgs.json. Must be set before transformers is imported.
 os.environ["USE_HUB_KERNELS"] = "NO"
+# tiktoken (used by some tokenizers, e.g. Qwen4's) otherwise copies vocab
+# files into a shared /tmp cache and later trusts whatever it finds there.
+# An empty value turns that cache off: vocab is read from the model folder.
+os.environ["TIKTOKEN_CACHE_DIR"] = ""
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
@@ -58,6 +62,55 @@ def safe_attention_override(model_path: str):
     return None
 
 
+def _read_config(model_path: str) -> dict:
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+        return config if isinstance(config, dict) else {}
+    except Exception:
+        return {}
+
+
+def choose_dtype(config: dict):
+    """bfloat16 for models stored in bfloat16 when the GPU supports it
+    (fp16 can overflow on them); float16 otherwise, as before."""
+    stored = config.get("torch_dtype") or config.get("dtype")
+    text = config.get("text_config")
+    if not stored and isinstance(text, dict):
+        stored = text.get("torch_dtype") or text.get("dtype")
+    if stored == "bfloat16" and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
+def fp8_dequantize_config(config: dict):
+    """For an FP8 checkpoint, a quantization config that converts the FP8
+    weights to the load dtype as they are read.
+
+    transformers only runs FP8 maths through a kernel it downloads from the
+    Hugging Face Hub (kernels-community/finegrained-fp8), which SquatchServe
+    never allows (USE_HUB_KERNELS=NO). Converting while loading needs no
+    downloaded code. Big FP8 embedding tables that the checkpoint lists in
+    modules_to_convert stay FP8 (transformers rescales the rows it looks up).
+    Returns None for any other model."""
+    q = config.get("quantization_config")
+    # transformers handles "mxfp8" with the same FP8 config and quantizer
+    if not (isinstance(q, dict) and q.get("quant_method") in ("fp8", "mxfp8")):
+        return None
+    from transformers import FineGrainedFP8Config
+    # Start from the checkpoint's own settings: the loading attributes passed
+    # here (incl. modules_to_not_convert) replace the checkpoint's.
+    fields = {k: v for k, v in q.items() if k != "quant_method"}
+    return FineGrainedFP8Config(**{**fields, "dequantize": True})
+
+
+def _has_own_chat_template(tokenizer) -> bool:
+    """True for tokenizers that render chats in code (their class overrides
+    apply_chat_template, like Qwen4's) rather than with a Jinja template."""
+    from transformers import PreTrainedTokenizerBase
+    own = getattr(type(tokenizer), "apply_chat_template", None)
+    return own is not None and own is not PreTrainedTokenizerBase.apply_chat_template
+
+
 class ModelWorker:
     def __init__(self, model_path: str, is_gguf: bool = False, trust_remote_code: bool = False):
         self.model_path = model_path
@@ -89,11 +142,17 @@ class ModelWorker:
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+        config = _read_config(self.model_path)
         load_kwargs = dict(
-            torch_dtype=torch.float16,  # fp16 only for RTX 3090
+            dtype=choose_dtype(config),
             device_map="auto",
             trust_remote_code=self.trust_remote_code,
         )
+        fp8 = fp8_dequantize_config(config)
+        if fp8 is not None:
+            print("FP8 checkpoint: converting weights while loading (no Hub FP8 kernel)",
+                  file=sys.stderr, flush=True)
+            load_kwargs["quantization_config"] = fp8
         override = safe_attention_override(self.model_path)
         if override:
             load_kwargs["attn_implementation"] = override
@@ -139,9 +198,16 @@ class ModelWorker:
             yield from self._generate_transformers(prompt, max_tokens, temperature, stream, stop)
 
     def _generate_transformers(self, prompt: str, max_tokens: int, temperature: float,
-                                stream: bool, stop: list):
-        """Generate with transformers model."""
-        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
+                                stream: bool, stop: list, inputs=None):
+        """Generate with transformers model, from a text prompt or from
+        already-tokenized inputs (input_ids, attention_mask)."""
+        if inputs is None:
+            inputs = self.tokenizer(prompt, return_tensors="pt")
+        if isinstance(inputs, torch.Tensor):
+            inputs = {"input_ids": inputs}
+        inputs = {k: v.to(self.model.device) for k, v in dict(inputs).items() if hasattr(v, "to")}
+        if "input_ids" not in inputs:
+            raise ValueError("the tokenizer returned no input_ids tensor for this prompt")
 
         if stream:
             streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=True)
@@ -155,7 +221,23 @@ class ModelWorker:
                 "pad_token_id": self.tokenizer.pad_token_id,
             }
 
-            thread = Thread(target=self.model.generate, kwargs=generation_kwargs)
+            failure = []
+
+            def run_generate():
+                # If generate fails (e.g. out of memory), end the stream and
+                # report it instead of leaving the reader waiting forever
+                try:
+                    self.model.generate(**generation_kwargs)
+                except Exception as e:
+                    failure.append(e)
+                    try:
+                        streamer.end()
+                    except Exception:
+                        # end() re-decodes cached tokens and can fail the
+                        # same way; stop the reader directly instead
+                        streamer.text_queue.put(streamer.stop_signal)
+
+            thread = Thread(target=run_generate)
             thread.start()
 
             full_response = ""
@@ -174,6 +256,8 @@ class ModelWorker:
                 yield {"token": text, "done": False}
 
             thread.join()
+            if failure:
+                raise RuntimeError(f"generation failed: {failure[0]}") from failure[0]
             yield {"token": "", "done": True}
         else:
             with torch.no_grad():
@@ -212,19 +296,31 @@ class ModelWorker:
             yield {"token": output["choices"][0]["text"], "done": True}
 
     def chat(self, messages: list, max_tokens: int = 512, temperature: float = 0.7,
-             stream: bool = True):
+             stream: bool = True, think=None):
         """Chat completion - convert messages to prompt and generate."""
         if self.is_gguf:
             # GGUF chat
             yield from self._chat_gguf(messages, max_tokens, temperature, stream)
         else:
             # Build prompt from messages using chat template if available
-            if hasattr(self.tokenizer, 'apply_chat_template'):
-                prompt = self.tokenizer.apply_chat_template(
+            if getattr(self.tokenizer, "chat_template", None) or _has_own_chat_template(self.tokenizer):
+                # think=True/False switches the model's thinking on/off
+                # (Ollama's "think"); None leaves the template's default
+                extra = {} if think is None else {"enable_thinking": bool(think)}
+                # Tokenize in the template call: some tokenizers (e.g. Qwen4's)
+                # only support that, and it avoids re-tokenizing rendered text
+                # (which can add a second BOS or split special tokens).
+                inputs = self.tokenizer.apply_chat_template(
                     messages,
-                    tokenize=False,
-                    add_generation_prompt=True
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                    **extra
                 )
+                yield from self._generate_transformers(None, max_tokens, temperature, stream,
+                                                       None, inputs=inputs)
+                return
             else:
                 # Fallback: simple format
                 prompt = ""
@@ -298,7 +394,8 @@ class ModelWorker:
                         messages=request.get("messages", []),
                         max_tokens=request.get("max_tokens", 512),
                         temperature=request.get("temperature", 0.7),
-                        stream=request.get("stream", True)
+                        stream=request.get("stream", True),
+                        think=request.get("think")
                     ):
                         self._send(chunk)
 
