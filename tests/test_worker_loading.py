@@ -318,3 +318,46 @@ def test_stream_ends_even_if_the_streamer_cannot_flush(monkeypatch):
     gen = w._generate_transformers(None, 5, 0, True, None, inputs={"input_ids": torch.tensor([[5]])})
     with pytest.raises(RuntimeError, match="undecodable"):
         list(gen)
+
+
+
+def _tokenizer_loader(monkeypatch, fail_main):
+    calls = []
+
+    class Tok:
+        pad_token = "x"
+
+        @staticmethod
+        def from_pretrained(path, **kw):
+            calls.append(kw)
+            if fail_main and "subfolder" not in kw:
+                raise ImportError("This modeling file requires the following packages that were "
+                                  "not found in your environment: xgrammar")
+            return Tok()
+
+    monkeypatch.setattr(worker, "AutoTokenizer", Tok)
+    return calls
+
+
+def test_tokenizer_falls_back_to_compat_without_model_code(monkeypatch, tmp_path):
+    calls = _tokenizer_loader(monkeypatch, fail_main=True)
+    (tmp_path / "tokenizer-compat").mkdir()
+    (tmp_path / "tokenizer-compat" / "tokenizer_config.json").write_text("{}")
+    tok = worker.ModelWorker(str(tmp_path), trust_remote_code=True)._load_tokenizer()
+    assert calls[0] == {"trust_remote_code": True}
+    assert calls[1] == {"subfolder": "tokenizer-compat", "trust_remote_code": False}
+    assert tok.sanitize_control_tokens is True
+
+
+def test_tokenizer_error_kept_when_no_compat_folder(monkeypatch, tmp_path):
+    _tokenizer_loader(monkeypatch, fail_main=True)
+    with pytest.raises(ImportError):
+        worker.ModelWorker(str(tmp_path), trust_remote_code=True)._load_tokenizer()
+
+
+def test_main_tokenizer_used_when_it_loads(monkeypatch, tmp_path):
+    calls = _tokenizer_loader(monkeypatch, fail_main=False)
+    (tmp_path / "tokenizer-compat").mkdir()
+    (tmp_path / "tokenizer-compat" / "tokenizer_config.json").write_text("{}")
+    worker.ModelWorker(str(tmp_path))._load_tokenizer()
+    assert calls == [{"trust_remote_code": False}]

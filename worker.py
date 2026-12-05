@@ -133,10 +133,7 @@ class ModelWorker:
         """Load HuggingFace transformers model."""
         self._send({"status": "loading", "message": f"Loading {self.model_path}..."})
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.model_path,
-            trust_remote_code=self.trust_remote_code
-        )
+        self.tokenizer = self._load_tokenizer()
 
         # Ensure pad token exists
         if self.tokenizer.pad_token is None:
@@ -165,6 +162,30 @@ class ModelWorker:
             load_kwargs["attn_implementation"] = "eager"
             self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
         self.model.eval()
+
+    def _load_tokenizer(self):
+        """The model's own tokenizer; if that needs Python packages that
+        aren't installed, the conventional one some repos also ship in
+        tokenizer-compat/ (Qwen4 does), loaded without any model code.
+
+        Qwen4's own tokenizer imports xgrammar (for SGLang only), which
+        needs triton, a GPU compiler whose PyPI build targets NVIDIA: not
+        something to install on this ROCm box for an unused code path."""
+        try:
+            return AutoTokenizer.from_pretrained(self.model_path,
+                                                 trust_remote_code=self.trust_remote_code)
+        except ImportError as e:
+            compat = Path(self.model_path) / "tokenizer-compat"
+            if not (compat / "tokenizer_config.json").is_file():
+                raise
+            print(f"Model's own tokenizer can't load ({e}); using tokenizer-compat/ "
+                  f"(no model code)", file=sys.stderr, flush=True)
+            tok = AutoTokenizer.from_pretrained(self.model_path, subfolder="tokenizer-compat",
+                                                trust_remote_code=False)
+            # Chat path only: text in messages that looks like control tokens (<|im_start|>,
+            # <think>, ...) stays text instead of becoming the real tokens
+            tok.sanitize_control_tokens = True
+            return tok
 
     def _load_gguf(self):
         """Load GGUF model via llama-cpp-python."""
