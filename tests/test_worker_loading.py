@@ -361,3 +361,35 @@ def test_main_tokenizer_used_when_it_loads(monkeypatch, tmp_path):
     (tmp_path / "tokenizer-compat" / "tokenizer_config.json").write_text("{}")
     worker.ModelWorker(str(tmp_path))._load_tokenizer()
     assert calls == [{"trust_remote_code": False}]
+
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_allocator_warmup_skipped_only_on_shared_memory_gpus(monkeypatch, tmp_path, shared):
+    import transformers.modeling_utils as mu
+    original = mu.caching_allocator_warmup
+    seen = {}
+
+    class FakeModel:
+        @staticmethod
+        def from_pretrained(path, **kw):
+            seen["warmup_is_original"] = mu.caching_allocator_warmup is original
+            return FakeModel()
+
+        def eval(self):
+            pass
+
+    class FakeTok:
+        pad_token = "x"
+
+        @staticmethod
+        def from_pretrained(path, **kw):
+            return FakeTok()
+
+    monkeypatch.setattr(worker, "AutoModelForCausalLM", FakeModel)
+    monkeypatch.setattr(worker, "AutoTokenizer", FakeTok)
+    monkeypatch.setattr(worker, "gpu_shares_system_memory", lambda: shared)
+    (tmp_path / "config.json").write_text("{}")
+    worker.ModelWorker(str(tmp_path))._load_transformers()
+    assert seen["warmup_is_original"] is (not shared)
+    assert mu.caching_allocator_warmup is original  # restored afterwards

@@ -4,6 +4,7 @@ SquatchServe Model Worker
 Runs as a subprocess, loads ONE model, handles inference requests.
 Kill this process = VRAM fully released.
 """
+import contextlib
 import os
 import sys
 import json
@@ -111,6 +112,43 @@ def _has_own_chat_template(tokenizer) -> bool:
     return own is not None and own is not PreTrainedTokenizerBase.apply_chat_template
 
 
+def gpu_shares_system_memory() -> bool:
+    """True on integrated GPUs / APUs (e.g. AMD Strix Halo), where GPU
+    memory and ordinary RAM are the same pool."""
+    try:
+        return torch.cuda.is_available() and bool(torch.cuda.get_device_properties(0).is_integrated)
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def _no_allocator_warmup_on_shared_memory():
+    """transformers reserves the whole model's GPU memory before reading any
+    weights ("caching allocator warmup", a load-speed trick). On a GPU that
+    shares system RAM, that block plus the CPU-side buffers loading still
+    needs (Qwen4 joins its ~20 GB n-gram table on the CPU) briefly needs
+    model + buffers of RAM at once: about 107 of 123 GiB for Qwen4-FP8.
+    Without it, memory fills as weights arrive and the peak stays near the
+    final size. Discrete GPUs keep the warmup (it only reserves VRAM)."""
+    if not gpu_shares_system_memory():
+        yield
+        return
+    import transformers.modeling_utils as mu
+    original = getattr(mu, "caching_allocator_warmup", None)
+    if original is None:  # renamed/removed in some future transformers
+        print("transformers has no caching_allocator_warmup; loading normally",
+              file=sys.stderr, flush=True)
+        yield
+        return
+    mu.caching_allocator_warmup = lambda *args, **kwargs: None
+    print("GPU shares system memory: skipping transformers' allocator warmup",
+          file=sys.stderr, flush=True)
+    try:
+        yield
+    finally:
+        mu.caching_allocator_warmup = original
+
+
 class ModelWorker:
     def __init__(self, model_path: str, is_gguf: bool = False, trust_remote_code: bool = False):
         self.model_path = model_path
@@ -154,13 +192,15 @@ class ModelWorker:
         if override:
             load_kwargs["attn_implementation"] = override
         try:
-            self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
+            with _no_allocator_warmup_on_shared_memory():
+                self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
         except ValueError as e:
             # Model doesn't support sdpa: use eager (also built-in) rather than the config's choice
             if not override or "sdpa" not in str(e).lower():
                 raise
             load_kwargs["attn_implementation"] = "eager"
-            self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
+            with _no_allocator_warmup_on_shared_memory():
+                self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **load_kwargs)
         self.model.eval()
 
     def _load_tokenizer(self):
