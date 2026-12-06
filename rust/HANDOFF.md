@@ -1,8 +1,10 @@
 # SquatchServe Rust engine: handoff
 
-Branch `rust-core`; the AMD (Halo) layers are on `halo-layers` (not merged
-yet). The Python server (repo root) is unchanged and stays the
-reference. Everything Rust is in this `rust/` folder:
+Branch `merge-dec6`: `rust-core` plus the three speed branches of
+2026-12-05/06 (`cuda-speed`, `halo-speed`, `studio-metal-speed`), merged on
+Sparky; `MERGE-CHECK.md` says what Halo and the Studio still have to check
+before this goes into `rust-core`. The Python server (repo root) is
+unchanged and stays the reference. Everything Rust is in this `rust/` folder:
 
 ```
 rust/
@@ -16,7 +18,7 @@ rust/
     squatchserve-cuda     CUDA backend (works; checked on Sparky)
     squatchserve-rocm     ROCm/HIP backend (works; checked on Halo)
     squatchserve-vulkan   Vulkan backend   (works; checked on Halo)
-    squatchserve-metal    stub + README      (Studio)
+    squatchserve-metal    Metal backend    (works; checked on the Studio; macOS only)
   tests/reference/        the shared reference and the tools that made it
 ```
 
@@ -68,12 +70,19 @@ The official `Qwen/Qwen4-35B-A3B-FP8` checkpoint (revision
   and output layers; 1.5 GB more for the MTP head unless `--no-mtp`).
 - The 20 GB n-gram (PLE) table stays memory-mapped on the host for every
   backend: only 16 rows (~2 KB) are read per token.
-- MTP head: drafts tokens (`--mtp N`, default 1; 0 = off). Each step the
-  head drafts N tokens, the main model checks them in one pass, and the
-  caches are rolled back past the first rejected one (DeltaNet: saved state
-  plus a replay of the kept rows; attention: positional). Greedy output is
-  identical to plain decoding; with sampling, `Sampler::verify_draft` keeps
-  the exact distribution (speculative sampling).
+- MTP head: drafts tokens. Each step the head drafts N tokens, the main
+  model checks them in one pass (`Model::forward_verify`), and the caches
+  are rolled back past the first rejected one (`Model::rollback`: DeltaNet
+  states from the CUDA kernel's per-token checkpoints, or on other backends
+  the saved state plus a replay of the kept rows; attention: positional).
+  Greedy output is identical to plain decoding; sampled requests use
+  speculative sampling (`speculative::check`), which keeps the exact
+  distribution. One implementation for every backend: `spec::MtpDecoder`.
+  `--mtp-drafts N|aN` (greedy; `--mtp N` is the same flag) and
+  `--mtp-sampled-drafts N`; defaults per backend (`spec::default_drafts`):
+  CUDA 1 / 0, ROCm and Vulkan 1 / 1, Metal and CPU 0 / 0. A request drafts
+  only while it runs alone, and at most `Backend::invariant_rows() - 1`
+  tokens per step (CUDA 7, Metal 3, ROCm/Vulkan 1 until Halo checks more).
 - `--weights` (or `SQUATCHSERVE_WEIGHTS`): `bf16` (default, exact),
   `fp8` (dense linears to FP8 blocks), `q8` (dense linears int8),
   `q4` (dense linears and routed experts int4, ~23.5 GB). The router and
@@ -302,9 +311,12 @@ backends to reuse:
 - **GPU indexer key selection** (`idx_select`): bit-exact with the host
   `select_groups` (ties, ±0, NaN included); 8K-token read 6.8 s → 4.8 s.
 - **MTP drafting** (core/src/spec.rs `MtpDecoder`): 1 draft is the default
-  and the fastest (`SQUATCHSERVE_MTP=0` off, `N` drafts, `aN` adaptive).
-  Only for plain greedy requests on a batch-invariant backend; output is
-  identical to plain greedy (test `mtp_matches_greedy`).
+  and the fastest (`SQUATCHSERVE_MTP=0` off, `N` drafts, `aN` adaptive);
+  output is identical to plain greedy (tests `mtp_matches_greedy`,
+  `mtp_drafting_matches_plain_greedy`). Sampled drafting (the Studio's
+  speculative sampling, merged into `MtpDecoder::step_sampled`) is off by
+  default on CUDA (`--mtp-sampled-drafts 1` turns it on); test
+  `mtp_sampled_drafting_matches_plain_sampling`.
 - **NVFP4** (`LinearWeight::Nvfp4`, ModelOpt layout: packed E2M1 pairs,
   E4M3 scales per 16 columns, a float32 global): loads
   RadixArk/Qwen4-35B-A3B-NVFP4. Checked against the FP8 reference within a
@@ -335,23 +347,6 @@ prompts wait 4.8 s for a first token); a GPU-memory budget for the KV
 caches across a batch; CUDA graphs for the decode loop; FP4 tensor-core
 GEMMs (NVFP4 is weight-only today); scheduler tests in the server's
 security suite (they use a fake model today).
-1. Speed of the existing path, measured in the report: decode spends most
-   time in many small kernel launches (about 1,500 per token) and the
-   per-layer router read-back. CUDA graphs for decode, fusing the hyper-
-   connection ops, and a fused MoE kernel are the big wins.
-2. `delta_rule` reads the prompt one token at a time: port the chunked
-   algorithm (transformers' `torch_chunk_gated_delta_rule`) for prompts.
-3. Prompt attention is a simple kernel: a flash-attention style tiled
-   kernel for long prompts.
-4. NVFP4: a new `LinearWeight` variant (or a second backend crate) for
-   RadixArk's NVFP4 checkpoint. GB10 (sm_121) has FP4 tensor cores; the
-   reference for NVFP4 has to be made anew (its numbers differ from FP8).
-5. MTP drafting is now in the core (branch `halo-layers`, `--mtp N`,
-   default 1). On CUDA: check that greedy text with `--mtp 1` equals
-   `--mtp 0` (bench prints this), and that the attention kernel gives the
-   same numbers for 1-4 query rows as for 1 (on Vulkan the key-chunk count
-   had to be fixed for small batches to get this).
-
 ## Studio (Metal / MLX)
 
 Branch `studio-metal`. Mac Studio M5 Max, 64 GB, macOS 27.2, Rust 1.100.1.
@@ -424,13 +419,12 @@ Studio (not in the repo).
   for the scores gave 7 ties on `prose` (limit 6). Sharing the K/V reads
   across the 8 heads of a group but keeping the exact per-head arithmetic
   was safe and gave most of the gain.
-- **MTP drafting (greedy)** in core (`engine.rs`, `model.rs`):
-  `forward_ext` (all-row logits, the streams, replay data),
-  `rollback` (attention caches truncate; DeltaNet conv/state and the
-  n-gram conv are restored and replayed over the kept rows), `mtp_forward`
-  (the head's own cache, rebuilt from the main model's streams for the
-  accepted tokens). `Engine::generate` uses it for temperature-0 requests
-  without penalties when `--mtp-drafts N` (1–3) and the head is loaded.
+- **MTP drafting (greedy)**: since merge-dec6 the Studio's own drafting
+  code (`forward_ext`, its `rollback`, `mtp_forward`) is replaced by the
+  shared `spec::MtpDecoder` (Sparky's), which does the same thing; the
+  replay rollback the Studio and Halo both wrote is `DnCkpt::Replay` in
+  `Model::rollback`. Used for temperature-0 requests without penalties
+  when `--mtp-drafts N` (1–3) and the head is loaded.
   The MLX files have no MTP head: `--mtp-dir` points at the FP8 checkpoint
   (its BF16 MTP layers and FP8 experts, its own config). Output is
   token-identical to plain greedy **only if every kernel treats rows
@@ -446,16 +440,16 @@ Studio (not in the repo).
     not-yet-observed tokens, temperature, top-k, min-p, top-p); `sample()`
     is `dist` + `draw` with unchanged arithmetic and random-number use.
     `top_k_finite` is a one-pass top-k (same set and order as a sort).
-  - `core/src/engine.rs`: `prefill_mtp_with`, `mtp_step_sampled`; the
-    rollback (DeltaNet conv/state restore and replay) is shared with the
-    greedy step. `Engine::mtp_drafts_sampled` (server
-    `--mtp-sampled-drafts 0-3`), only for requests with top_k 1–1023.
+  - Since merge-dec6: `spec::MtpDecoder::step_sampled` (was
+    `engine.rs` `mtp_step_sampled`), with `Model::mtp_step_logits` and
+    `forward_verify_logits`. `Engine::mtp_drafts_sampled` (server
+    `--mtp-sampled-drafts 0-7`), only for requests with top_k 1–1023.
   - Seeded requests are reproducible per setting, but the same seed gives
     a different (equally likely) reply with drafting on than off.
-  - Test to copy: `metal/tests/reference.rs::mtp_sampled_drafting_matches_plain_sampling`
-    (600 fixed-seed replies per mode, chi-square per position, plus a
-    power check that it tells temperature 1.0 from 0.8; about 12 minutes).
-    Its `chi2_tail` / `same_distribution` helpers are backend-free.
+  - The test (600 fixed-seed replies per mode, chi-square per position,
+    plus a power check that it tells temperature 1.0 from 0.8; about 12
+    minutes on the Studio) is now `core/src/spec_check.rs`, run by the
+    Metal and CUDA test files (`mtp_sampled_drafting_matches_plain_sampling`).
 - **Night-2 Metal lessons** that carry over to any GPU:
   - Measure the real bandwidth first (`metal/tools/bandwidth.swift`: 586
     GB/s read, 504 copy here) and the GPU time per part (`bench

@@ -58,3 +58,43 @@ fn mtp_rollback_restores_state() {
     println!("{table}");
     assert!(ok, "a rollback left a different state");
 }
+
+/// MTP drafting through the engine (`Generator`) gives exactly the plain
+/// greedy tokens, on a short and a 3,500-token prompt, for every draft
+/// count this backend allows (`Backend::invariant_rows`). Run alone
+/// (--test-threads=1): it loads the model.
+#[test]
+#[ignore = "needs the GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_drafting_matches_plain_greedy() {
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be = Arc::new(squatchserve_rocm::RocmBackend::new().expect("open the ROCm device"));
+    let engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let r = Reference::load(&reference_dir()).expect("reference");
+    let short = r.prompts.iter().find(|p| p.id == "prose").expect("prose prompt").prompt_ids.clone();
+    let mut long = Vec::new();
+    while long.len() < 3500 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(3500);
+    squatchserve_core::spec_check::greedy_drafting_matches_plain(&engine, &[("short", short), ("3,500 tokens", long)], 96).unwrap();
+}
+
+/// Sampled requests with drafting have exactly the plain sampling
+/// distribution (the Studio's chi-square test, squatchserve_core::spec_check).
+/// SQUATCHSERVE_SPEC_RUNS replies per setting (default 600).
+#[test]
+#[ignore = "needs the GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_sampled_drafting_matches_plain_sampling() {
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be = Arc::new(squatchserve_rocm::RocmBackend::new().expect("open the ROCm device"));
+    let engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
+}
