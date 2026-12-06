@@ -14,6 +14,7 @@ pub const KERNELS: &[&str] = &[
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention",
     "index_scores", "fp8_route_gemv", "gemm", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2", "gemv_n4", "gemv_n8",
     "fp8_gemv", "attention_combine", "moe_route", "moe_combine_fixed", "gemm_t128", "gemm_t64",
+    "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8", "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8",
 ];
 
 fn main() {

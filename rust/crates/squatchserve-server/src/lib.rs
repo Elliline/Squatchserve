@@ -27,6 +27,7 @@ pub struct EngineLoader {
     pub load_mtp: bool,
     /// MTP drafts per step (0 = off).
     pub mtp_drafts: usize,
+    pub weights: squatchserve_core::model::WeightFormat,
     pub max_context: usize,
     pub max_queue: usize,
 }
@@ -50,6 +51,7 @@ impl LoadedModel for LoadedEngine {
             ("device", Value::str(info.device)),
             ("max_context", Value::int(self.engine.max_context as i64)),
             ("mtp_drafts", Value::int(self.engine.mtp_drafts as i64)),
+            ("weights", Value::str(self.engine.model.weights.name())),
             ("waiting", Value::int(self.scheduler.waiting() as i64)),
             ("load_seconds", Value::float((self.engine.model.load_seconds * 10.0).round() / 10.0)),
         ])
@@ -59,7 +61,7 @@ impl LoadedModel for LoadedEngine {
 impl Loader for EngineLoader {
     fn load(&self, _name: &str, path: &Path, _verified: bool) -> Result<Arc<dyn LoadedModel>, String> {
         let backend = backends::create(&self.backend_setting)?;
-        let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp }).map_err(|e| e.message)?;
+        let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp, weights: self.weights }).map_err(|e| e.message)?;
         engine.max_context = self.max_context;
         engine.mtp_drafts = if self.load_mtp { self.mtp_drafts } else { 0 };
         let engine = Arc::new(engine);

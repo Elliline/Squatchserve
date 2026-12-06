@@ -294,6 +294,29 @@ impl<E: Elem> CpuBackend<E> {
                 });
                 Ok(transpose_cols(&cols, n, m))
             }
+            LinearWeight::Quant { w, scale, bits, group, cols: kc } => {
+                if *kc != k || k % group != 0 {
+                    return Err(Error::backend("quantized weight doesn't match the input"));
+                }
+                let wb = self.buf(w)?.bytes().ok_or_else(|| Error::backend("quantized weight without bytes"))?;
+                let sc: Vec<f32> = self.read(scale)?.into_iter().map(|v| v.f32()).collect();
+                let (bits, gpr) = (*bits, k / group);
+                let cols = self.par_map(m, n * m * k, |r| {
+                    let mut by_col = Vec::with_capacity(n * r.len());
+                    let mut wrow = vec![E::zero(); k];
+                    for j in r {
+                        // q · scale, not rounded to bf16 (a lossy format of our own)
+                        for (i, wv) in wrow.iter_mut().enumerate() {
+                            *wv = E::of32(LinearWeight::quant_value(wb, bits, k, j, i) as f32) * E::of32(sc[j * gpr + i / group]);
+                        }
+                        for t in 0..n {
+                            by_col.push(dot(&x[t * k..(t + 1) * k], &wrow).rb());
+                        }
+                    }
+                    by_col
+                });
+                Ok(transpose_cols(&cols, n, m))
+            }
         }
     }
 

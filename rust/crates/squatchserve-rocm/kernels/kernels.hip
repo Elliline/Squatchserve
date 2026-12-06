@@ -655,3 +655,100 @@ __global__ void moe_combine_fixed(bf16* out, const bf16* y, const float* w, int 
     }
 }
 }  // extern "C"
+
+// ---------------------------------------------------------------- integer weights (LinearWeight::Quant)
+
+// y[r, row] = rb(sum_c x[r, c] * q[row, c] * scale[row, c / group]) for r < n <= NR.
+// One output row per block of 256 (8 waves split k), 16-byte loads (16 int8 or
+// 32 int4 weights), each chunk's dot product times its group scale.
+// k % PER == 0, group % PER == 0. Rows numbered blockIdx.y * gridDim.x + blockIdx.x.
+template <int NR, int QB>
+__device__ void qgemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ scale,
+                           int n, int m, int k, int group) {
+    constexpr int PER = QB == 8 ? 16 : 32;
+    int row = blockIdx.y * gridDim.x + blockIdx.x;
+    if (row >= m) return;
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * k * QB / 8);
+    const float* sr = scale + (size_t)row * (k / group);
+    int nch = k / PER;
+    float acc[NR];
+#pragma unroll
+    for (int r = 0; r < NR; r++) acc[r] = 0.0f;
+    for (int c = threadIdx.x; c < nch; c += blockDim.x) {
+        uint4 q = wr[c];
+        float s = sr[(c * PER) / group];
+        uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+        float wq[PER];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            if (QB == 8) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) wq[i * 4 + j] = (float)((int32_t)(qw[i] << (24 - 8 * j)) >> 24);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; j++) wq[i * 8 + j] = (float)((int32_t)(qw[i] << (28 - 4 * j)) >> 28);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            if (r < n) {
+                const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)r * k);
+                float part = 0.0f;
+#pragma unroll
+                for (int j = 0; j < PER / 8; j++) {
+                    float xf[8];
+                    unpack8(xr[c * (PER / 8) + j], xf);
+#pragma unroll
+                    for (int e = 0; e < 8; e++) part = fmaf(xf[e], wq[j * 8 + e], part);
+                }
+                acc[r] = fmaf(part, s, acc[r]);
+            }
+        }
+    }
+    __shared__ float part_s[NR][32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+#pragma unroll
+    for (int r = 0; r < NR; r++) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0) part_s[r][warp] = v;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < NR && (int)threadIdx.x < n) {
+        float sum = 0.0f;
+        for (int i = 0; i < nw; i++) sum += part_s[threadIdx.x][i];
+        y[(size_t)threadIdx.x * m + row] = f2b(sum);
+    }
+}
+
+extern "C" {
+#define QGEMV(NAME, NR, QB) \
+    __global__ void __launch_bounds__(256) NAME(bf16* y, const bf16* x, const uint8_t* w, const float* scale, int n, int m, int k, int group) { \
+        qgemv_impl<NR, QB>(y, x, w, scale, n, m, k, group); \
+    }
+QGEMV(qgemv8_n1, 1, 8)
+QGEMV(qgemv8_n2, 2, 8)
+QGEMV(qgemv8_n4, 4, 8)
+QGEMV(qgemv8_n8, 8, 8)
+QGEMV(qgemv4_n1, 1, 4)
+QGEMV(qgemv4_n2, 2, 4)
+QGEMV(qgemv4_n4, 4, 4)
+QGEMV(qgemv4_n8, 8, 4)
+// Expand integer weights to float32 for rocBLAS (prompts): out = q * scale (not rounded).
+__global__ void quant_dequant(float* out, const uint8_t* w, const float* scale, int m, int k, int group, int bits) {
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < (size_t)m * k; idx += (size_t)gridDim.x * blockDim.x) {
+        size_t r = idx / k, c = idx % k;
+        int q;
+        if (bits == 8) q = (int8_t)w[idx];
+        else {
+            uint8_t b = w[r * (k / 2) + c / 2];
+            int nib = (c & 1) ? (b >> 4) : (b & 15);
+            q = (nib ^ 8) - 8;
+        }
+        out[idx] = (float)q * scale[r * (k / group) + c / group];
+    }
+}
+// float32 -> bf16 (round to nearest even)
+__global__ void f32_to_bf16(bf16* out, const float* x, size_t n) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) out[i] = f2b(x[i]);
+}
+}  // extern "C"

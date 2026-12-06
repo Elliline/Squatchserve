@@ -158,14 +158,19 @@ fn main() {
     let decode: usize = flag("--decode").and_then(|s| s.parse().ok()).unwrap_or(256);
     let runs: usize = flag("--runs").and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     let do_8k = !args.iter().any(|a| a == "--no-8k");
+    let weights = flag("--weights").map(|w| squatchserve_core::model::WeightFormat::parse(&w).expect("--weights bf16|fp8|q8|q4")).unwrap_or_default();
     let mtp: Vec<usize> = flag("--mtp").map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).unwrap_or_default();
 
     let gpu0 = gpu_used();
     let be = squatchserve_server::backends::create(&backend).unwrap_or_else(|e| panic!("backend {backend}: {e}"));
     let t = Instant::now();
-    let mut engine = Engine::load(&dir, be.clone(), &LoadOptions { load_mtp: !mtp.is_empty() }).unwrap();
+    let mut engine = Engine::load(&dir, be.clone(), &LoadOptions { load_mtp: !mtp.is_empty(), weights }).unwrap();
     let info = be.info();
-    println!("backend {} on {}; model loaded in {:.1} s", info.name, info.device, t.elapsed().as_secs_f64());
+    println!("backend {} on {}; weights {}; model loaded in {:.1} s", info.name, info.device, weights.name(), t.elapsed().as_secs_f64());
+    let gpu_loaded = gpu_used();
+    if let (Some(a), Some(b)) = (gpu0, gpu_loaded) {
+        println!("memory: GPU (VRAM + GTT, whole machine) {:.1} GB more than before loading, right after loading", (b.saturating_sub(a)) as f64 / 1e9);
+    }
     let tok = Tokenizer::from_dir(&dir).unwrap();
 
     let model = &engine.model;
@@ -244,7 +249,7 @@ fn main() {
 
     let gpu1 = gpu_used();
     if let (Some(a), Some(b)) = (gpu0, gpu1) {
-        println!("memory: GPU (VRAM + GTT, whole machine) {:.1} GB more than before loading", (b.saturating_sub(a)) as f64 / 1e9);
+        println!("memory: GPU (VRAM + GTT, whole machine) {:.1} GB more than before loading, at the end (with caches)", (b.saturating_sub(a)) as f64 / 1e9);
     }
     if let Some(r) = peak_rss() {
         println!("memory: this process's peak resident memory {:.1} GB (includes mapped checkpoint pages read while loading)", r as f64 / 1e9);

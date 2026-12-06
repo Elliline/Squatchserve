@@ -2,7 +2,7 @@
 //!
 //!   squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal]
 //!                [--models-dir ~/models] [--config-dir ~/.config/squatchserve]
-//!                [--max-context 262144] [--mtp 0-4] [--no-mtp] [--load NAME]
+//!                [--max-context 262144] [--mtp 0-4] [--no-mtp] [--weights bf16|fp8|q8|q4] [--load NAME]
 //!
 //! Settings can also come from SQUATCHSERVE_HOST, SQUATCHSERVE_BACKEND,
 //! SQUATCHSERVE_MODELS_DIR and SQUATCHSERVE_CONFIG_DIR.
@@ -11,6 +11,7 @@ use squatchserve_server::api::{App, Limits, Request};
 use squatchserve_server::hub::CurlHub;
 use squatchserve_server::log::Log;
 use squatchserve_server::safety::Paths;
+use squatchserve_core::model::WeightFormat;
 use squatchserve_server::{backends, http, EngineLoader};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +27,8 @@ pub struct Args {
     pub load_mtp: bool,
     /// Tokens the MTP head drafts per step (0 = off).
     pub mtp_drafts: usize,
+    /// How bf16 weights are kept (bf16 = exact; fp8, q8 = 8-bit and q4 = 4-bit: faster, lossy).
+    pub weights: WeightFormat,
     pub load: Option<String>,
 }
 
@@ -55,6 +58,10 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         mtp_drafts: match env_nonempty("SQUATCHSERVE_MTP") {
             Some(v) => v.trim().parse().map_err(|_| "SQUATCHSERVE_MTP must be a number of drafts (0 = off)".to_string())?,
             None => DEFAULT_MTP_DRAFTS,
+        },
+        weights: match env_nonempty("SQUATCHSERVE_WEIGHTS") {
+            Some(v) => WeightFormat::parse(&v).ok_or_else(|| "SQUATCHSERVE_WEIGHTS must be bf16, fp8, q8 or q4".to_string())?,
+            None => WeightFormat::Bf16,
         },
         load: None,
     };
@@ -89,6 +96,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 a.load_mtp = false;
                 a.mtp_drafts = 0;
             }
+            "--weights" => a.weights = WeightFormat::parse(&value()?).ok_or_else(|| "--weights must be bf16 (exact), fp8, q8 or q4".to_string())?,
             "--mtp" => a.mtp_drafts = value()?.parse().map_err(|_| "--mtp must be a number of drafts (0 = off)".to_string())?,
             "--load" => a.load = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
@@ -112,7 +120,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 const USAGE: &str = "usage: squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal] \
-[--models-dir DIR] [--config-dir DIR] [--max-context N] [--mtp 0-4] [--no-mtp] [--load NAME]";
+[--models-dir DIR] [--config-dir DIR] [--max-context N] [--mtp 0-4] [--no-mtp] [--weights bf16|fp8|q8|q4] [--load NAME]";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -139,7 +147,7 @@ fn main() {
             paths.approved_orgs_file.display()
         ));
     }
-    let loader = Arc::new(EngineLoader { backend_setting: args.backend.clone(), load_mtp: args.load_mtp, mtp_drafts: args.mtp_drafts, max_context: args.max_context, max_queue: 32 });
+    let loader = Arc::new(EngineLoader { backend_setting: args.backend.clone(), load_mtp: args.load_mtp, mtp_drafts: args.mtp_drafts, weights: args.weights, max_context: args.max_context, max_queue: 32 });
     let app = Arc::new(App::new(paths, log.clone(), Arc::new(CurlHub::default()), loader, Limits::default()));
     if let Some(w) = app.hosts.add_configured_host(&args.host) {
         log.warn(&w);

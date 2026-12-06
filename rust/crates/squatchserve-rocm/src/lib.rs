@@ -185,7 +185,8 @@ const FUNCS: &[&str] = &[
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
-    "gemv_n4", "gemv_n8", "fp8_gemv", "moe_route", "moe_combine_fixed",
+    "gemv_n4", "gemv_n8", "fp8_gemv", "moe_route", "moe_combine_fixed", "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8",
+    "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "quant_dequant", "f32_to_bf16",
 ];
 
 /// Largest batch the bf16 GEMV handles (more rows: rocBLAS).
@@ -401,6 +402,43 @@ impl RocmBackend {
         )
     }
 
+    /// y[n, m] = x[n, k] · w[m, k]ᵀ, all float32.
+    fn gemm_f32(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        // SAFETY: device pointers sized n*k, m*k and n*m float32 by the caller.
+        check_blas(
+            unsafe {
+                rocblas_gemm_ex(
+                    self.h.blas,
+                    ROCBLAS_OPERATION_TRANSPOSE,
+                    ROCBLAS_OPERATION_NONE,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    &alpha as *const f32 as *const c_void,
+                    w as *const c_void,
+                    ROCBLAS_DATATYPE_F32_R,
+                    k as i32,
+                    x as *const c_void,
+                    ROCBLAS_DATATYPE_F32_R,
+                    k as i32,
+                    &beta as *const f32 as *const c_void,
+                    y as *const c_void,
+                    ROCBLAS_DATATYPE_F32_R,
+                    m as i32,
+                    y as *mut c_void,
+                    ROCBLAS_DATATYPE_F32_R,
+                    m as i32,
+                    ROCBLAS_DATATYPE_F32_R,
+                    ROCBLAS_GEMM_ALGO_STANDARD,
+                    0,
+                    0,
+                )
+            },
+            "gemm (float32)",
+        )
+    }
+
     fn dequant(&self, w: &Tensor, scale: &Tensor, block: [usize; 2], out: u64) -> Result<()> {
         let (m, k) = (w.shape[0], w.shape[1]);
         self.launch(
@@ -445,6 +483,43 @@ impl RocmBackend {
                 self.launch(name, grid2(m), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(t)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)])
             }
             LinearWeight::Bf16(t) => self.gemm(x, n, k, self.ptr(t)?, m, y),
+            LinearWeight::Fp8Block { w, scale, block } if n <= ROUTE_GEMV_MAX => {
+                // one "route" per row, all with expert 0 = this weight
+                let wp = self.stage(&self.ptr(w)?.to_le_bytes())?;
+                let sp = self.stage(&self.ptr(scale)?.to_le_bytes())?;
+                let rows: Vec<u32> = (0..n as u32).collect();
+                let rowb = self.upload_u32(&rows)?;
+                let expb = self.upload_u32(&vec![0u32; n])?;
+                self.fp8_gemv(y, x, k, rowb.ptr, expb.ptr, n, wp.ptr, sp.ptr, m, k, *block)
+            }
+            LinearWeight::Quant { w, scale, bits, group, cols } => {
+                let per = if *bits == 8 { 16 } else { 32 };
+                if *cols != k || !(*bits == 8 || *bits == 4) || !k.is_multiple_of(*group) || !group.is_multiple_of(per) {
+                    return Err(Error::backend("linear: unsupported integer weight layout"));
+                }
+                if n <= GEMV_MAX_ROWS {
+                    let name = match (bits, n) {
+                        (8, 1) => "qgemv8_n1",
+                        (8, 2) => "qgemv8_n2",
+                        (8, 3 | 4) => "qgemv8_n4",
+                        (8, _) => "qgemv8_n8",
+                        (_, 1) => "qgemv4_n1",
+                        (_, 2) => "qgemv4_n2",
+                        (_, 3 | 4) => "qgemv4_n4",
+                        _ => "qgemv4_n8",
+                    };
+                    return self.launch(name, grid2(m), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32)]);
+                }
+                // prompts: float32 weights (q · scale, unrounded) and inputs,
+                // a float32 rocBLAS product, then one rounding to bf16
+                let wf = self.alloc_raw(m * k * 4, true)?;
+                self.launch("quant_dequant", Self::grid_for(m * k), 256, &[Arg::P(wf.ptr), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32), Arg::I(*bits as i32)])?;
+                let xf = self.alloc_raw(n * k * 4, true)?;
+                self.launch("bf16_to_f32", Self::grid_for(n * k), 256, &[Arg::P(xf.ptr), Arg::P(x), Arg::Z((n * k) as u64)])?;
+                let yf = self.alloc_raw(n * m * 4, true)?;
+                self.gemm_f32(xf.ptr, n, k, wf.ptr, m, yf.ptr)?;
+                self.launch("f32_to_bf16", Self::grid_for(n * m), 256, &[Arg::P(y), Arg::P(yf.ptr), Arg::Z((n * m) as u64)])
+            }
             LinearWeight::Fp8Block { w, scale, block } => {
                 let tmp = self.alloc_raw(m * k * 2, true)?;
                 self.dequant(w, scale, *block, tmp.ptr)?;
@@ -566,7 +641,7 @@ impl Backend for RocmBackend {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
                     }
-                    LinearWeight::Bf16(_) => all_fp8 = false,
+                    _ => all_fp8 = false,
                 }
             }
         }

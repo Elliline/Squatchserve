@@ -98,12 +98,136 @@ pub struct MtpWeights {
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
     pub load_mtp: bool,
+    /// How the checkpoint's bf16 matrices are kept (the FP8 experts stay FP8).
+    pub weights: WeightFormat,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { load_mtp: true }
+        LoadOptions { load_mtp: true, weights: WeightFormat::Bf16 }
     }
+}
+
+/// Storage for the checkpoint's bf16 matrices. Only `Bf16` is exact (what
+/// the reference suite checks); the others trade accuracy for speed, since
+/// writing a token reads every active weight once. The MoE router and the
+/// shared-expert gate stay bf16 in every format (expert choice is sensitive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WeightFormat {
+    /// As stored: exact.
+    #[default]
+    Bf16,
+    /// FP8 E4M3 with one float32 scale per 128 x 128 block (the format of
+    /// the checkpoint's own experts), quantized at load: 8 bits a weight.
+    Fp8,
+    /// int8, one float32 scale per 128 columns: 8.25 bits a weight.
+    Q8,
+    /// int4, one float32 scale per 32 columns: 5 bits a weight.
+    Q4,
+}
+
+impl WeightFormat {
+    pub fn parse(s: &str) -> Option<WeightFormat> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "exact" => Some(WeightFormat::Bf16),
+            "fp8" => Some(WeightFormat::Fp8),
+            "q8" | "int8" | "8" | "8bit" | "8-bit" => Some(WeightFormat::Q8),
+            "q4" | "int4" | "4" | "4bit" | "4-bit" => Some(WeightFormat::Q4),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            WeightFormat::Bf16 => "bf16",
+            WeightFormat::Fp8 => "fp8",
+            WeightFormat::Q8 => "q8",
+            WeightFormat::Q4 => "q4",
+        }
+    }
+    /// (bits, group) of the integer formats.
+    pub fn quant(&self) -> Option<(u32, usize)> {
+        match self {
+            WeightFormat::Q8 => Some((8, 128)),
+            WeightFormat::Q4 => Some((4, 32)),
+            _ => None,
+        }
+    }
+}
+
+/// Symmetric integer quantization of a row-major bf16 matrix (see
+/// `LinearWeight::Quant`): per group, scale = largest |w| / qmax and
+/// q = round(w / scale) (qmax 127 or 7). Returns (bytes, scales).
+pub fn quantize_int(bf16: &[u8], m: usize, k: usize, bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
+    let w = |i: usize| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]]));
+    let qmax = if bits == 8 { 127.0f32 } else { 7.0 };
+    let row_bytes = k * bits as usize / 8;
+    let gpr = k / group;
+    let mut q = vec![0u8; m * row_bytes];
+    let mut scales = vec![0f32; m * gpr];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+    let per = m.div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for (ti, (qs, ss)) in q.chunks_mut(per * row_bytes).zip(scales.chunks_mut(per * gpr)).enumerate() {
+            sc.spawn(move || {
+                for (rl, (qrow, srow)) in qs.chunks_mut(row_bytes).zip(ss.chunks_mut(gpr)).enumerate() {
+                    let r = ti * per + rl;
+                    for (g, sv) in srow.iter_mut().enumerate() {
+                        let cols = g * group..(g + 1) * group;
+                        let amax = cols.clone().map(|c| w(r * k + c).abs()).fold(0f32, f32::max);
+                        let scale = if amax > 0.0 && amax.is_finite() { amax / qmax } else { 1.0 };
+                        *sv = scale;
+                        for c in cols {
+                            let v = (w(r * k + c) / scale).round().clamp(-qmax, qmax) as i32;
+                            if bits == 8 {
+                                qrow[c] = v as i8 as u8;
+                            } else {
+                                let nib = (v as u8) & 0x0F;
+                                qrow[c / 2] |= if c % 2 == 0 { nib } else { nib << 4 };
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (q, scales)
+}
+
+/// FP8 E4M3 with one scale per `block` (rows x columns) of a row-major
+/// bf16 matrix: scale = largest |w| / 448, so every value fits.
+pub fn quantize_fp8_blocks(bf16: &[u8], m: usize, k: usize, block: [usize; 2]) -> (Vec<u8>, Vec<f32>) {
+    let (br, bc) = (m.div_ceil(block[0]), k.div_ceil(block[1]));
+    let w = |i: usize| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]]));
+    let mut q = vec![0u8; m * k];
+    let mut scales = vec![0f32; br * bc];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+    let per = br.div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for (ti, (qs, ss)) in q.chunks_mut(per * block[0] * k).zip(scales.chunks_mut(per * bc)).enumerate() {
+            sc.spawn(move || {
+                let r0 = ti * per * block[0];
+                for (bi, sv) in ss.iter_mut().enumerate() {
+                    let (rb, cb) = (bi / bc, bi % bc);
+                    let rows = (r0 + rb * block[0])..(r0 + (rb + 1) * block[0]).min(m);
+                    let cols = (cb * block[1])..((cb + 1) * block[1]).min(k);
+                    let mut amax = 0f32;
+                    for r in rows.clone() {
+                        for c in cols.clone() {
+                            amax = amax.max(w(r * k + c).abs());
+                        }
+                    }
+                    let scale = if amax > 0.0 && amax.is_finite() { amax / 448.0 } else { 1.0 };
+                    *sv = scale;
+                    for r in rows.clone() {
+                        for c in cols.clone() {
+                            qs[(r - r0) * k + c] = crate::numerics::f32_to_fp8_e4m3(w(r * k + c) / scale);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (q, scales)
 }
 
 pub struct Model {
@@ -116,6 +240,8 @@ pub struct Model {
     inv_freq: Vec<f32>,
     pub mtp: Option<MtpWeights>,
     pub load_seconds: f64,
+    /// How the bf16 matrices are kept (see `WeightFormat`).
+    pub weights: WeightFormat,
     /// Debug: when SQUATCHSERVE_DUMP_DIR is set, intermediate activations of
     /// each forward pass are written there (see tests/reference/dump_layers.py).
     dump: Option<std::sync::Mutex<Dumper>>,
@@ -154,6 +280,7 @@ struct Loader<'a> {
     ck: &'a Checkpoint,
     be: &'a dyn Backend,
     cfg: &'a Qwen4Config,
+    weights: WeightFormat,
 }
 
 impl Loader<'_> {
@@ -175,8 +302,39 @@ impl Loader<'_> {
         self.be.load_weight(&MappedWeight { view: v }, dtype)
     }
 
-    /// A linear weight `[out, in]`: bf16, or FP8 with a `weight_scale_inv`.
+    /// A linear weight `[out, in]`: bf16 (quantized if `weights` says so),
+    /// or FP8 with a `weight_scale_inv`.
     fn linear(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        if let Some((bits, group)) = self.weights.quant() {
+            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            if v.dtype == StDtype::BF16 && v.shape == [out, inp] && inp % group == 0 {
+                let (q, sc) = quantize_int(v.bytes(), out, inp, bits, group);
+                return Ok(LinearWeight::Quant {
+                    w: self.be.upload(HostData::U8(&q), &[out, inp * bits as usize / 8])?,
+                    scale: self.be.upload(HostData::F32(&sc), &[out, inp / group])?,
+                    bits,
+                    group,
+                    cols: inp,
+                });
+            }
+        }
+        if self.weights == WeightFormat::Fp8 {
+            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            if v.dtype == StDtype::BF16 && v.shape == [out, inp] {
+                let block = [128, 128];
+                let (q, sc) = quantize_fp8_blocks(v.bytes(), out, inp, block);
+                return Ok(LinearWeight::Fp8Block {
+                    w: self.be.upload(HostData::U8(&q), &[out, inp])?,
+                    scale: self.be.upload(HostData::F32(&sc), &[out.div_ceil(block[0]), inp.div_ceil(block[1])])?,
+                    block,
+                });
+            }
+        }
+        self.linear_exact(prefix, out, inp)
+    }
+
+    /// `linear`, never quantized.
+    fn linear_exact(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
         let wname = format!("{prefix}.weight");
         let sname = format!("{prefix}.weight_scale_inv");
         let v = self.ck.get(&wname)?;
@@ -263,12 +421,12 @@ impl Loader<'_> {
             });
         }
         Ok(MoeWeights {
-            router: self.linear(&format!("{p}.gate"), c.num_experts, d)?,
+            router: self.linear_exact(&format!("{p}.gate"), c.num_experts, d)?,
             experts: self.be.prepare_experts(experts)?,
             sh_gate: self.linear(&format!("{p}.shared_expert.gate_proj"), c.shared_intermediate, d)?,
             sh_up: self.linear(&format!("{p}.shared_expert.up_proj"), c.shared_intermediate, d)?,
             sh_down: self.linear(&format!("{p}.shared_expert.down_proj"), d, c.shared_intermediate)?,
-            sh_gate_w: self.linear(&format!("{p}.shared_expert_gate"), 1, d)?,
+            sh_gate_w: self.linear_exact(&format!("{p}.shared_expert_gate"), 1, d)?,
         })
     }
 
@@ -407,7 +565,7 @@ impl Model {
         let cfg = Qwen4Config::from_dir(dir)?;
         let ck = Checkpoint::open_dir(dir)?;
         let be: &dyn Backend = backend.as_ref();
-        let l = Loader { ck: &ck, be, cfg: &cfg };
+        let l = Loader { ck: &ck, be, cfg: &cfg, weights: opts.weights };
         let d = cfg.hidden_size;
         let embed = l.tensor("model.language_model.embed_tokens.weight", &[cfg.vocab_size, d], DType::BF16)?;
         let mut layers = Vec::with_capacity(cfg.num_layers);
@@ -458,7 +616,7 @@ impl Model {
         let inv_freq = cfg.inv_freq();
         backend.synchronize()?;
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
-        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), dump })
+        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump })
     }
 
     /// Debug: with SQUATCHSERVE_DEBUG_FEED_DIR set to a reference dump folder,
@@ -1047,4 +1205,32 @@ pub fn route(logits: &[f32], n: usize, experts: usize, k: usize, normalize: bool
         }
     }
     routes
+}
+
+#[cfg(test)]
+mod quant_tests {
+    use super::*;
+    use crate::backend::LinearWeight;
+    use crate::numerics::{bf16_to_f32, f32_to_bf16_bits};
+
+    #[test]
+    fn quantize_int_round_trips_within_half_a_step() {
+        let (m, k) = (5usize, 256usize);
+        let vals: Vec<f32> = (0..m * k).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 300.0 * if i % 64 == 0 { 9.0 } else { 1.0 }).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect();
+        for (bits, group, qmax) in [(8u32, 128usize, 127i32), (4, 32, 7)] {
+            let (q, sc) = quantize_int(&bytes, m, k, bits, group);
+            assert_eq!(q.len(), m * k * bits as usize / 8);
+            assert_eq!(sc.len(), m * k / group);
+            for r in 0..m {
+                for c in 0..k {
+                    let w = bf16_to_f32(f32_to_bf16_bits(vals[r * k + c]));
+                    let qv = LinearWeight::quant_value(&q, bits, k, r, c);
+                    assert!(qv.abs() <= qmax, "q {qv} out of range");
+                    let s = sc[r * (k / group) + c / group];
+                    assert!((qv as f32 * s - w).abs() <= s * 0.5 + 1e-6, "bits {bits} r {r} c {c}: {} vs {w}", qv as f32 * s);
+                }
+            }
+        }
+    }
 }

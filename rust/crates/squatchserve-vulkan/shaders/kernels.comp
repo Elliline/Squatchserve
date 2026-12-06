@@ -539,6 +539,8 @@ shared uint xrow_s[BN], yrow_s[BN];
 void main() {
     uint n = AU(4), mm = AU(5), k = AU(6), b0 = AU(7), b1 = AU(8);
     bool fp8 = AU(12) != 0u;
+    // integer weights (LinearWeight::Quant): qbits 8 or 4, one scale per qgroup columns
+    uint qbits = AU(13), qgroup = AU(14);
     uint64_t tiles = A(9), xrows = A(10), yrows = A(11);
     uint tid = gl_LocalInvocationID.x;
     uint m0 = gl_WorkGroupID.x * BM;
@@ -578,7 +580,9 @@ void main() {
     {
         if (xload && xok) xq = V4(A(1)).v[(xr * k + lk) >> 3];
         if (wok) {
-            if (fp8) { wq.xy = V2(W).v[(mrow * k + lk) >> 3]; wsc = F32(S).v[(mrow / b0) * sk + lk / b1]; }
+            if (qbits == 8u) { wq.xy = V2(W).v[(mrow * k + lk) >> 3]; wsc = F32(S).v[mrow * (k / qgroup) + lk / qgroup]; }
+            else if (qbits == 4u) { wq.x = U32(W).v[(mrow * k + lk) >> 3]; wsc = F32(S).v[mrow * (k / qgroup) + lk / qgroup]; }
+            else if (fp8) { wq.xy = V2(W).v[(mrow * k + lk) >> 3]; wsc = F32(S).v[(mrow / b0) * sk + lk / b1]; }
             else wq = V4(W).v[(mrow * k + lk) >> 3];
         }
     }
@@ -589,7 +593,12 @@ void main() {
             unpack8(xq, f);
             [[unroll]] for (uint j = 0; j < 8; j++) xs[lk + j][lr] = f[j];
         }
-        if (fp8) {
+        if (qbits == 8u) {
+            uint q[2] = uint[2](wq.x, wq.y);
+            [[unroll]] for (uint j = 0; j < 8; j++) f[j] = float(int(q[j >> 2] << (24u - 8u * (j & 3u))) >> 24) * wsc;
+        } else if (qbits == 4u) {
+            [[unroll]] for (uint j = 0; j < 8; j++) f[j] = float(int(wq.x << (28u - 4u * j)) >> 28) * wsc;
+        } else if (fp8) {
             uint q[2] = uint[2](wq.x, wq.y);
             [[unroll]] for (uint j = 0; j < 8; j++) f[j] = rb(fp8f((q[j >> 2] >> ((j & 3u) * 8u)) & 0xFFu) * wsc);
         } else {
@@ -602,7 +611,9 @@ void main() {
         if (kn < k) {
             if (xload && xok) xq = V4(A(1)).v[(xr * k + kn + lk) >> 3];
             if (wok) {
-                if (fp8) { wq.xy = V2(W).v[(mrow * k + kn + lk) >> 3]; wsc = F32(S).v[(mrow / b0) * sk + (kn + lk) / b1]; }
+                if (qbits == 8u) { wq.xy = V2(W).v[(mrow * k + kn + lk) >> 3]; wsc = F32(S).v[mrow * (k / qgroup) + (kn + lk) / qgroup]; }
+                else if (qbits == 4u) { wq.x = U32(W).v[(mrow * k + kn + lk) >> 3]; wsc = F32(S).v[mrow * (k / qgroup) + (kn + lk) / qgroup]; }
+                else if (fp8) { wq.xy = V2(W).v[(mrow * k + kn + lk) >> 3]; wsc = F32(S).v[(mrow / b0) * sk + (kn + lk) / b1]; }
                 else wq = V4(W).v[(mrow * k + kn + lk) >> 3];
             }
         }
@@ -628,6 +639,83 @@ void main() {
             uint mcol = m0 + (j < 4 ? 0u : 64u) + tx * 4u + (j & 3u);
             if (mcol < mm) st(A(0), yo + mcol, acc[i][j]);
         }
+    }
+}
+#endif
+
+
+#if defined(KERNEL_qgemv8_n1) || defined(KERNEL_qgemv8_n2) || defined(KERNEL_qgemv8_n4) || defined(KERNEL_qgemv8_n8) || defined(KERNEL_qgemv4_n1) || defined(KERNEL_qgemv4_n2) || defined(KERNEL_qgemv4_n4) || defined(KERNEL_qgemv4_n8)
+#if defined(KERNEL_qgemv8_n1) || defined(KERNEL_qgemv4_n1)
+#define NMAX 1
+#elif defined(KERNEL_qgemv8_n2) || defined(KERNEL_qgemv4_n2)
+#define NMAX 2
+#elif defined(KERNEL_qgemv8_n4) || defined(KERNEL_qgemv4_n4)
+#define NMAX 4
+#else
+#define NMAX 8
+#endif
+#if defined(KERNEL_qgemv8_n1) || defined(KERNEL_qgemv8_n2) || defined(KERNEL_qgemv8_n4) || defined(KERNEL_qgemv8_n8)
+#define QB 8u
+#define QBITS 8
+#define PER 16u
+#else
+#define QB 4u
+#define QBITS 4
+#define PER 32u
+#endif
+// Integer weights (LinearWeight::Quant): y[r, m] = rb(sum_c x[r, c] * q[m, c] * scale[m, c / group])
+// for r < n <= NMAX. One output row per workgroup, its k range split over the 8
+// subgroups; 16-byte loads (16 int8 or 32 int4 weights), the chunk's dot product
+// times its group scale. Rows numbered y * width + x. k % PER == 0, group % PER == 0.
+// out, x, w, scale, n, m, k, group
+layout(local_size_x = 256) in;
+shared float qpart[8][NMAX];
+void main() {
+    uint n = AU(4), mm = AU(5), k = AU(6), group = AU(7);
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    float acc[NMAX];
+    [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = 0.0;
+    if (row < mm) {
+        uint nch = k / PER;
+        uint64_t wrow = A(2) + uint64_t(row) * uint64_t(k * QB / 8u);
+        uint64_t srow = A(3) + uint64_t(row) * uint64_t(k / group) * 4ul;
+        for (uint c = sg * 32u + lane; c < nch; c += 256u) {
+            uvec4 q = V4(wrow).v[c];
+            float s = F32(srow).v[(c * PER) / group];
+            float wq[PER];
+            uint qw[4] = uint[4](q.x, q.y, q.z, q.w);
+#if QBITS == 8
+            [[unroll]] for (uint i = 0; i < 4u; i++)
+                [[unroll]] for (uint j = 0; j < 4u; j++) wq[i * 4u + j] = float(int(qw[i] << (24u - 8u * j)) >> 24);
+#else
+            [[unroll]] for (uint i = 0; i < 4u; i++)
+                [[unroll]] for (uint j = 0; j < 8u; j++) wq[i * 8u + j] = float(int(qw[i] << (28u - 4u * j)) >> 28);
+#endif
+            [[unroll]] for (uint r = 0; r < NMAX; r++) {
+                if (r < n) {
+                    uint64_t xr = A(1) + uint64_t(r) * uint64_t(k) * 2ul;
+                    float part = 0.0;
+                    [[unroll]] for (uint j = 0; j < PER / 8u; j++) {
+                        float xf[8];
+                        unpack8(V4(xr).v[c * (PER / 8u) + j], xf);
+                        [[unroll]] for (uint e = 0; e < 8u; e++) part = fma(xf[e], wq[j * 8u + e], part);
+                    }
+                    acc[r] = fma(part, s, acc[r]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < NMAX; r++) {
+        float v = subgroupAdd(acc[r]);
+        if (lane == 0u) qpart[sg][r] = v;
+    }
+    barrier();
+    uint t = gl_LocalInvocationID.x;
+    if (t < NMAX && t < n && row < mm) {
+        float sum = 0.0;
+        for (uint p = 0; p < 8u; p++) sum += qpart[p][t];
+        st(A(0), t * mm + row, sum);
     }
 }
 #endif
@@ -1040,6 +1128,6 @@ void main() {
  && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
  && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
  && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
- && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64)
+ && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8)
 #error "compile with -DKERNEL_<name>"
 #endif

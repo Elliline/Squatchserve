@@ -18,7 +18,7 @@ fn main() {
     let dir = std::path::PathBuf::from(&args[1]);
     let plen: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2048);
     let be = Arc::new(squatchserve_vulkan::VulkanBackend::new().unwrap());
-    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false }).unwrap();
+    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false, weights: std::env::var("SQUATCHSERVE_WEIGHTS").ok().and_then(|w| squatchserve_core::model::WeightFormat::parse(&w)).unwrap_or_default() }).unwrap();
     let ids: Vec<u32> = (0..plen as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     let mut st = model.new_state(plen + 80).unwrap();
     // warm-up

@@ -346,6 +346,7 @@ impl CudaBackend {
                 self.dequant(w, scale, *block, tmp.ptr)?;
                 self.gemm(x, n, k, tmp.ptr, m, y)
             }
+            LinearWeight::Quant { .. } => Err(Error::backend("integer weights (--weights q8 / q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
         }
     }
 }
@@ -458,7 +459,7 @@ impl Backend for CudaBackend {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
                     }
-                    LinearWeight::Bf16(_) => all_fp8 = false,
+                    _ => all_fp8 = false,
                 }
             }
         }

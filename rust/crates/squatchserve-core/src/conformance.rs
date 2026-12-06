@@ -66,6 +66,19 @@ impl Ctx<'_> {
         Ok((wa, wb))
     }
 
+    fn quant(&mut self, m: usize, k: usize, bits: u32, group: usize) -> Result<(LinearWeight, LinearWeight)> {
+        // its own random stream, so adding these cases left every other
+        // case's inputs as they were
+        let mut rng = Rng::new(0x5155_414e_5400 ^ ((m * 1_000_003 + k) as u64 * 31 + bits as u64));
+        let nbytes = m * k * bits as usize / 8;
+        let bytes: Vec<u8> = (0..nbytes).map(|_| rng.next_u64() as u8).collect();
+        let sc: Vec<f32> = (0..m * (k / group)).map(|_| (rng.next_f64() * 0.004 + 0.001) as f32).collect();
+        let mk = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Quant { w: be.upload(HostData::U8(&bytes), &[m, k * bits as usize / 8])?, scale: be.upload(HostData::F32(&sc), &[m, k / group])?, bits, group, cols: k })
+        };
+        Ok((mk(self.a)?, mk(self.b)?))
+    }
+
     fn compare(&mut self, op: &str, ta: Result<Tensor>, tb: Result<Tensor>, bf16: bool) {
         let r = (|| -> Result<OpResult> {
             let (ta, tb) = (ta?, tb?);
@@ -126,6 +139,15 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         c.compare(&format!("linear bf16 {rows}x{k}->{m}"), c.a.linear(&xa, &LinearWeight::Bf16(wa)), c.b.linear(&xb, &LinearWeight::Bf16(wb)), true);
         let (fa, fb) = c.fp8(m, k, [128, 128])?;
         c.compare(&format!("linear fp8 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
+        // lossy integer formats (a backend may refuse them: reported, not failed)
+        for (bits, group) in [(8u32, 128usize), (4, 32)] {
+            let (qa, qb) = c.quant(m, k, bits, group)?;
+            let name = format!("linear q{bits} {rows}x{k}->{m}");
+            match c.a.linear(&xa, &qa) {
+                Err(e) if e.message.contains("not supported") => c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
+                ra => c.compare(&name, ra, c.b.linear(&xb, &qb), true),
+            }
+        }
     }
 
     // norms

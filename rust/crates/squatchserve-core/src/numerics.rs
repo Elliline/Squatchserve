@@ -77,6 +77,39 @@ const fn build_fp8_table() -> [f32; 256] {
 /// Dequantize one block-scaled FP8 weight element exactly as the reference
 /// does when it loads the FP8 checkpoint: `bfloat16(float32(fp8) * scale)`.
 #[inline(always)]
+/// The nearest FP8 E4M3 (fn) value to `x` (ties to even), saturating at
+/// ±448 (E4M3 fn has no infinity); NaN becomes 0x7F.
+pub fn f32_to_fp8_e4m3(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0x7F;
+    }
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
+    let a = x.abs();
+    if a >= 448.0 {
+        return sign | 0x7E;
+    }
+    if a < 1.0 / 64.0 {
+        // subnormals: m · 2^-9 (m = 8 is the smallest normal, 2^-6)
+        return sign | (a * 512.0).round_ties_even() as u8;
+    }
+    let bits = a.to_bits();
+    let mut e = ((bits >> 23) & 0xFF) as i32 - 127 + 7;
+    let mant = bits & 0x7F_FFFF;
+    let mut q = mant >> 20;
+    let rem = mant & 0xF_FFFF;
+    if rem > 0x8_0000 || (rem == 0x8_0000 && q & 1 == 1) {
+        q += 1;
+    }
+    if q == 8 {
+        q = 0;
+        e += 1;
+    }
+    if e > 15 || (e == 15 && q == 7) {
+        return sign | 0x7E;
+    }
+    sign | ((e as u8) << 3) | q as u8
+}
+
 pub fn dequant_fp8(b: u8, scale: f32) -> f32 {
     round_bf16(fp8_e4m3_to_f32(b) * scale)
 }
@@ -100,6 +133,32 @@ pub fn softplus(x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fp8_encode_round_trips_and_rounds_to_nearest() {
+        use super::*;
+        // every finite code decodes and encodes back to itself
+        for b in 0u8..=255 {
+            if b & 0x7F == 0x7F {
+                continue;
+            }
+            let v = fp8_e4m3_to_f32(b);
+            let back = f32_to_fp8_e4m3(v);
+            assert!(back == b || (v == 0.0 && back & 0x7F == 0), "code {b:#x} ({v}) -> {back:#x}");
+        }
+        // values between codes go to the nearer one (ties: even mantissa)
+        let codes: Vec<f32> = (0u8..0x7F).map(fp8_e4m3_to_f32).collect();
+        for w in codes.windows(2) {
+            let mid = (w[0] + w[1]) / 2.0;
+            let lo = f32_to_fp8_e4m3(w[0]);
+            let got = f32_to_fp8_e4m3(mid);
+            let even = if lo & 1 == 0 { lo } else { lo + 1 };
+            assert_eq!(got, even, "midpoint {mid}");
+            assert_eq!(f32_to_fp8_e4m3(mid * 0.999_999), lo);
+        }
+        assert_eq!(f32_to_fp8_e4m3(1e6), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3(-1e6), 0xFE);
+    }
+
     use super::*;
 
     #[test]

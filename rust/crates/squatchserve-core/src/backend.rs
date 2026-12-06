@@ -104,6 +104,15 @@ pub enum LinearWeight {
     /// `rb(fp8_to_f32(w[o,i]) * scale[o/b0, i/b1])` — exactly the bf16 value
     /// the reference gets when it dequantizes the checkpoint at load time.
     Fp8Block { w: Tensor, scale: Tensor, block: [usize; 2] },
+    /// Signed integers of `bits` (8 or 4) with one float32 scale per `group`
+    /// columns of a row: `y[r, o] = rb(Σ_g scale[o, g] · Σ_{i in g} x[r, i] · q[o, i])`
+    /// (float32 sums in any order). A lossy format chosen at load
+    /// (`model::WeightFormat::Q8` / `Q4`), never in the checkpoint, so the
+    /// weight `q · scale` is not rounded to bf16. `w` is U8 `[out, cols·bits/8]`:
+    /// int8 two's complement, or int4 two's complement two per byte (low
+    /// nibble first); `scale` is F32 `[out, cols/group]`. `cols % group == 0`,
+    /// `group % 32 == 0`.
+    Quant { w: Tensor, scale: Tensor, bits: u32, group: usize, cols: usize },
 }
 
 impl LinearWeight {
@@ -111,12 +120,26 @@ impl LinearWeight {
         match self {
             LinearWeight::Bf16(t) => t.shape[0],
             LinearWeight::Fp8Block { w, .. } => w.shape[0],
+            LinearWeight::Quant { w, .. } => w.shape[0],
         }
     }
     pub fn in_features(&self) -> usize {
         match self {
             LinearWeight::Bf16(t) => t.shape[1],
             LinearWeight::Fp8Block { w, .. } => w.shape[1],
+            LinearWeight::Quant { cols, .. } => *cols,
+        }
+    }
+
+    /// The value of quantized weight `q` (a `Quant`'s byte array) at (row, col).
+    pub fn quant_value(bytes: &[u8], bits: u32, cols: usize, row: usize, col: usize) -> i32 {
+        match bits {
+            8 => bytes[row * cols + col] as i8 as i32,
+            _ => {
+                let b = bytes[row * (cols / 2) + col / 2];
+                let nib = if col.is_multiple_of(2) { b & 0x0F } else { b >> 4 };
+                ((nib << 4) as i8 >> 4) as i32
+            }
         }
     }
 }

@@ -156,7 +156,7 @@ impl VulkanBackend {
             // (226-239 GB/s from memory on Halo).
             return self.launch(name, grid2(m), &[Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(1)]);
         }
-        self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false)
+        self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false, (0, 0))
     }
 
     /// FP8 matrix-vector products, one per route: `out[r] = W_{experts[r]} · x[rows[r]]`.
@@ -180,13 +180,19 @@ impl VulkanBackend {
 
     /// The tiled GEMM kernel (see kernels.comp). `grouped`: (tiles, xrows, yrows, tile count).
     #[allow(clippy::too_many_arguments)]
-    fn gemm(&self, y: u64, x: u64, w: u64, s: u64, n: usize, m: usize, k: usize, block: [usize; 2], grouped: Option<(u64, u64, u64, usize)>, fp8: bool) -> Result<()> {
+    /// `quant`: (bits, group) for integer weights, (0, 0) otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(&self, y: u64, x: u64, w: u64, s: u64, n: usize, m: usize, k: usize, block: [usize; 2], grouped: Option<(u64, u64, u64, usize)>, fp8: bool, quant: (u32, usize)) -> Result<()> {
         let (tiles, xr, yr, ty) = grouped.unwrap_or((0, 0, 0, n.div_ceil(64)));
         if ty == 0 {
             return Ok(());
         }
-        // The 128-wide kernels need k % 16 == 0 (and FP8 blocks of whole steps).
+        // The 128-wide kernels need k % 16 == 0 (and FP8 blocks of whole
+        // steps); integer weights exist only there.
         let fast = k.is_multiple_of(16) && (!fp8 || block[1].is_multiple_of(16));
+        if quant.0 != 0 && !(fast && quant.1.is_multiple_of(16)) {
+            return Err(Error::backend("gemm: integer weights need k and the group to be multiples of 16"));
+        }
         let (name, gx, gy) = match (fast, grouped.is_some()) {
             (true, false) => ("gemm_t128", m.div_ceil(128), n.div_ceil(128)),
             (true, true) => ("gemm_t64", m.div_ceil(128), ty),
@@ -212,6 +218,8 @@ impl VulkanBackend {
                 Arg::P(xr),
                 Arg::P(yr),
                 Arg::U(fp8 as u32),
+                Arg::U(quant.0),
+                Arg::U(quant.1 as u32),
             ],
         )
     }
@@ -230,7 +238,27 @@ impl VulkanBackend {
                     let expb = self.stage(&bytes_u32(&vec![0u32; n]))?;
                     return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block);
                 }
-                self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true)
+                self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true, (0, 0))
+            }
+            LinearWeight::Quant { w, scale, bits, group, cols } => {
+                let per = if *bits == 8 { 16 } else { 32 };
+                if *cols != k || !(*bits == 8 || *bits == 4) || !k.is_multiple_of(*group) || !group.is_multiple_of(per) {
+                    return Err(Error::backend("linear: unsupported integer weight layout"));
+                }
+                if n <= GEMV_MAX_ROWS {
+                    let name = match (bits, n) {
+                        (8, 1) => "qgemv8_n1",
+                        (8, 2) => "qgemv8_n2",
+                        (8, 3 | 4) => "qgemv8_n4",
+                        (8, _) => "qgemv8_n8",
+                        (_, 1) => "qgemv4_n1",
+                        (_, 2) => "qgemv4_n2",
+                        (_, 3 | 4) => "qgemv4_n4",
+                        _ => "qgemv4_n8",
+                    };
+                    return self.launch(name, grid2(m), &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(*group as u32)]);
+                }
+                self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group))
             }
         }
     }
@@ -314,7 +342,7 @@ impl Backend for VulkanBackend {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
                     }
-                    LinearWeight::Bf16(_) => all_fp8 = false,
+                    _ => all_fp8 = false,
                 }
             }
         }
@@ -754,11 +782,11 @@ impl Backend for VulkanBackend {
             let orderb = self.stage(&bytes_u32(&order))?;
             let xp = self.ptr(x)?;
             // gate and up: rows in sorted order, read from the token rows of x
-            self.gemm(g.addr(), xp, pe.gate_w.addr(), pe.gate_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), true)?;
-            self.gemm(u.addr(), xp, pe.up_w.addr(), pe.up_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), true)?;
+            self.gemm(g.addr(), xp, pe.gate_w.addr(), pe.gate_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), true, (0, 0))?;
+            self.gemm(u.addr(), xp, pe.up_w.addr(), pe.up_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), true, (0, 0))?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
             // down: sorted rows of a, written back to each route's own row of y
-            self.gemm(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tilesb, 0, orderb, nt)), true)?;
+            self.gemm(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tilesb, 0, orderb, nt)), true, (0, 0))?;
         }
         let offb = self.stage(&bytes_u32(&tok_off))?;
         let trb = self.stage(&bytes_u32(&tok_routes))?;
