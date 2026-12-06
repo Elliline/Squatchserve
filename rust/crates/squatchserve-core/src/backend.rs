@@ -392,6 +392,33 @@ pub trait Backend: Send + Sync {
         scale: f32,
     ) -> Result<Tensor>;
 
+    /// Optional: sparse attention with each query's groups chosen on the
+    /// device. Query i is at `positions[i]` and has `cg = (pos+1)/group_size`
+    /// complete groups; if `cg <= budget` it attends causally, else to the
+    /// `budget` groups with the highest `scores[i, g]` (g < cg, float32
+    /// total order, equal scores: lower g first) plus its unfinished tail —
+    /// exactly `attention` with `KeySelection::Groups` of that choice.
+    /// `scores [n, ≥ max cg]` F32 from `index_scores`. `Ok(None)`: not offered
+    /// for this call (the default); the caller chooses on the host.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_topk(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        positions: &[usize],
+        scores: &Tensor,
+        budget: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Option<Tensor>> {
+        let _ = (q, k_cache, v_cache, positions, scores, budget, heads, kv_heads, head_dim, group_size, scale);
+        Ok(None)
+    }
+
     /// Indexer scores: `q [n, H·d]`, `keys [G, d]` (rows `0..num_groups` are
     /// used) -> F32 `[n, num_groups]` with
     /// `s[i, g] = Σ_h relu(q_ih · k_g) / sqrt(d)` in float32.

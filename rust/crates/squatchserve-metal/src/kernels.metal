@@ -1135,6 +1135,97 @@ kernel void attention_merge(device ushort* out [[buffer(0)]], device const float
     }
 }
 
+// Float -> uint in the order of f32::total_cmp.
+inline uint total_key(float f) {
+    uint u = as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Block-wide exclusive prefix sum (1024 threads = 32 simdgroups); also
+// returns the block total. `tmp` holds 33 uints.
+inline uint block_prefix(uint x, uint tid, uint lane, uint sg, threadgroup uint* tmp, thread uint& total) {
+    uint in_sg = simd_prefix_exclusive_sum(x);
+    if (lane == 31) tmp[sg] = in_sg + x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint t = tmp[lane];
+        uint ex = simd_prefix_exclusive_sum(t);
+        tmp[lane] = ex;
+        if (lane == 31) tmp[32] = ex + t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint r = tmp[sg] + in_sg;
+    total = tmp[32];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+// Sparse attention's group choice on the GPU, one threadgroup (1024 threads)
+// per query: the `budget` highest scores among the query's cg complete
+// groups (total order; equal scores: lower group first), as the host does
+// it, found by an exact 4-pass radix select; then the key list in the host's
+// order (chosen groups ascending, each expanded to its G positions, then the
+// tail cg*G ..= pos). Queries with cg <= budget get 0 ..= pos.
+// qinfo[3i..]: pos, cg, offset of its keys. I: score columns, budget, G
+kernel void index_select(device uint* keys [[buffer(0)]], device const float* scores [[buffer(1)]], device const uint* qinfo [[buffer(2)]], IP,
+                         uint qi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint ncols = uint(I[0]), budget = uint(I[1]), G = uint(I[2]);
+    uint pos = qinfo[3 * qi], cg = qinfo[3 * qi + 1], o = qinfo[3 * qi + 2];
+    if (cg <= budget) {
+        for (uint p = tid; p <= pos; p += 1024) keys[o + p] = p;
+        return;
+    }
+    device const float* row = scores + (ulong)qi * ncols;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint tmp[33];
+    threadgroup uint shared_state[2];  // chosen prefix, remaining count
+    uint prefix = 0, mask = 0, need = budget;
+    for (int pass = 0; pass < 4; pass++) {
+        uint shift = 24 - 8 * pass;
+        if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = tid; g < cg; g += 1024) {
+            uint u = total_key(row[g]);
+            if ((u & mask) == prefix) atomic_fetch_add_explicit(&hist[(u >> shift) & 255u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint cum = 0;
+            for (int bin = 255; bin >= 0; bin--) {
+                uint h = atomic_load_explicit(&hist[bin], memory_order_relaxed);
+                if (cum + h >= need) {
+                    shared_state[0] = prefix | (uint(bin) << shift);
+                    shared_state[1] = need - cum;
+                    break;
+                }
+                cum += h;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = shared_state[0];
+        need = shared_state[1];
+        mask |= 255u << shift;
+    }
+    // prefix = the budget-th largest key; take every larger one and the
+    // first `need` equal ones in group order
+    uint base_eq = 0, base_sel = 0;
+    for (uint c0 = 0; c0 < cg; c0 += 1024) {
+        uint g = c0 + tid;
+        uint u = g < cg ? total_key(row[g]) : 0u;
+        uint eq = (g < cg && u == prefix) ? 1u : 0u;
+        uint teq, tsel;
+        uint eq_rank = base_eq + block_prefix(eq, tid, lane, sg, tmp, teq);
+        uint sel = (g < cg && (u > prefix || (eq && eq_rank < need))) ? 1u : 0u;
+        uint at = base_sel + block_prefix(sel, tid, lane, sg, tmp, tsel);
+        if (sel)
+            for (uint e = 0; e < G; e++) keys[o + at * G + e] = g * G + e;
+        base_eq += teq;
+        base_sel += tsel;
+    }
+    for (uint p = cg * G + tid; p <= pos; p += 1024) keys[o + budget * G + (p - cg * G)] = p;
+}
+
 // s[i, g] = sum_h relu(q_ih . k_g) / sqrt(d). One simdgroup per (i, g). I: n, groups, heads, d
 kernel void index_scores(device float* out [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* keys [[buffer(2)]], IP,
                          uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {

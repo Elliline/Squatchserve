@@ -18,7 +18,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 5] = ["ple_gate", "attention_part", "attention_merge", "moe_route", "attention_gqa8"];
+const EXTRA_KERNELS: [&str; 6] = ["ple_gate", "attention_part", "attention_merge", "moe_route", "attention_gqa8", "index_select"];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
 const CHUNK: usize = 256 << 20;
@@ -1379,6 +1379,84 @@ impl Backend for MetalBackend {
             n * d,
         )?;
         Ok(out)
+    }
+
+    /// Decoding: choose the sparse-attention groups on the GPU (no round trip
+    /// to the host), then the split attention kernels on that key list.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_topk(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        positions: &[usize],
+        scores: &Tensor,
+        budget: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Option<Tensor>> {
+        let n = positions.len();
+        // decoding and checking drafts only (prompts keep the host's choice)
+        if n == 0 || n * heads >= 256 || group_size == 0 || budget == 0 {
+            return Ok(None);
+        }
+        self.check_bf16(&[q, k_cache, v_cache], "attention")?;
+        let (qn, qc) = shape2(q);
+        if qn != n || qc != heads * head_dim || head_dim % 32 != 0 || head_dim == 0 || head_dim > 512 || scores.dtype != DType::F32 || scores.rows() != n {
+            return Err(Error::backend("attention: shapes don't fit"));
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 || k_cache.cols() != kv_heads * head_dim || v_cache.cols() != kv_heads * head_dim || v_cache.rows() < k_cache.rows() {
+            return Err(Error::backend("attention: cache shapes don't fit"));
+        }
+        let ncols = scores.cols();
+        // each query's key count is known without the scores
+        let mut qinfo: Vec<u32> = Vec::with_capacity(3 * n);
+        let mut off: Vec<u32> = vec![0];
+        for &pos in positions {
+            if pos >= k_cache.rows() {
+                return Err(Error::backend("attention: key outside the cache"));
+            }
+            let cg = (pos + 1) / group_size;
+            if cg > budget && cg > ncols {
+                return Err(Error::backend("attention: too few index scores"));
+            }
+            let count = if cg <= budget { pos + 1 } else { budget * group_size + (pos + 1 - cg * group_size) };
+            let o = *off.last().expect("offsets");
+            qinfo.extend([u32::try_from(pos).map_err(|_| Error::backend("attention: position too large"))?, cg as u32, o]);
+            off.push(o.checked_add(u32::try_from(count).map_err(|_| Error::backend("attention: too many keys"))?).ok_or_else(|| Error::backend("attention: too many keys"))?);
+        }
+        let total = *off.last().expect("offsets") as usize;
+        let keys = self.alloc(total.max(1) * 4, false)?;
+        let out = self.act(&[n, qc])?;
+        let mut r = self.lock()?;
+        self.dispatch(
+            &mut r,
+            "index_select",
+            &[B::M(&keys), B::T(scores), B::H(bytes_of(&qinfo))],
+            &[i32_of(ncols, "groups")?, i32_of(budget, "budget")?, i32_of(group_size, "group")?],
+            &[],
+            (n, 1),
+            1024,
+            &[],
+        )?;
+        let splits = off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1);
+        let part = self.alloc(n * heads * splits * (head_dim + 2) * 4, false)?;
+        let iv = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?, splits as i32];
+        self.dispatch(
+            &mut r,
+            "attention_part",
+            &[B::M(&part), B::T(q), B::T(k_cache), B::T(v_cache), B::M(&keys), B::H(bytes_of(&off))],
+            &iv,
+            &[scale],
+            (n * heads, splits),
+            256,
+            &[],
+        )?;
+        self.dispatch(&mut r, "attention_merge", &[B::T(&out), B::M(&part)], &iv, &[], (n * heads, 1), 32, &[])?;
+        Ok(Some(out))
     }
 
     /// Decoding: route on the GPU and read the experts route by route, with no

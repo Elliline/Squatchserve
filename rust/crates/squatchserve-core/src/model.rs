@@ -1014,7 +1014,16 @@ impl Model {
         let max_complete = complete(p0 + n - 1);
         let mut queries: Vec<AttnQuery> = positions.iter().map(|&p| AttnQuery { pos: p as usize, keys: KeySelection::Causal }).collect();
         if max_complete > budget_groups {
-            let scores = be.to_host_f32(&be.index_scores(&iq, idx_comp, max_complete, hi, di)?)?;
+            let scores_t = be.index_scores(&iq, idx_comp, max_complete, hi, di)?;
+            // the backend may choose the groups itself (no round trip to the host)
+            let pos: Vec<usize> = positions.iter().map(|&p| p as usize).collect();
+            if let Some(att) = be.attention_topk(&q, kc, vc, &pos, &scores_t, budget_groups, h, hkv, hd, gs, 1.0 / (hd as f32).sqrt())? {
+                let gate = be.unary(&gate, Unary::Sigmoid)?;
+                let att = be.binary(&att, &gate, Binary::Mul, Broadcast::Same)?;
+                self.dump(&format!("layer{li}.attn.gated"), &att);
+                return be.linear(&att, &w.o);
+            }
+            let scores = be.to_host_f32(&scores_t)?;
             for (i, q) in queries.iter_mut().enumerate() {
                 let cg = complete(q.pos);
                 if cg <= budget_groups {

@@ -90,3 +90,51 @@ fn long_attention_matches_the_cpu_backend() {
         assert!(off * 200 <= a.len(), "{nq} queries: {off} of {} values differ", a.len());
     }
 }
+
+/// Sparse attention with the groups chosen on the GPU gives exactly what
+/// choosing them on the host (as the model does) gives, ties included.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn gpu_group_choice_matches_the_host() {
+    use squatchserve_core::backend::*;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let (h, hkv, hd, cap, gs, budget) = (16usize, 2usize, 256usize, 3200usize, 4usize, 100usize);
+    let mut seed = 11u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let k: Vec<u16> = (0..cap * hkv * hd).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 1000) as f32 / 250.0 - 2.0)).collect();
+    let v: Vec<u16> = (0..cap * hkv * hd).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 1000) as f32 / 250.0 - 2.0)).collect();
+    let positions = [3001usize, 2999, 350, 401];
+    let q: Vec<u16> = (0..positions.len() * h * hd).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 1000) as f32 / 250.0 - 2.0)).collect();
+    let ncols = (positions[0] + 1) / gs;
+    // few distinct values: many equal scores at the cut-off (and some -0.0)
+    let vals = [0.0f32, -0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
+    let scores: Vec<f32> = (0..positions.len() * ncols).map(|_| vals[(next() % 7) as usize]).collect();
+    let kt = gpu.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
+    let vt = gpu.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
+    let qt = gpu.upload(HostData::Bf16(&q), &[positions.len(), h * hd]).unwrap();
+    let st = gpu.upload(HostData::F32(&scores), &[positions.len(), ncols]).unwrap();
+    let on_gpu = gpu.attention_topk(&qt, &kt, &vt, &positions, &st, budget, h, hkv, hd, gs, 0.0625).unwrap().expect("offered for a few queries");
+    // the host's choice, as model.rs makes it
+    let queries: Vec<AttnQuery> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, &pos)| {
+            let cg = (pos + 1) / gs;
+            if cg <= budget {
+                return AttnQuery { pos, keys: KeySelection::Causal };
+            }
+            let row = &scores[i * ncols..i * ncols + cg];
+            let mut order: Vec<u32> = (0..cg as u32).collect();
+            order.select_nth_unstable_by(budget - 1, |&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+            order.truncate(budget);
+            AttnQuery { pos, keys: KeySelection::Groups(Arc::new(order)) }
+        })
+        .collect();
+    let on_host = gpu.attention(&qt, &kt, &vt, &queries, h, hkv, hd, gs, 0.0625).unwrap();
+    let (a, b) = (gpu.to_host_f32(&on_gpu).unwrap(), gpu.to_host_f32(&on_host).unwrap());
+    let differ = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    assert_eq!(differ, 0, "{differ} of {} values differ", a.len());
+}
