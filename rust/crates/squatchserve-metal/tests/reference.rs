@@ -55,20 +55,38 @@ fn long_attention_matches_the_cpu_backend() {
             })
             .collect()
     };
-    let (k, v, q) = (rnd(cap * hkv * hd), rnd(cap * hkv * hd), rnd(2 * h * hd));
+    let (k, v) = (rnd(cap * hkv * hd), rnd(cap * hkv * hd));
     let groups: Vec<u32> = (0..700u32).filter(|g| g % 3 != 1).collect();
-    let queries = vec![
-        AttnQuery { pos: 2047, keys: KeySelection::Causal },
-        AttnQuery { pos: 2999, keys: KeySelection::Groups(Arc::new(groups)) },
-    ];
-    let run = |be: &dyn Backend| -> Vec<f32> {
-        let kt = be.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
-        let vt = be.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
-        let qt = be.upload(HostData::Bf16(&q), &[2, h * hd]).unwrap();
-        let o = be.attention(&qt, &kt, &vt, &queries, h, hkv, hd, 4, 0.0625).unwrap();
-        be.to_host_f32(&o).unwrap()
-    };
-    let (a, b) = (run(&gpu), run(&cpu));
-    let off = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > (x.abs().max(y.abs()) * (1.0 / 128.0)).max(1e-3)).count();
-    assert!(off * 200 <= a.len(), "{off} of {} values differ", a.len());
+    // 2 queries: the decoding (split) kernel; 24: the prompt kernel
+    for nq in [2usize, 24] {
+        let q = rnd(nq * h * hd);
+        let queries: Vec<AttnQuery> = (0..nq)
+            .map(|j| match j % 3 {
+                0 => AttnQuery { pos: 2047 - j, keys: KeySelection::Causal },
+                1 => AttnQuery { pos: 2999 - j, keys: KeySelection::Groups(Arc::new(groups.clone())) },
+                _ => AttnQuery { pos: 5 + 37 * j, keys: KeySelection::Causal },
+            })
+            .collect();
+        let run = |be: &dyn Backend| -> Vec<f32> {
+            let kt = be.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
+            let vt = be.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
+            let qt = be.upload(HostData::Bf16(&q), &[nq, h * hd]).unwrap();
+            let o = be.attention(&qt, &kt, &vt, &queries, h, hkv, hd, 4, 0.0625).unwrap();
+            be.to_host_f32(&o).unwrap()
+        };
+        let (a, b) = (run(&gpu), run(&cpu));
+        if nq == 24 {
+            // the shared-head prompt kernel gives exactly what the per-head one gives
+            // SAFETY (set_var): this test is the only one in the binary that reads this variable.
+            unsafe { std::env::set_var("SQUATCHSERVE_ATTN_SIMPLE", "1") };
+            let simple = run(&gpu);
+            unsafe { std::env::remove_var("SQUATCHSERVE_ATTN_SIMPLE") };
+            let same = a.iter().zip(&simple).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
+            assert_eq!(same, a.len(), "prompt attention kernels differ in {} values", a.len() - same);
+        }
+        let off = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > (x.abs().max(y.abs()) * (1.0 / 128.0)).max(1e-3)).count();
+        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        println!("attention {nq} queries: {off} of {} values off by more than a bf16 step (largest difference {worst})", a.len());
+        assert!(off * 200 <= a.len(), "{nq} queries: {off} of {} values differ", a.len());
+    }
 }

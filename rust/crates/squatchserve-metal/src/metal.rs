@@ -18,7 +18,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 4] = ["ple_gate", "attention_part", "attention_merge", "moe_route"];
+const EXTRA_KERNELS: [&str; 5] = ["ple_gate", "attention_part", "attention_merge", "moe_route", "attention_gqa8"];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
 const CHUNK: usize = 256 << 20;
@@ -1185,6 +1185,20 @@ impl Backend for MetalBackend {
                 &[],
             )?;
             self.dispatch(&mut r, "attention_merge", &[B::T(&out), B::M(&part)], &iv, &[], (n * heads, 1), 32, &[])?;
+            return Ok(out);
+        }
+        // many queries (prompts): read each key once for the 8 heads that share it
+        if head_dim == 256 && heads == 8 * kv_heads && std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_none() {
+            self.dispatch(
+                &mut r,
+                "attention_gqa8",
+                &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&keys)), B::H(bytes_of(&off))],
+                &ints,
+                &[scale],
+                (n * kv_heads, 1),
+                256,
+                &[],
+            )?;
             return Ok(out);
         }
         self.dispatch(

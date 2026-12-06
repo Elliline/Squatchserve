@@ -968,6 +968,92 @@ kernel void attention(device ushort* out [[buffer(0)]], device const ushort* q [
     }
 }
 
+// Prompts: one threadgroup (8 simdgroups) per (query, KV head) when 8 query
+// heads share a KV head and head_dim is 256: each key/value row is read once
+// for the 8 heads. The arithmetic is exactly that of `attention` (same
+// per-lane partial dot products and simd_sum, the same 8 round-robin partial
+// softmaxes updated key by key, the same merge), so results are identical;
+// only the work is shared. Simdgroup r = head r for the scores; thread t =
+// output dim t for all 8 heads. Keys in blocks of 16.
+// I: heads, kv_heads, hd (256). F: scale
+kernel void attention_gqa8(device ushort* out [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* kc [[buffer(2)]],
+                           device const ushort* vc [[buffer(3)]], device const uint* keys [[buffer(4)]], device const uint* off [[buffer(5)]], IP, FP,
+                           uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int HD = 256, KB = 16;
+    int heads = I[0], kv_heads = I[1];
+    float scale = F[0];
+    int i = tg / kv_heads, kh = tg % kv_heads;
+    ulong qcols = (ulong)heads * HD, kcols = (ulong)kv_heads * HD;
+    threadgroup ushort Ks[KB * HD], Vs[KB * HD];
+    threadgroup float D[8 * KB], C[8 * KB], W[8 * KB];  // [head][key]: score, correction, weight
+    threadgroup float Ms[8 * 8], Ls[8 * 8];              // [head][partial]
+    // head sg, dims lane*8 .. lane*8+8 (as `attention` with per = 8)
+    float qv[8];
+    for (int e = 0; e < 8; e++) qv[e] = b2f(q[i * qcols + (ulong)(kh * 8 + sg) * HD + lane * 8 + e]);
+    float acc[8][8];  // [head][partial] for output dim tid
+    for (int r = 0; r < 8; r++)
+        for (int w = 0; w < 8; w++) acc[r][w] = 0.0f;
+    float m = -INFINITY, l = 0.0f;  // lanes 0..7 of simdgroup r: partial `lane` of head r
+    uint a = off[i], b = off[i + 1];
+    for (uint k0 = a; k0 < b; k0 += KB) {
+        uint nk = min(uint(KB), b - k0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            int j = tid / 16, d0 = (tid % 16) * 16;
+            if (uint(j) < nk) {
+                ulong p = keys[k0 + j];
+                device const ushort* kr = kc + p * kcols + kh * HD + d0;
+                device const ushort* vr = vc + p * kcols + kh * HD + d0;
+                for (int e = 0; e < 16; e++) { Ks[j * HD + d0 + e] = kr[e]; Vs[j * HD + d0 + e] = vr[e]; }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // scores of head sg
+        for (int j = 0; j < KB; j++) {
+            if (uint(j) >= nk) break;
+            float d = 0.0f;
+            for (int e = 0; e < 8; e++) d += qv[e] * b2f(Ks[j * HD + lane * 8 + e]);
+            d = simd_sum(d) * scale;
+            if (lane == 0) D[sg * KB + j] = d;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        // partial w = key index (from a) mod 8 takes its keys in order (k0 - a is a multiple of 16)
+        if (lane < 8) {
+            for (int j = int(lane); j < KB; j += 8) {
+                if (uint(j) >= nk) break;
+                float d = D[sg * KB + j];
+                float mn = max(m, d);
+                float corr = precise::exp(m - mn), wt = precise::exp(d - mn);
+                l = l * corr + wt;
+                m = mn;
+                C[sg * KB + j] = corr;
+                W[sg * KB + j] = wt;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = 0; j < KB; j++) {
+            if (uint(j) >= nk) break;
+            float v = b2f(Vs[j * HD + tid]);
+            for (int r = 0; r < 8; r++) acc[r][j % 8] = acc[r][j % 8] * C[r * KB + j] + W[r * KB + j] * v;
+        }
+    }
+    if (lane < 8) { Ms[sg * 8 + lane] = m; Ls[sg * 8 + lane] = l; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = 0; r < 8; r++) {
+        float M = -INFINITY;
+        for (int w = 0; w < 8; w++) M = max(M, Ms[r * 8 + w]);
+        float L = 0.0f, o = 0.0f;
+        for (int w = 0; w < 8; w++) {
+            if (Ls[r * 8 + w] == 0.0f) continue;
+            float f = precise::exp(Ms[r * 8 + w] - M);
+            L += Ls[r * 8 + w] * f;
+            o += acc[r][w] * f;
+        }
+        out[i * qcols + (ulong)(kh * 8 + r) * HD + tid] = f2b(o / L);
+    }
+}
+
 // Split version for few queries (decoding): grid (n*heads, splits). Split s
 // takes keys [a + s*chunk, a + (s+1)*chunk) of the query's list, chunk =
 // max(256, ceil(len/32)) (empty splits are skipped by the merge), and writes
