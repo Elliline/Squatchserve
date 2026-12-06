@@ -25,6 +25,10 @@ use std::sync::Arc;
 pub struct EngineLoader {
     pub backend_setting: String,
     pub load_mtp: bool,
+    /// Drafts per step for greedy requests (0: off; needs the MTP head).
+    pub mtp_drafts: usize,
+    /// MTP head from another checkpoint of the same model (MLX files have none).
+    pub mtp_dir: Option<std::path::PathBuf>,
     pub max_context: usize,
     pub max_queue: usize,
 }
@@ -56,8 +60,11 @@ impl LoadedModel for LoadedEngine {
 impl Loader for EngineLoader {
     fn load(&self, _name: &str, path: &Path, _verified: bool) -> Result<Arc<dyn LoadedModel>, String> {
         let backend = backends::create(&self.backend_setting)?;
-        let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp }).map_err(|e| e.message)?;
+        // the head is only taken from another checkpoint when drafting is on
+        let opts = LoadOptions { load_mtp: self.load_mtp, mtp_dir: if self.mtp_drafts > 0 { self.mtp_dir.clone() } else { None } };
+        let mut engine = Engine::load(path, backend, &opts).map_err(|e| e.message)?;
         engine.max_context = self.max_context;
+        engine.mtp_drafts = if engine.model.mtp.is_some() { self.mtp_drafts } else { 0 };
         let engine = Arc::new(engine);
         let scheduler = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: self.max_queue });
         Ok(Arc::new(LoadedEngine { engine, scheduler }))

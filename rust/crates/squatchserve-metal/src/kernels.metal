@@ -78,8 +78,12 @@ struct WFp8 {
     inline float at(int o, int c) const { return rb(fp8_e4m3(w[(ulong)o * k + c]) * s[(o / b0) * sc + c / b1]); }
     // 8 values from c (c % 8 == 0, b1 % 8 == 0: one scale)
     inline void load8(int o, int c, thread float* v) const {
-        device const uchar* p = w + (ulong)o * k + c;
-        float sv = s[(o / b0) * sc + c / b1];
+        // 32-bit index math (a weight matrix is < 4 GB) and shifts for the
+        // usual power-of-two block sizes: integer division is slow on the GPU
+        device const uchar* p = w + (uint(o) * uint(k) + uint(c));
+        uint bo = ((b0 & (b0 - 1)) == 0) ? (uint(o) >> ctz(uint(b0))) : uint(o / b0);
+        uint bc = ((b1 & (b1 - 1)) == 0) ? (uint(c) >> ctz(uint(b1))) : uint(c / b1);
+        float sv = s[bo * uint(sc) + bc];
         for (int i = 0; i < 8; i++) v[i] = rb(fp8_e4m3(p[i]) * sv);
     }
 };
@@ -105,9 +109,21 @@ struct WAffine {
     // 8 values from c (c % 8 == 0, gs % 8 == 0: one group). 8 values are
     // `bits` bytes: read them from at most two 32-bit words.
     inline void load8(int o, int c, thread float* v) const {
-        ulong bitpos = ((ulong)o * k + c) * bits;
-        ulong word = bitpos >> 5;
-        int g = (o * (k / gs)) + c / gs;
+        // each row is k·bits/32 whole words (the host checks k·bits % 32 == 0);
+        // 32-bit index math and a shift for power-of-two group sizes
+        uint ub = uint(bits), uc = uint(c);
+        uint cb = uc * ub;
+        uint word = uint(o) * ((uint(k) * ub) >> 5) + (cb >> 5);
+        uint gpr, gi;
+        if ((gs & (gs - 1)) == 0) {
+            uint sh = ctz(uint(gs));
+            gpr = uint(k) >> sh;
+            gi = uc >> sh;
+        } else {
+            gpr = uint(k / gs);
+            gi = uc / uint(gs);
+        }
+        uint g = uint(o) * gpr + gi;
         float sv = b2f(s[g]), bv = b2f(bz[g]);
         if (bits == 4) {
             // 8 values = one aligned word (c % 8 == 0, k % 8 == 0)
@@ -122,7 +138,7 @@ struct WAffine {
             return;
         }
         // other widths: 8 values may straddle two words
-        uint sh = uint(bitpos & 31);
+        uint sh = cb & 31;
         uint lo = w[word];
         uint hi = (sh + 8 * bits > 32) ? w[word + 1] : 0u;
         uint mask = (1u << bits) - 1u;
@@ -909,7 +925,8 @@ kernel void attention(device ushort* out [[buffer(0)]], device const ushort* q [
 }
 
 // Split version for few queries (decoding): grid (n*heads, splits). Split s
-// takes keys [a + s*chunk, a + (s+1)*chunk) of the query's list and writes
+// takes keys [a + s*chunk, a + (s+1)*chunk) of the query's list, chunk =
+// max(256, ceil(len/32)) (empty splits are skipped by the merge), and writes
 // its partial softmax (max, sum, sum of p·v) to `part`; attention_merge
 // combines the splits. I: heads, kv_heads, hd, splits. F: scale
 kernel void attention_part(device float* part [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* kc [[buffer(2)]],
@@ -925,8 +942,10 @@ kernel void attention_part(device float* part [[buffer(0)]], device const ushort
     for (int e = 0; e < per; e++) { qv[e] = b2f(q[i * qcols + h * hd + lane * per + e]); acc[e] = 0.0f; }
     float m = -INFINITY, l = 0.0f;
     uint a0 = off[i], b0 = off[i + 1];
-    uint chunk = (b0 - a0 + splits - 1) / splits;
-    uint a = a0 + sp * chunk, b = min(b0, a + chunk);
+    // the split depends only on this query's own key count (so a query gives
+    // the same result whatever else is in the batch)
+    uint chunk = max(256u, (b0 - a0 + 31u) / 32u);
+    uint a = min(b0, a0 + sp * chunk), b = min(b0, a + chunk);
     for (uint kk = a + sg; kk < b; kk += ATT_SG) {
         ulong p = keys[kk];
         device const ushort* kr = kc + p * kcols + kh * hd + lane * per;

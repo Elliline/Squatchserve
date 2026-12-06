@@ -9,7 +9,7 @@ fn main() {
     let r = Reference::load(&reference_dir()).unwrap();
     let p = r.prompts.iter().find(|p| p.id == pid).expect("prompt id");
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap());
-    let model = Model::load(args[1].as_ref(), be, &LoadOptions { load_mtp: false }).unwrap();
+    let model = Model::load(args[1].as_ref(), be, &LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
     eprintln!("loaded in {:.1} s", model.load_seconds);
     let mut st = model.new_state(p.prompt_ids.len() + 8).unwrap();
     let t = std::time::Instant::now();

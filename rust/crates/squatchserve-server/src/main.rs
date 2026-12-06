@@ -2,7 +2,8 @@
 //!
 //!   squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal]
 //!                [--models-dir ~/models] [--config-dir ~/.config/squatchserve]
-//!                [--max-context 262144] [--no-mtp] [--load NAME]
+//!                [--max-context 262144] [--no-mtp] [--mtp-drafts 0-3] [--mtp-dir DIR]
+//!                [--load NAME]
 //!
 //! Settings can also come from SQUATCHSERVE_HOST, SQUATCHSERVE_BACKEND,
 //! SQUATCHSERVE_MODELS_DIR and SQUATCHSERVE_CONFIG_DIR.
@@ -24,6 +25,10 @@ pub struct Args {
     pub config_dir: PathBuf,
     pub max_context: usize,
     pub load_mtp: bool,
+    /// Tokens the MTP head drafts per step for greedy requests (0: off).
+    pub mtp_drafts: usize,
+    /// Where to take the MTP head from if the model's files have none.
+    pub mtp_dir: Option<PathBuf>,
     pub load: Option<String>,
 }
 
@@ -47,6 +52,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         config_dir: env_nonempty("SQUATCHSERVE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".config/squatchserve")),
         max_context: 262_144,
         load_mtp: true,
+        mtp_drafts: 0,
+        mtp_dir: None,
         load: None,
     };
     let mut i = 0;
@@ -77,6 +84,13 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--config-dir" => a.config_dir = PathBuf::from(value()?),
             "--max-context" => a.max_context = value()?.parse().map_err(|_| "--max-context must be a number".to_string())?,
             "--no-mtp" => a.load_mtp = false,
+            "--mtp-drafts" => {
+                a.mtp_drafts = value()?.parse().map_err(|_| "--mtp-drafts must be a number from 0 to 3".to_string())?;
+                if a.mtp_drafts > 3 {
+                    return Err("--mtp-drafts must be a number from 0 to 3".into());
+                }
+            }
+            "--mtp-dir" => a.mtp_dir = Some(PathBuf::from(value()?)),
             "--load" => a.load = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other:?}")),
@@ -93,7 +107,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 const USAGE: &str = "usage: squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal] \
-[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--load NAME]";
+[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--mtp-drafts 0-3] [--mtp-dir DIR] [--load NAME]";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -120,7 +134,14 @@ fn main() {
             paths.approved_orgs_file.display()
         ));
     }
-    let loader = Arc::new(EngineLoader { backend_setting: args.backend.clone(), load_mtp: args.load_mtp, max_context: args.max_context, max_queue: 32 });
+    let loader = Arc::new(EngineLoader {
+        backend_setting: args.backend.clone(),
+        load_mtp: args.load_mtp,
+        mtp_drafts: args.mtp_drafts,
+        mtp_dir: args.mtp_dir.clone(),
+        max_context: args.max_context,
+        max_queue: 32,
+    });
     let app = Arc::new(App::new(paths, log.clone(), Arc::new(CurlHub::default()), loader, Limits::default()));
     if let Some(w) = app.hosts.add_configured_host(&args.host) {
         log.warn(&w);

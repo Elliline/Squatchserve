@@ -7,6 +7,8 @@
 //!   speed [prompt tokens] [tokens] [drafts]
 //!                                  time to first token, prompt reading, then
 //!                                  writing speed (greedy); drafts > 0 uses MTP
+//!                                  (MLX files have no MTP head: set
+//!                                  SQUATCHSERVE_MTP_DIR to the FP8 checkpoint)
 //!   breakdown [prompt tokens]      where the time goes (synchronized timings)
 
 use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
@@ -53,7 +55,8 @@ fn main() {
     let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
     let load_mtp = std::env::var("SQUATCHSERVE_NO_MTP").is_err();
     let t = Instant::now();
-    let mut engine = Engine::load(&dir, backend.clone(), &LoadOptions { load_mtp, ..Default::default() }).expect("load model");
+    let mtp_dir = std::env::var_os("SQUATCHSERVE_MTP_DIR").map(std::path::PathBuf::from);
+    let mut engine = Engine::load(&dir, backend.clone(), &LoadOptions { load_mtp, mtp_dir }).expect("load model");
     println!(
         "loaded {} in {:.1} s (MTP head: {}); {:.1} GB of the checkpoint mapped for the GPU",
         dir.display(),
@@ -61,6 +64,7 @@ fn main() {
         engine.model.mtp.is_some(),
         backend.mapped_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
     );
+    engine.mtp_drafts = std::env::var("SQUATCHSERVE_MTP_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let num = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     match args[2].as_str() {
         "chat" => {
@@ -77,11 +81,12 @@ fn main() {
             let r = engine.generate(&req, &cancel, &mut |_| {}).expect("generate");
             println!("{}", engine.tokenizer.decode(&r.output_ids));
             println!(
-                "{} prompt tokens, first token after {:.2} s, {} tokens at {:.1} tokens/s",
+                "{} prompt tokens, first token after {:.2} s, {} tokens at {:.1} tokens/s (MTP drafts: {})",
                 r.prompt_tokens,
                 r.ttft,
                 r.output_ids.len(),
-                r.output_ids.len() as f64 / r.decode_seconds
+                r.output_ids.len() as f64 / r.decode_seconds,
+                engine.mtp_drafts
             );
         }
         "speed" => {
@@ -95,22 +100,60 @@ fn main() {
                 let _ = engine.model.forward(&mut st, &[argmax(&l)], None).unwrap();
             }
             let mut st = engine.model.new_state(np + nt + 8).unwrap();
+            if drafts > 0 {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let t0 = Instant::now();
+                let mut dec = engine.prefill_mtp(&mut st, &ids, drafts, &cancel).expect("MTP needs the head (FP8 dir as SQUATCHSERVE_MTP_DIR for MLX files)");
+                let ttft = t0.elapsed().as_secs_f64();
+                let _ = backend.take_gpu_seconds();
+                let t1 = Instant::now();
+                let mut out = Vec::new();
+                while out.len() < nt {
+                    out.extend(engine.mtp_step(&mut st, &mut dec).unwrap());
+                }
+                let secs = t1.elapsed().as_secs_f64();
+                let gpu = backend.take_gpu_seconds();
+                println!(
+                    "MTP {drafts} drafts: {} steps, {:.2} drafts accepted per step ({:.0}%), {:.2} tokens per step",
+                    dec.steps,
+                    dec.accepted as f64 / dec.steps as f64,
+                    100.0 * dec.accepted as f64 / (dec.steps * drafts) as f64,
+                    out.len() as f64 / dec.steps as f64
+                );
+                println!("writing: GPU busy {:.1} ms of {:.1} ms per token", gpu * 1e3 / out.len() as f64, secs * 1e3 / out.len() as f64);
+                if dec.seconds.iter().sum::<f64>() > 0.0 {
+                    let per = |i: usize| dec.seconds[i] * 1e3 / dec.steps as f64;
+                    println!("per step (synchronized): drafting {:.2} ms, checking {:.2} ms, rollback {:.2} ms, head catch-up {:.2} ms", per(0), per(1), per(2), per(3));
+                }
+                println!(
+                    "prompt {np} tokens: read in {ttft:.2} s ({:.0} tokens/s); wrote {} tokens in {secs:.2} s = {:.1} tokens/s; peak memory {:.1} GB",
+                    np as f64 / ttft,
+                    out.len(),
+                    out.len() as f64 / secs,
+                    peak_rss_gb()
+                );
+                if let Ok(path) = std::env::var("SQUATCHSERVE_SAVE_IDS") {
+                    std::fs::write(path, out.iter().take(nt).map(|t| t.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+                }
+                println!("peak memory {:.1} GB", peak_rss_gb());
+                return;
+            }
             let t0 = Instant::now();
             let logits = engine.prefill(&mut st, &ids, None).unwrap();
             let ttft = t0.elapsed().as_secs_f64();
             let _ = backend.take_gpu_seconds();
             let t1 = Instant::now();
-            let produced = if drafts == 0 {
-                let mut id = argmax(&logits);
-                for _ in 0..nt {
-                    let l = engine.model.forward(&mut st, &[id], None).unwrap();
-                    id = argmax(&l);
-                }
-                nt
-            } else {
-                let _ = (&logits, drafts);
-                unimplemented!("MTP drafting")
-            };
+            let mut id = argmax(&logits);
+            let mut out = vec![id];
+            for _ in 0..nt {
+                let l = engine.model.forward(&mut st, &[id], None).unwrap();
+                id = argmax(&l);
+                out.push(id);
+            }
+            let produced = nt;
+            if let Ok(path) = std::env::var("SQUATCHSERVE_SAVE_IDS") {
+                std::fs::write(path, out.iter().take(nt).map(|t| t.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+            }
             let secs = t1.elapsed().as_secs_f64();
             let gpu = backend.take_gpu_seconds();
             println!("writing: GPU busy {:.1} ms of {:.1} ms per token", gpu * 1e3 / produced as f64, secs * 1e3 / produced as f64);
@@ -138,12 +181,14 @@ fn main() {
                 }
             };
             show(&format!("prompt {np} tokens"), 1);
+            let rows: usize = std::env::var("PROFILE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
             let mut id = argmax(&logits);
             for _ in 0..16 {
-                let l = engine.model.forward(&mut st, &[id], None).unwrap();
+                let ids = vec![id; rows];
+                let l = engine.model.forward(&mut st, &ids, None).unwrap();
                 id = argmax(&l);
             }
-            show("decode, per token", 16);
+            show(&format!("decode, per step of {rows} rows"), 16);
         }
         "breakdown" => {
             let np = num(3, 2048);

@@ -539,8 +539,9 @@ impl MetalBackend {
         // the matrix-vector kernels read 8 inputs at a time (and FP8 scales per 8)
         let vec_ok = k % 8 == 0 && match w {
             LinearWeight::Fp8Block { block, .. } => block[1] % 8 == 0,
-            // 8 values of 2..=6 or 8 bits always lie within two 32-bit words; 7 bits may not
-            LinearWeight::Affine { group, bits, .. } => group % 8 == 0 && *bits != 7,
+            // 8 values of 2..=6 or 8 bits always lie within two 32-bit words; 7 bits may not.
+            // The 8-wide reader also takes each row as whole 32-bit words.
+            LinearWeight::Affine { group, bits, .. } => group % 8 == 0 && *bits != 7 && (k * bits) % 32 == 0,
             LinearWeight::Bf16(_) => true,
         };
         let small = n <= GEMV_MAX_ROWS && vec_ok;
@@ -616,9 +617,9 @@ impl MetalBackend {
             Ok(())
         };
         let bad = || Error::backend("experts of one layer differ in shape or format");
-        // the MoE kernels read 8 inputs at a time
-        if inter % 8 != 0 || hidden % 8 != 0 {
-            return Err(Error::backend("expert sizes must be multiples of 8"));
+        // the MoE kernels read 8 inputs at a time (and MLX rows as whole 32-bit words)
+        if inter % 32 != 0 || hidden % 32 != 0 {
+            return Err(Error::backend("expert sizes must be multiples of 32"));
         }
         let (kind, q) = match &first.gate {
             LinearWeight::Fp8Block { block, .. } if block[1] % 8 == 0 && block[0] > 0 => (0, [i32_of(block[0], "block")?, i32_of(block[1], "block")?, 0]),
@@ -1118,12 +1119,13 @@ impl Backend for MetalBackend {
         }
         let out = self.act(&[n, qc])?;
         let mut r = self.lock()?;
-        let longest = off.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0) as usize;
         let ints = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?];
         // few queries over many keys (decoding): split each query's keys so the
         // whole GPU works on it, then merge the partial softmaxes
-        let splits = if n * heads < 256 && longest >= 512 { longest.div_ceil(256).min(32) } else { 1 };
-        if splits > 1 {
+        // (always for few queries, so decoding one token and checking a few
+        // drafted ones run the same arithmetic per query)
+        let splits = if n * heads < 256 { off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1) } else { 1 };
+        if n * heads < 256 {
             let part = self.alloc(n * heads * splits * (head_dim + 2) * 4, false)?;
             let iv = [ints[0], ints[1], ints[2], splits as i32];
             self.dispatch(

@@ -32,7 +32,7 @@ fn main() {
     let path = std::path::PathBuf::from(&args[2]);
     let compare = args.get(3).map(|s| s == "compare").unwrap_or(false);
     let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
-    let mut engine = Engine::load(&dir, backend, &LoadOptions { load_mtp: false }).expect("load");
+    let mut engine = Engine::load(&dir, backend, &LoadOptions { load_mtp: false, ..Default::default() }).expect("load");
     engine.prefill_chunk = 1000;
     let r = Reference::load(&reference_dir()).expect("reference");
     let vocab = engine.model.cfg.vocab_size;

@@ -11,8 +11,9 @@
 use crate::chat::{self, ChatOptions, ParsedResponse, ReasoningEffort};
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::Value;
-use crate::model::{LoadOptions, Model, Timings};
-use crate::sampling::{Sampler, SamplingParams};
+use crate::backend::Tensor;
+use crate::model::{FwdOpts, LoadOptions, Model, SeqState, Timings};
+use crate::sampling::{argmax, Sampler, SamplingParams};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,7 +29,27 @@ pub struct Engine {
     pub max_context: usize,
     /// Prompts longer than this are run through the model in pieces.
     pub prefill_chunk: usize,
+    /// Tokens the MTP head guesses ahead per step (0: off). Used for greedy
+    /// requests (temperature 0, no penalties) when the head is loaded; the
+    /// output is the same token for token, only faster.
+    pub mtp_drafts: usize,
     stop_ids: Vec<u32>,
+}
+
+/// Greedy decoding with the MTP head: state between steps.
+pub struct MtpDecoder {
+    /// Drafted tokens per step.
+    pub drafts: usize,
+    /// The next token (chosen by the main model, not yet run through it).
+    next: u32,
+    /// The head's guess for the token after `next`, and its streams.
+    guess: u32,
+    guess_streams: Tensor,
+    /// Steps taken and drafted tokens accepted (for the speed report).
+    pub steps: usize,
+    pub accepted: usize,
+    /// Seconds in: drafting, checking (main model), rollback, the head's catch-up.
+    pub seconds: [f64; 4],
 }
 
 /// What to generate.
@@ -105,6 +126,7 @@ impl Engine {
         Ok(Engine {
             max_context: 262_144,
             prefill_chunk: 2048,
+            mtp_drafts: 0,
             model,
             tokenizer,
             model_dir: dir.to_path_buf(),
@@ -133,6 +155,111 @@ impl Engine {
             acc.add(&t);
         }
         Ok(logits)
+    }
+
+    /// Read the prompt and set up MTP drafting: the head reads the prompt too
+    /// (each position with the token after it). Returns the decoder; the
+    /// first generated token is its `next()`.
+    pub fn prefill_mtp(&self, st: &mut SeqState, ids: &[u32], drafts: usize, cancel: &AtomicBool) -> Result<MtpDecoder> {
+        if ids.is_empty() {
+            return Err(Error::invalid("empty prompt"));
+        }
+        if drafts == 0 || self.model.mtp.is_none() {
+            return Err(Error::invalid("MTP drafting needs the MTP head and at least one draft"));
+        }
+        let chunk = self.prefill_chunk.max(1);
+        let opts = FwdOpts { streams: true, ..Default::default() };
+        let mut start = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::cancelled("request cancelled while reading the prompt"));
+            }
+            let end = (start + chunk).min(ids.len());
+            let out = self.model.forward_ext(st, &ids[start..end], None, opts)?;
+            let streams = out.streams.ok_or_else(|| Error::backend("no streams"))?;
+            if end < ids.len() {
+                self.model.mtp_forward(st, &ids[start + 1..end + 1], &streams)?;
+                start = end;
+                continue;
+            }
+            let next = argmax(&out.logits);
+            let mut toks = ids[start + 1..].to_vec();
+            toks.push(next);
+            let (lg, hs) = self.model.mtp_forward(st, &toks, &streams)?;
+            return Ok(MtpDecoder { drafts, next, guess: argmax(&lg), guess_streams: self.last_row(&hs)?, steps: 0, accepted: 0, seconds: [0.0; 4] });
+        }
+    }
+
+    fn last_row(&self, t: &Tensor) -> Result<Tensor> {
+        let be = self.model.backend.as_ref();
+        let row = be.zeros(t.dtype, &[1, t.cols()])?;
+        be.copy_rows(&row, 0, t, t.rows() - 1, 1)?;
+        Ok(row)
+    }
+
+    /// One greedy MTP step: the head drafts `drafts` tokens, the main model
+    /// checks `next` and the drafts in one pass, and keeps the drafts up to
+    /// the first one it would not have chosen itself. Returns the tokens now
+    /// final (`next` and the accepted drafts, in order) — exactly the tokens
+    /// plain greedy decoding gives.
+    pub fn mtp_step(&self, st: &mut SeqState, dec: &mut MtpDecoder) -> Result<Vec<u32>> {
+        let m = &self.model;
+        let k = dec.drafts.max(1);
+        let p = st.pos();
+        let timed = std::env::var_os("SQUATCHSERVE_MTP_TIMING").is_some();
+        let mut clock = Instant::now();
+        let mut lap = |i: usize, dec: &mut MtpDecoder| {
+            if timed {
+                let _ = m.backend.synchronize();
+                dec.seconds[i] += clock.elapsed().as_secs_f64();
+                clock = Instant::now();
+            }
+        };
+        let mut drafts = vec![dec.guess];
+        let mut hs = dec.guess_streams.clone();
+        while drafts.len() < k {
+            let (lg, h) = m.mtp_forward(st, &[*drafts.last().expect("a draft")], &hs)?;
+            drafts.push(argmax(&lg));
+            hs = h;
+        }
+        lap(0, dec);
+        let mut ids = Vec::with_capacity(k + 1);
+        ids.push(dec.next);
+        ids.extend_from_slice(&drafts);
+        let out = m.forward_ext(st, &ids, None, FwdOpts { all_logits: true, streams: true, replay: true })?;
+        let vocab = m.cfg.vocab_size;
+        let best: Vec<u32> = out.logits.chunks_exact(vocab).map(argmax).collect();
+        let mut a = 0;
+        while a < k && best[a] == drafts[a] {
+            a += 1;
+        }
+        lap(1, dec);
+        m.rollback(st, out.replay.ok_or_else(|| Error::backend("no replay"))?, a + 1)?;
+        lap(2, dec);
+        // the head's guesses beyond `p` were made from its own streams: redo
+        // them from the main model's, for the accepted tokens and the new one
+        st.mtp_truncate(p);
+        let streams = out.streams.ok_or_else(|| Error::backend("no streams"))?;
+        let kept = if a == k {
+            streams
+        } else {
+            let be = m.backend.as_ref();
+            let t = be.zeros(streams.dtype, &[a + 1, streams.cols()])?;
+            be.copy_rows(&t, 0, &streams, 0, a + 1)?;
+            t
+        };
+        let mut toks = drafts[..a].to_vec();
+        toks.push(best[a]);
+        let (lg, h) = m.mtp_forward(st, &toks, &kept)?;
+        lap(3, dec);
+        let mut done = vec![dec.next];
+        done.extend_from_slice(&drafts[..a]);
+        dec.next = best[a];
+        dec.guess = argmax(&lg);
+        dec.guess_streams = self.last_row(&h)?;
+        dec.steps += 1;
+        dec.accepted += a;
+        Ok(done)
     }
 
     /// Generate, calling `on_event` as text arrives. `cancel` stops early.
@@ -173,13 +300,21 @@ impl Engine {
         let t0 = Instant::now();
         // room for the prompt and a first stretch of output; the caches grow if needed
         let mut st = self.model.new_state(ids.len() + req.max_tokens.min(4096))?;
+        // greedy requests can use the MTP head: same tokens, fewer passes
+        let pure_greedy = params.temperature == 0.0 && params.repetition_penalty == 1.0 && params.presence_penalty == 0.0 && params.frequency_penalty == 0.0;
+        let mut mtp = None;
+        let mut pending: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
         // read the prompt in chunks, stopping early if the request is cancelled
         let mut logits = Vec::new();
-        for chunk in ids.chunks(self.prefill_chunk.max(1)) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::cancelled("request cancelled while reading the prompt"));
+        if pure_greedy && self.mtp_drafts > 0 && self.model.mtp.is_some() {
+            mtp = Some(self.prefill_mtp(&mut st, &ids, self.mtp_drafts, cancel)?);
+        } else {
+            for chunk in ids.chunks(self.prefill_chunk.max(1)) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::cancelled("request cancelled while reading the prompt"));
+                }
+                logits = self.model.forward(&mut st, chunk, None)?;
             }
-            logits = self.model.forward(&mut st, chunk, None)?;
         }
         let ttft = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
@@ -198,7 +333,15 @@ impl Engine {
                 finish = FinishReason::Cancelled;
                 break;
             }
-            let id = sampler.sample(&mut logits);
+            let id = match mtp.as_mut() {
+                Some(dec) => {
+                    if pending.is_empty() {
+                        pending.extend(self.mtp_step(&mut st, dec)?);
+                    }
+                    pending.pop_front().expect("an MTP step gives at least one token")
+                }
+                None => sampler.sample(&mut logits),
+            };
             sampler.observe(id);
             out.push(id);
             if self.stop_ids.contains(&id) {
@@ -252,7 +395,9 @@ impl Engine {
             if out.len() >= req.max_tokens {
                 break;
             }
-            logits = self.model.forward(&mut st, &[id], None)?;
+            if mtp.is_none() {
+                logits = self.model.forward(&mut st, &[id], None)?;
+            }
         }
         if !in_tools {
             held.push_str(&dec.finish());

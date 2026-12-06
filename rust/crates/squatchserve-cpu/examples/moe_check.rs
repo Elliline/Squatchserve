@@ -23,7 +23,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (mdir, ddir, layer) = (&a[1], &a[2], a[3].parse::<usize>().unwrap());
     let be: Arc<dyn Backend> = Arc::new(squatchserve_cpu::CpuBackend::new());
-    let model = Model::load(mdir.as_ref(), be.clone(), &LoadOptions { load_mtp: false }).unwrap();
+    let model = Model::load(mdir.as_ref(), be.clone(), &LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
     let (r, c, x) = load(ddir, &format!("layer{layer}.mlp_hc.x"));
     let bits: Vec<u16> = x.iter().map(|v| squatchserve_core::numerics::f32_to_bf16_bits(*v)).collect();
     let xt = be.upload(HostData::Bf16(&bits), &[r, c]).unwrap();

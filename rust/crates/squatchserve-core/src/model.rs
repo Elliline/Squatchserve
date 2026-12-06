@@ -83,9 +83,9 @@ pub struct Layer {
     ple: Option<PleWeights>,
 }
 
-/// The MTP (multi-token prediction) head's weights. Loaded and checked so
-/// the full checkpoint layout is covered; drafting with it is not wired up
-/// yet (see HANDOFF.md).
+/// The MTP (multi-token prediction) head's weights: one extra decoder layer
+/// that guesses the token after next from the next token's embedding and
+/// the main model's last hyper-connection streams (see `mtp_forward`).
 pub struct MtpWeights {
     pub fc_embedding: LinearWeight,
     pub fc_hidden: LinearWeight,
@@ -98,11 +98,14 @@ pub struct MtpWeights {
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
     pub load_mtp: bool,
+    /// Where to take the MTP head from when the model's own files have none
+    /// (Unsloth's MLX files leave it out; Qwen's FP8 checkpoint has it).
+    pub mtp_dir: Option<PathBuf>,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { load_mtp: true }
+        LoadOptions { load_mtp: true, mtp_dir: None }
     }
 }
 
@@ -412,11 +415,45 @@ impl Loader<'_> {
 }
 
 /// Per-sequence caches.
+/// Extras `forward_ext` can produce.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FwdOpts {
+    /// Logits for every new token (`rows × vocab`), not only the last.
+    pub all_logits: bool,
+    /// The last layer's hyper-connection streams `[n, S·D]`.
+    pub streams: bool,
+    /// Save what `rollback` needs.
+    pub replay: bool,
+}
+
+pub struct FwdOut {
+    /// float32 copies of the bf16 logits: the last token's, or (with
+    /// `all_logits`) every new token's, row after row.
+    pub logits: Vec<f32>,
+    pub streams: Option<Tensor>,
+    pub replay: Option<Replay>,
+}
+
+/// Recurrent state before a `forward_ext` call, and the inputs needed to run
+/// it forward again over a prefix of that call's tokens.
+pub struct Replay {
+    p0: usize,
+    n: usize,
+    items: Vec<ReplayItem>,
+}
+
+enum ReplayItem {
+    DeltaNet { li: usize, conv: Tensor, rec: Tensor, qkv: Tensor, g: Tensor, beta: Tensor },
+    Ple { li: usize, conv: Tensor, input: Tensor },
+}
+
 pub struct SeqState {
     /// Tokens processed so far (the n-gram table needs the last few).
     pub tokens: Vec<u32>,
     capacity: usize,
     layers: Vec<LayerState>,
+    /// The MTP head's attention caches and how many positions they hold.
+    mtp: Option<(Vec<LayerCache>, usize)>,
 }
 
 enum LayerCache {
@@ -432,6 +469,17 @@ struct LayerState {
 impl SeqState {
     pub fn pos(&self) -> usize {
         self.tokens.len()
+    }
+    /// Positions held by the MTP head's cache.
+    pub fn mtp_pos(&self) -> usize {
+        self.mtp.as_ref().map(|m| m.1).unwrap_or(0)
+    }
+    /// Forget the MTP head's cache after position `pos` (its entries beyond are
+    /// overwritten when written again).
+    pub fn mtp_truncate(&mut self, pos: usize) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.1 = m.1.min(pos);
+        }
     }
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -506,25 +554,25 @@ impl Model {
         }
         let final_hc = l.hyper("model.language_model.hyper_connection_mixer", false)?;
         let lm_head = l.linear("lm_head", cfg.vocab_size, d)?;
-        let mtp = if opts.load_mtp && cfg.mtp_layers > 0 && (ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales")) {
-            let mut mtp_layers = Vec::new();
-            for i in 0..cfg.mtp_layers {
-                let p = format!("mtp.layers.{i}");
-                mtp_layers.push((
-                    l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
-                    l.attention(&format!("{p}.self_attn"))?,
-                    l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
-                    l.moe(&format!("{p}.mlp"))?,
-                ));
+        let has_mtp = |ck: &Checkpoint, l: &Loader| ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales");
+        let mtp = if !opts.load_mtp {
+            None
+        } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
+            Some(load_mtp(&l, cfg.mtp_layers)?)
+        } else if let Some(mdir) = &opts.mtp_dir {
+            // the head from another checkpoint of the same model (same sizes)
+            let mcfg = Qwen4Config::from_dir(mdir)?;
+            if (mcfg.hidden_size, mcfg.hc_count, mcfg.vocab_size, mcfg.num_experts, mcfg.num_heads, mcfg.head_dim)
+                != (cfg.hidden_size, cfg.hc_count, cfg.vocab_size, cfg.num_experts, cfg.num_heads, cfg.head_dim)
+            {
+                return Err(Error::model(format!("{}: the MTP checkpoint is for a different model", mdir.display())));
             }
-            Some(MtpWeights {
-                fc_embedding: l.linear("mtp.fc_embedding", d, d)?,
-                fc_hidden: l.linear("mtp.fc_hidden", d, d)?,
-                pre_fc_norm_embedding: l.norm("mtp.pre_fc_norm_embedding", d)?,
-                pre_fc_norm_hidden: l.norm("mtp.pre_fc_norm_hidden", cfg.hc_hidden())?,
-                mixer: l.hyper("mtp.hyper_connection_mixer", false)?,
-                layers: mtp_layers,
-            })
+            let mck = Checkpoint::open_dir(mdir)?;
+            let ml = Loader { ck: &mck, be, cfg: &mcfg, mlx: false };
+            if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
+                return Err(Error::model(format!("{}: no MTP head in this checkpoint", mdir.display())));
+            }
+            Some(load_mtp(&ml, mcfg.mtp_layers)?)
         } else {
             None
         };
@@ -579,12 +627,7 @@ impl Model {
                     conv: be.zeros(DType::BF16, &[c.lin_conv_kernel - 1, 2 * c.lin_key_dim() + c.lin_value_dim()])?,
                     rec: be.zeros(DType::F32, &[c.lin_v_heads, c.lin_k_dim, c.lin_v_dim])?,
                 },
-                LayerKind::SparseAttention => LayerCache::Attn {
-                    k: be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
-                    v: be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
-                    idx_raw: be.zeros(DType::BF16, &[capacity, c.indexer_head_dim])?,
-                    idx_comp: be.zeros(DType::BF16, &[capacity / c.indexer_group, c.indexer_head_dim])?,
-                },
+                LayerKind::SparseAttention => self.attn_cache(capacity)?,
             };
             let ple_conv = match &layer.ple {
                 Some(_) => Some(be.zeros(DType::BF16, &[(c.ple_conv_kernel - 1) * c.ngram_size, c.hc_hidden()])?),
@@ -592,7 +635,22 @@ impl Model {
             };
             layers.push(LayerState { cache, ple_conv });
         }
-        Ok(SeqState { tokens: Vec::new(), capacity, layers })
+        let mtp = match &self.mtp {
+            Some(m) => Some((m.layers.iter().map(|_| self.attn_cache(capacity)).collect::<Result<Vec<_>>>()?, 0)),
+            None => None,
+        };
+        Ok(SeqState { tokens: Vec::new(), capacity, layers, mtp })
+    }
+
+    fn attn_cache(&self, capacity: usize) -> Result<LayerCache> {
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        Ok(LayerCache::Attn {
+            k: be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
+            v: be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
+            idx_raw: be.zeros(DType::BF16, &[capacity, c.indexer_head_dim])?,
+            idx_comp: be.zeros(DType::BF16, &[capacity / c.indexer_group, c.indexer_head_dim])?,
+        })
     }
 
     /// Grow the attention caches so `needed` tokens fit.
@@ -604,8 +662,8 @@ impl Model {
         let g = self.cfg.indexer_group;
         let new_cap = needed.max(st.capacity * 2).next_multiple_of(g);
         let used = st.pos();
-        for ls in st.layers.iter_mut() {
-            if let LayerCache::Attn { k, v, idx_raw, idx_comp } = &mut ls.cache {
+        let grow_cache = |cache: &mut LayerCache, used: usize| -> Result<()> {
+            if let LayerCache::Attn { k, v, idx_raw, idx_comp } = cache {
                 let grow = |t: &Tensor, rows: usize, used_rows: usize| -> Result<Tensor> {
                     let n = be.zeros(t.dtype, &[rows, t.cols()])?;
                     if used_rows > 0 {
@@ -618,6 +676,15 @@ impl Model {
                 *idx_raw = grow(idx_raw, new_cap, used)?;
                 *idx_comp = grow(idx_comp, new_cap / g, used / g)?;
             }
+            Ok(())
+        };
+        for ls in st.layers.iter_mut() {
+            grow_cache(&mut ls.cache, used)?;
+        }
+        if let Some((caches, mpos)) = st.mtp.as_mut() {
+            for cache in caches.iter_mut() {
+                grow_cache(cache, *mpos)?;
+            }
         }
         st.capacity = new_cap;
         Ok(())
@@ -626,6 +693,13 @@ impl Model {
     /// Run new tokens through the model, updating the caches, and return the
     /// logits (float32 copies of the bf16 logits) for the last new token.
     pub fn forward(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<Vec<f32>> {
+        Ok(self.forward_ext(st, ids, timings, FwdOpts::default())?.logits)
+    }
+
+    /// `forward` with extras for speculative decoding: every token's logits,
+    /// the last layer's streams (the MTP head's input), and what `rollback`
+    /// needs to take back the tail of these tokens.
+    pub fn forward_ext(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>, opts: FwdOpts) -> Result<FwdOut> {
         if ids.is_empty() {
             return Err(Error::invalid("forward needs at least one token"));
         }
@@ -640,6 +714,7 @@ impl Model {
         self.ensure_capacity(st, p0 + n)?;
         let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
         let timed = timings.is_some();
+        let mut replay: Vec<ReplayItem> = Vec::new();
         let clock = |t: &mut f64, start: Instant| {
             if timed {
                 be.synchronize().ok();
@@ -662,7 +737,7 @@ impl Model {
             }
             if let Some(ple) = &layer.ple {
                 let t = Instant::now();
-                let add = self.ple_forward(ple, &hs, ls.ple_conv.as_ref().expect("ple state"), &st.tokens, ids)?;
+                let add = self.ple_forward(ple, &hs, ls.ple_conv.as_ref().expect("ple state"), &st.tokens, ids, li, if opts.replay { Some(&mut replay) } else { None })?;
                 self.dump(&format!("layer{li}.ple"), &add);
                 hs = be.binary(&hs, &add, Binary::Add, Broadcast::Same)?;
                 clock(&mut tm.ple, t);
@@ -674,7 +749,7 @@ impl Model {
             let t = Instant::now();
             let y = match (&layer.mixer, &ls.cache) {
                 (Mixer::DeltaNet(w), LayerCache::Linear { conv, rec }) => {
-                    let y = self.deltanet(w, &x, conv, rec, li)?;
+                    let y = self.deltanet(w, &x, conv, rec, li, if opts.replay { Some(&mut replay) } else { None })?;
                     clock(&mut tm.deltanet, t);
                     y
                 }
@@ -700,9 +775,10 @@ impl Model {
         }
         st.tokens.extend_from_slice(ids);
 
-        // Only the last token's logits are needed.
         let t = Instant::now();
-        let last = if n == 1 {
+        let streams = if opts.streams { Some(hs.clone()) } else { None };
+        // Normally only the last token's logits are needed.
+        let last = if n == 1 || opts.all_logits {
             hs
         } else {
             let row = be.zeros(DType::BF16, &[1, c.hc_hidden()])?;
@@ -724,7 +800,105 @@ impl Model {
         if let Some(acc) = timings {
             acc.add(&tm);
         }
-        Ok(out)
+        Ok(FwdOut { logits: out, streams, replay: if opts.replay { Some(Replay { p0, n, items: replay }) } else { None } })
+    }
+
+    /// Take back the last tokens of the `forward_ext` call that made `replay`,
+    /// keeping its first `keep` tokens: the attention caches just forget the
+    /// rest (they are overwritten later); the recurrent states are restored
+    /// from the copies taken before the call and run over the kept tokens
+    /// again (no matrix products needed: their inputs were saved).
+    pub fn rollback(&self, st: &mut SeqState, replay: Replay, keep: usize) -> Result<()> {
+        if keep >= replay.n {
+            return Ok(());
+        }
+        if keep == 0 || st.pos() != replay.p0 + replay.n {
+            return Err(Error::invalid("rollback: not the state this replay was made for"));
+        }
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        let head = |t: &Tensor| -> Result<Tensor> {
+            let h = be.zeros(t.dtype, &[keep, t.cols()])?;
+            be.copy_rows(&h, 0, t, 0, keep)?;
+            Ok(h)
+        };
+        let restore = |dst: &Tensor, saved: &Tensor| be.copy_rows(dst, 0, saved, 0, saved.rows());
+        for item in replay.items {
+            match item {
+                ReplayItem::DeltaNet { li, conv, rec, qkv, g, beta } => {
+                    let (Mixer::DeltaNet(w), LayerCache::Linear { conv: cs, rec: rs }) = (&self.layers[li].mixer, &st.layers[li].cache) else {
+                        return Err(Error::backend("rollback: layer kinds differ"));
+                    };
+                    restore(cs, &conv)?;
+                    restore(rs, &rec)?;
+                    let qkv = be.conv1d_causal(&head(&qkv)?, &w.conv, cs, 1, true)?;
+                    be.delta_rule(&qkv, &head(&g)?, &head(&beta)?, rs, c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim)?;
+                }
+                ReplayItem::Ple { li, conv, input } => {
+                    let (Some(ple), Some(cs)) = (&self.layers[li].ple, &st.layers[li].ple_conv) else {
+                        return Err(Error::backend("rollback: no n-gram block here"));
+                    };
+                    restore(cs, &conv)?;
+                    be.conv1d_causal(&head(&input)?, &ple.conv, cs, c.ngram_size, true)?;
+                }
+            }
+        }
+        st.tokens.truncate(replay.p0 + keep);
+        Ok(())
+    }
+
+    /// The MTP head on `tokens` (each the token after the one `hidden`'s row
+    /// was computed for) and `hidden [m, S·D]` (the main model's last-layer
+    /// streams, or the head's own from the previous guess), at the head's next
+    /// positions. Returns the last row's logits and the head's streams.
+    pub fn mtp_forward(&self, st: &mut SeqState, tokens: &[u32], hidden: &Tensor) -> Result<(Vec<f32>, Tensor)> {
+        let w = self.mtp.as_ref().ok_or_else(|| Error::invalid("this model has no MTP head loaded"))?;
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        let (m, d, s) = (tokens.len(), c.hidden_size, c.hc_count);
+        if m == 0 || hidden.shape != [m, s * d] {
+            return Err(Error::invalid("mtp_forward: tokens and hidden rows differ"));
+        }
+        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= c.vocab_size) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
+        }
+        let p0 = st.mtp_pos();
+        self.ensure_capacity(st, p0 + m)?;
+        let positions: Vec<u32> = (p0..p0 + m).map(|p| p as u32).collect();
+        let eps = c.rms_norm_eps;
+        let e = be.embedding(&self.embed, tokens)?;
+        let e = be.linear(&be.rms_norm(&e, &w.pre_fc_norm_embedding, d, eps, true)?, &w.fc_embedding)?;
+        // one norm over all streams together, then each stream projected alone
+        let hn = be.rms_norm(hidden, &w.pre_fc_norm_hidden, s * d, eps, true)?;
+        let hp = be.linear(&hn.reshaped(&[m * s, d])?, &w.fc_hidden)?.reshaped(&[m, s * d])?;
+        let mut x = be.binary(&be.tile_cols(&e, s)?, &hp, Binary::Add, Broadcast::Same)?;
+        let mut tm = Timings::default();
+        let (caches, _) = st.mtp.as_ref().ok_or_else(|| Error::invalid("this state has no MTP cache"))?;
+        for (i, ((ahc, aw, mhc, moe), cache)) in w.layers.iter().zip(caches).enumerate() {
+            let LayerCache::Attn { k, v, idx_raw, idx_comp } = cache else {
+                return Err(Error::backend("MTP cache is not an attention cache"));
+            };
+            let li = 1000 + i;
+            let (xi, iw) = self.hc_read(ahc, &x)?;
+            let y = self.attention(aw, &xi, &positions, p0, k, v, idx_raw, idx_comp, li)?;
+            x = be.hc_inject(&x, &y, iw.as_ref().expect("inject weights"))?;
+            let (xi, iw) = self.hc_read(mhc, &x)?;
+            let y = self.moe(moe, &xi, &mut tm, false, li)?;
+            x = be.hc_inject(&x, &y, iw.as_ref().expect("inject weights"))?;
+        }
+        let last = if m == 1 {
+            x.clone()
+        } else {
+            let row = be.zeros(DType::BF16, &[1, s * d])?;
+            be.copy_rows(&row, 0, &x, m - 1, 1)?;
+            row
+        };
+        let (xo, _) = self.hc_read(&w.mixer, &last)?;
+        let logits = be.to_host_f32(&be.linear(&xo, &self.lm_head)?)?;
+        if let Some(mt) = st.mtp.as_mut() {
+            mt.1 = p0 + m;
+        }
+        Ok((logits, x))
     }
 
     /// Debug helper: run one layer's MoE on a given input; returns
@@ -771,16 +945,19 @@ impl Model {
         Ok((x, iw))
     }
 
-    fn deltanet(&self, w: &DeltaNetWeights, x: &Tensor, conv_state: &Tensor, rec: &Tensor, li: usize) -> Result<Tensor> {
+    fn deltanet(&self, w: &DeltaNetWeights, x: &Tensor, conv_state: &Tensor, rec: &Tensor, li: usize, save: Option<&mut Vec<ReplayItem>>) -> Result<Tensor> {
         let be = self.backend.as_ref();
         let c = &self.cfg;
-        let qkv = be.linear(x, &w.in_qkv)?;
-        self.dump(&format!("layer{li}.dn.qkv"), &qkv);
+        let qkv_in = be.linear(x, &w.in_qkv)?;
+        self.dump(&format!("layer{li}.dn.qkv"), &qkv_in);
         let z = be.linear(x, &w.in_z)?;
         let b = be.linear(x, &w.in_b)?;
         let a = be.linear(x, &w.in_a)?;
-        let qkv = be.conv1d_causal(&qkv, &w.conv, conv_state, 1, true)?;
         let (g, beta) = be.deltanet_gates(&a, &b, &w.a_log, &w.dt_bias)?;
+        if let Some(items) = save {
+            items.push(ReplayItem::DeltaNet { li, conv: self.snapshot(conv_state)?, rec: self.snapshot(rec)?, qkv: qkv_in.clone(), g: g.clone(), beta: beta.clone() });
+        }
+        let qkv = be.conv1d_causal(&qkv_in, &w.conv, conv_state, 1, true)?;
         let o = be.delta_rule(&qkv, &g, &beta, rec, c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim)?;
         let o = be.gated_rms_norm(&o, &z, &w.norm, c.lin_v_dim, c.rms_norm_eps)?;
         self.dump(&format!("layer{li}.dn.normed"), &o);
@@ -905,7 +1082,16 @@ impl Model {
         Ok(y)
     }
 
-    fn ple_forward(&self, w: &PleWeights, hs: &Tensor, conv_state: &Tensor, history: &[u32], ids: &[u32]) -> Result<Tensor> {
+    /// A copy of a state tensor.
+    fn snapshot(&self, t: &Tensor) -> Result<Tensor> {
+        let be = self.backend.as_ref();
+        let c = be.zeros(t.dtype, &t.shape)?;
+        be.copy_rows(&c, 0, t, 0, t.rows())?;
+        Ok(c)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_forward(&self, w: &PleWeights, hs: &Tensor, conv_state: &Tensor, history: &[u32], ids: &[u32], li: usize, save: Option<&mut Vec<ReplayItem>>) -> Result<Tensor> {
         let be = self.backend.as_ref();
         let c = &self.cfg;
         let eps = c.rms_norm_eps;
@@ -917,9 +1103,34 @@ impl Model {
         let qn = be.rms_norm(hs, &w.norm_query, c.hidden_size, eps, true)?;
         let gv = be.ple_gate(&kn, &qn, &val, c.hc_count)?;
         let gvn = be.rms_norm(&gv, &w.norm_conv, c.hidden_size, eps, true)?;
+        if let Some(items) = save {
+            items.push(ReplayItem::Ple { li, conv: self.snapshot(conv_state)?, input: gvn.clone() });
+        }
         let conv = be.conv1d_causal(&gvn, &w.conv, conv_state, c.ngram_size, true)?;
         be.binary(&gv, &conv, Binary::Add, Broadcast::Same)
     }
+}
+
+fn load_mtp(l: &Loader, layers: usize) -> Result<MtpWeights> {
+    let d = l.cfg.hidden_size;
+    let mut mtp_layers = Vec::new();
+    for i in 0..layers {
+        let p = format!("mtp.layers.{i}");
+        mtp_layers.push((
+            l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
+            l.attention(&format!("{p}.self_attn"))?,
+            l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
+            l.moe(&format!("{p}.mlp"))?,
+        ));
+    }
+    Ok(MtpWeights {
+        fc_embedding: l.linear("mtp.fc_embedding", d, d)?,
+        fc_hidden: l.linear("mtp.fc_hidden", d, d)?,
+        pre_fc_norm_embedding: l.norm("mtp.pre_fc_norm_embedding", d)?,
+        pre_fc_norm_hidden: l.norm("mtp.pre_fc_norm_hidden", l.cfg.hc_hidden())?,
+        mixer: l.hyper("mtp.hyper_connection_mixer", false)?,
+        layers: mtp_layers,
+    })
 }
 
 /// Expand an MLX affine matrix `[rows, cols]` to bf16 bits on the host

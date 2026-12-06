@@ -66,6 +66,14 @@ impl Tensor {
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
     }
+    /// The same data seen with another shape (same element count; tensors are
+    /// dense and row-major on every backend).
+    pub fn reshaped(&self, shape: &[usize]) -> Result<Tensor> {
+        if shape.iter().product::<usize>() != self.numel() {
+            return Err(Error::backend(format!("reshape {:?} to {shape:?}: sizes differ", self.shape)));
+        }
+        Ok(Tensor { dtype: self.dtype, shape: shape.to_vec(), buf: self.buf.clone() })
+    }
     pub fn rows(&self) -> usize {
         if self.shape.len() == 1 { 1 } else { self.shape[..self.shape.len() - 1].iter().product() }
     }
