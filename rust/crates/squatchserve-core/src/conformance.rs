@@ -66,6 +66,29 @@ impl Ctx<'_> {
         Ok((wa, wb))
     }
 
+    /// A random MLX affine weight `[m, k]` with `bits` per value.
+    fn affine(&mut self, m: usize, k: usize, bits: usize, group: usize) -> Result<(LinearWeight, LinearWeight)> {
+        let bytes: Vec<u8> = (0..m * k * bits / 8).map(|_| (self.rng.next_u64() & 0xFF) as u8).collect();
+        let g = m * (k / group);
+        // scales ~ range/levels so weights stay ~N(0, 0.05); biases ~ -half range
+        let levels = ((1u32 << bits) - 1) as f32;
+        let sc: Vec<f32> = (0..g).map(|_| (0.1 + 0.1 * self.rng.next_f64() as f32) / levels).collect();
+        let bi: Vec<f32> = sc.iter().map(|&s| -s * levels / 2.0 + 0.01 * (self.rng.next_f64() as f32 - 0.5)).collect();
+        let (sb, bb) = (bf16_bits(&sc), bf16_bits(&bi));
+        let make = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Affine {
+                w: be.upload(HostData::U8(&bytes), &[m, k * bits / 8])?,
+                scales: be.upload(HostData::Bf16(&sb), &[m, k / group])?,
+                biases: be.upload(HostData::Bf16(&bb), &[m, k / group])?,
+                bits,
+                group,
+                out: m,
+                inp: k,
+            })
+        };
+        Ok((make(self.a)?, make(self.b)?))
+    }
+
     fn compare(&mut self, op: &str, ta: Result<Tensor>, tb: Result<Tensor>, bf16: bool) {
         let r = (|| -> Result<OpResult> {
             let (ta, tb) = (ta?, tb?);
@@ -256,6 +279,41 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     let (pva, pvb) = c.bf(&[n, 256], 1.0)?;
     c.compare("ple_gate", c.a.ple_gate(&pka, &pqa, &pva, 4), c.b.ple_gate(&pkb, &pqb, &pvb, 4), true);
     let _ = c.f32s(&[0.0], &[1]);
+    Ok(c.out)
+}
+
+/// The MLX affine (4/5/8-bit) weight forms, for backends that read them:
+/// `linear` and `moe_experts`, against the CPU backend.
+pub fn run_affine(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<Vec<OpResult>> {
+    let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261206), out: Vec::new() };
+    for (rows, k, m, bits) in [(1usize, 256usize, 384usize, 4usize), (3, 512, 256, 5), (5, 256, 128, 8), (70, 256, 192, 4), (70, 512, 128, 5)] {
+        let (xa, xb) = c.bf(&[rows, k], 1.0)?;
+        let (wa, wb) = c.affine(m, k, bits, 64)?;
+        c.compare(&format!("linear affine{bits} {rows}x{k}->{m}"), c.a.linear(&xa, &wa), c.b.linear(&xb, &wb), true);
+    }
+    // experts: gate/up 4-bit, down 5-bit (as in Unsloth's files), few and many routes
+    let (inter, hid) = (128usize, 256usize);
+    let mut ea = Vec::new();
+    let mut eb = Vec::new();
+    for _ in 0..6 {
+        let (g1, g2) = c.affine(inter, hid, 4, 64)?;
+        let (u1, u2) = c.affine(inter, hid, 4, 64)?;
+        let (d1, d2) = c.affine(hid, inter, 5, 64)?;
+        ea.push(Expert { gate: g1, up: u1, down: d1 });
+        eb.push(Expert { gate: g2, up: u2, down: d2 });
+    }
+    let (esa, esb) = (c.a.prepare_experts(ea)?, c.b.prepare_experts(eb)?);
+    for tokens in [1usize, 40] {
+        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+        let mut routes = Vec::new();
+        for t in 0..tokens {
+            for s in 0..3u32 {
+                let e = (t as u32 * 5 + s * 2) % 6;
+                routes.push(Route { token: t as u32, slot: s, expert: e, weight: round_bf16(0.2 + 0.1 * s as f32) });
+            }
+        }
+        c.compare(&format!("moe_experts affine {tokens} tokens"), c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb), true);
+    }
     Ok(c.out)
 }
 

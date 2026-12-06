@@ -28,6 +28,7 @@ pub enum StDtype {
     F64,
     I64,
     I32,
+    U32,
     U8,
     I8,
     F8E4M3,
@@ -43,6 +44,7 @@ impl StDtype {
             "F64" => StDtype::F64,
             "I64" => StDtype::I64,
             "I32" => StDtype::I32,
+            "U32" => StDtype::U32,
             "U8" => StDtype::U8,
             "I8" => StDtype::I8,
             "F8_E4M3" => StDtype::F8E4M3,
@@ -53,7 +55,7 @@ impl StDtype {
     pub fn size(self) -> usize {
         match self {
             StDtype::BF16 | StDtype::F16 => 2,
-            StDtype::F32 | StDtype::I32 => 4,
+            StDtype::F32 | StDtype::I32 | StDtype::U32 => 4,
             StDtype::F64 | StDtype::I64 => 8,
             StDtype::U8 | StDtype::I8 | StDtype::F8E4M3 | StDtype::Bool => 1,
         }
@@ -99,6 +101,34 @@ impl TensorView {
     pub fn mapping(&self) -> (Arc<MappedFile>, usize, usize) {
         (self.file.clone(), self.start, self.end)
     }
+    /// The `i`-th slice along the first dimension (e.g. one expert of a
+    /// stacked `[experts, out, in]` tensor), as a view of the same bytes.
+    pub fn index0(&self, i: usize) -> Result<TensorView> {
+        let mut v = self.rows(i, i + 1)?;
+        v.shape.remove(0);
+        v.name = format!("{}[{i}]", self.name);
+        Ok(v)
+    }
+
+    /// Rows `a..b` along the first dimension, as a view of the same bytes.
+    pub fn rows(&self, a: usize, b: usize) -> Result<TensorView> {
+        let first = *self.shape.first().ok_or_else(|| Error::model(format!("tensor {} has no rows", self.name)))?;
+        if a > b || b > first {
+            return Err(Error::model(format!("rows {a}..{b} outside tensor {} with {first} rows", self.name)));
+        }
+        let row_bytes = (self.end - self.start) / first.max(1);
+        let mut shape = self.shape.clone();
+        shape[0] = b - a;
+        Ok(TensorView {
+            name: format!("{}[{a}..{b}]", self.name),
+            dtype: self.dtype,
+            shape,
+            file: self.file.clone(),
+            start: self.start + a * row_bytes,
+            end: self.start + b * row_bytes,
+        })
+    }
+
     /// Copy out as u16 (bf16/f16 bits).
     pub fn to_u16(&self) -> Vec<u16> {
         self.bytes().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()

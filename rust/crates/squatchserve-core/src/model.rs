@@ -14,7 +14,7 @@ use crate::backend::*;
 use crate::config::{LayerKind, Qwen4Config};
 use crate::error::{Error, Result};
 use crate::ple::NgramTable;
-use crate::safetensors::{Checkpoint, StDtype};
+use crate::safetensors::{Checkpoint, StDtype, TensorView};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -154,11 +154,64 @@ struct Loader<'a> {
     ck: &'a Checkpoint,
     be: &'a dyn Backend,
     cfg: &'a Qwen4Config,
+    /// MLX layout (mlx-lm / Unsloth files): `model.layers...` names,
+    /// affine-quantized linears, stacked experts, fused hyper-connection rows.
+    mlx: bool,
+}
+
+/// An MLX quantized linear's three tensors.
+struct MlxParts {
+    w: TensorView,
+    scales: TensorView,
+    biases: TensorView,
 }
 
 impl Loader<'_> {
+    /// The checkpoint's name for a tensor (names are written in Qwen's layout).
+    fn name(&self, n: &str) -> String {
+        if self.mlx { n.replacen("model.language_model.", "model.", 1) } else { n.to_string() }
+    }
+
+    /// `prefix.weight/.scales/.biases` if `prefix` is an MLX quantized linear.
+    fn mlx_parts(&self, prefix: &str) -> Result<Option<MlxParts>> {
+        let p = self.name(prefix);
+        if !self.mlx || !self.ck.contains(&format!("{p}.scales")) {
+            return Ok(None);
+        }
+        Ok(Some(MlxParts { w: self.ck.get(&format!("{p}.weight"))?, scales: self.ck.get(&format!("{p}.scales"))?, biases: self.ck.get(&format!("{p}.biases"))? }))
+    }
+
+    /// An affine-quantized linear `[out, inp]` from its three tensors (bits
+    /// and group size follow from the shapes).
+    fn affine(&self, parts: MlxParts, out: usize, inp: usize) -> Result<LinearWeight> {
+        let MlxParts { mut w, scales, biases } = parts;
+        let name = w.name.clone();
+        let bad = |m: String| Error::model(format!("{name}: {m}"));
+        if w.dtype != StDtype::U32 || w.shape.len() != 2 || w.shape[0] != out || inp == 0 || (w.shape[1] * 32) % inp != 0 {
+            return Err(bad(format!("packed weight is {:?} {:?}, expected U32 [{out}, in·bits/32] for {inp} inputs", w.dtype, w.shape)));
+        }
+        let bits = w.shape[1] * 32 / inp;
+        if scales.dtype != StDtype::BF16 || biases.dtype != StDtype::BF16 || scales.shape != biases.shape || scales.shape.len() != 2 || scales.shape[0] != out || scales.shape[1] == 0 || inp % scales.shape[1] != 0 {
+            return Err(bad(format!("scales/biases {:?} don't fit [{out}, {inp}]", scales.shape)));
+        }
+        let group = inp / scales.shape[1];
+        if !(2..=8).contains(&bits) {
+            return Err(bad(format!("{bits}-bit weights are not supported")));
+        }
+        w.shape = vec![out, inp * bits / 8];
+        Ok(LinearWeight::Affine {
+            w: self.be.load_weight(&MappedWeight { view: w }, DType::U8)?,
+            scales: self.be.load_weight(&MappedWeight { view: scales }, DType::BF16)?,
+            biases: self.be.load_weight(&MappedWeight { view: biases }, DType::BF16)?,
+            bits,
+            group,
+            out,
+            inp,
+        })
+    }
+
     fn tensor(&self, name: &str, shape: &[usize], dtype: DType) -> Result<Tensor> {
-        let mut v = self.ck.get(name)?;
+        let mut v = self.ck.get(&self.name(name))?;
         let numel: usize = shape.iter().product();
         if v.numel() != numel {
             return Err(Error::model(format!("tensor {name} has shape {:?}, expected {:?}", v.shape, shape)));
@@ -177,9 +230,12 @@ impl Loader<'_> {
 
     /// A linear weight `[out, in]`: bf16, or FP8 with a `weight_scale_inv`.
     fn linear(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        if let Some(parts) = self.mlx_parts(prefix)? {
+            return self.affine(parts, out, inp);
+        }
         let wname = format!("{prefix}.weight");
-        let sname = format!("{prefix}.weight_scale_inv");
-        let v = self.ck.get(&wname)?;
+        let sname = format!("{}.weight_scale_inv", self.name(prefix));
+        let v = self.ck.get(&self.name(&wname))?;
         if v.shape != [out, inp] {
             return Err(Error::model(format!("tensor {wname} has shape {:?}, expected [{out}, {inp}]", v.shape)));
         }
@@ -206,11 +262,57 @@ impl Loader<'_> {
         self.tensor(&format!("{name}.weight"), &[len], DType::BF16)
     }
 
+    /// A norm the model applies as `x · (1 + w)`. mlx-lm stores these with the
+    /// 1 already added (`rb(1 + w)`); we take it off again. That is exact for
+    /// every value (checked here): `f32(rb(w' - 1) + 1)` gives back w' bit for
+    /// bit, so the norm computes exactly what MLX's does.
+    fn norm_unit(&self, name: &str, len: usize) -> Result<Tensor> {
+        if !self.mlx {
+            return self.norm(name, len);
+        }
+        let v = self.ck.get_checked(&self.name(&format!("{name}.weight")), StDtype::BF16, &[len])?;
+        let mut bits = v.to_u16();
+        for b in bits.iter_mut() {
+            let w = crate::numerics::bf16_to_f32(*b);
+            let off = crate::numerics::f32_to_bf16_bits(w - 1.0);
+            if crate::numerics::bf16_to_f32(off) + 1.0 != w {
+                return Err(Error::model(format!("{name}: MLX norm weight {w} can't be shifted back exactly")));
+            }
+            *b = off;
+        }
+        self.be.upload(HostData::Bf16(&bits), &[len])
+    }
+
     fn hyper(&self, prefix: &str, combine: bool) -> Result<HyperWeights> {
         let c = self.cfg;
         let hc = c.hc_hidden();
+        let down_name = format!("{prefix}.input_mix_weight_down");
+        if combine && self.mlx && !self.ck.contains(&self.name(&format!("{prefix}.block_inject_weight.weight"))) {
+            // mlx-lm stores [down; inject] as one matrix of lowrank + streams rows
+            let rows = |a: usize, b: usize| -> Result<LinearWeight> {
+                match self.mlx_parts(&down_name)? {
+                    Some(p) => {
+                        let parts = MlxParts { w: p.w.rows(a, b)?, scales: p.scales.rows(a, b)?, biases: p.biases.rows(a, b)? };
+                        self.affine(parts, b - a, hc)
+                    }
+                    None => {
+                        let v = self.ck.get(&self.name(&format!("{down_name}.weight")))?;
+                        if v.dtype != StDtype::BF16 || v.shape != [c.hc_lowrank + c.hc_count, hc] {
+                            return Err(Error::model(format!("{down_name}: expected bf16 [{}, {hc}]", c.hc_lowrank + c.hc_count)));
+                        }
+                        Ok(LinearWeight::Bf16(self.be.load_weight(&MappedWeight { view: v.rows(a, b)? }, DType::BF16)?))
+                    }
+                }
+            };
+            return Ok(HyperWeights {
+                norm: self.norm_unit(&format!("{prefix}.hc_norm"), hc)?,
+                down: rows(0, c.hc_lowrank)?,
+                up: self.linear(&format!("{prefix}.input_mix_weight_up"), hc, c.hc_lowrank)?,
+                inject: Some(rows(c.hc_lowrank, c.hc_lowrank + c.hc_count)?),
+            });
+        }
         Ok(HyperWeights {
-            norm: self.norm(&format!("{prefix}.hc_norm"), hc)?,
+            norm: self.norm_unit(&format!("{prefix}.hc_norm"), hc)?,
             down: self.linear(&format!("{prefix}.input_mix_weight_down"), c.hc_lowrank, hc)?,
             up: self.linear(&format!("{prefix}.input_mix_weight_up"), hc, c.hc_lowrank)?,
             inject: if combine { Some(self.linear(&format!("{prefix}.block_inject_weight"), c.hc_count, hc)?) } else { None },
@@ -242,11 +344,11 @@ impl Loader<'_> {
             k: self.linear(&format!("{p}.k_proj"), c.num_kv_heads * hd, d)?,
             v: self.linear(&format!("{p}.v_proj"), c.num_kv_heads * hd, d)?,
             o: self.linear(&format!("{p}.o_proj"), d, c.num_heads * hd)?,
-            q_norm: self.norm(&format!("{p}.q_norm"), hd)?,
-            k_norm: self.norm(&format!("{p}.k_norm"), hd)?,
+            q_norm: self.norm_unit(&format!("{p}.q_norm"), hd)?,
+            k_norm: self.norm_unit(&format!("{p}.k_norm"), hd)?,
             idx_qk: self.linear(&format!("{p}.indexer.index_qk_proj"), (c.indexer_heads + c.indexer_kv_heads) * c.indexer_head_dim, d)?,
-            idx_q_norm: self.norm(&format!("{p}.indexer.q_layernorm"), c.indexer_head_dim)?,
-            idx_k_norm: self.norm(&format!("{p}.indexer.k_layernorm"), c.indexer_head_dim)?,
+            idx_q_norm: self.norm_unit(&format!("{p}.indexer.q_layernorm"), c.indexer_head_dim)?,
+            idx_k_norm: self.norm_unit(&format!("{p}.indexer.k_layernorm"), c.indexer_head_dim)?,
         })
     }
 
@@ -254,7 +356,28 @@ impl Loader<'_> {
         let c = self.cfg;
         let d = c.hidden_size;
         let mut experts = Vec::with_capacity(c.num_experts);
-        for e in 0..c.num_experts {
+        if self.mlx && self.ck.contains(&self.name(&format!("{p}.switch_mlp.gate_proj.weight"))) {
+            // mlx-lm stacks the experts: [experts, out, in] per projection
+            let stacked = |proj: &str, e: usize, out: usize, inp: usize| -> Result<LinearWeight> {
+                let parts = self.mlx_parts(&format!("{p}.switch_mlp.{proj}"))?.ok_or_else(|| Error::model(format!("{p}.switch_mlp.{proj} is not quantized")))?;
+                for t in [&parts.w, &parts.scales, &parts.biases] {
+                    if t.shape.first() != Some(&c.num_experts) {
+                        return Err(Error::model(format!("{} doesn't hold {} experts", t.name, c.num_experts)));
+                    }
+                }
+                let parts = MlxParts { w: parts.w.index0(e)?, scales: parts.scales.index0(e)?, biases: parts.biases.index0(e)? };
+                self.affine(parts, out, inp)
+            };
+            for e in 0..c.num_experts {
+                experts.push(Expert {
+                    gate: stacked("gate_proj", e, c.moe_intermediate, d)?,
+                    up: stacked("up_proj", e, c.moe_intermediate, d)?,
+                    down: stacked("down_proj", e, d, c.moe_intermediate)?,
+                });
+            }
+        }
+        let per_expert_tensors = experts.is_empty();
+        for e in (0..c.num_experts).filter(|_| per_expert_tensors) {
             let ep = format!("{p}.experts.{e}");
             experts.push(Expert {
                 gate: self.linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d)?,
@@ -277,12 +400,12 @@ impl Loader<'_> {
         let p = format!("model.language_model.layers.{layer}.ple");
         let hc = c.hc_hidden();
         Ok(PleWeights {
-            table: NgramTable::load(self.ck, c, layer, ple_index)?,
+            table: if self.mlx { NgramTable::load_mlx(self.ck, c, layer, ple_index)? } else { NgramTable::load(self.ck, c, layer, ple_index)? },
             key: self.linear(&format!("{p}.key_proj"), hc, c.ple_embed_dim)?,
             value: self.linear(&format!("{p}.value_proj"), c.hidden_size, c.ple_embed_dim)?,
-            norm_key: self.norm(&format!("{p}.norm_key"), hc)?,
-            norm_query: self.norm(&format!("{p}.norm_query"), hc)?,
-            norm_conv: self.norm(&format!("{p}.norm_conv"), hc)?,
+            norm_key: self.norm_unit(&format!("{p}.norm_key"), hc)?,
+            norm_query: self.norm_unit(&format!("{p}.norm_query"), hc)?,
+            norm_conv: self.norm_unit(&format!("{p}.norm_conv"), hc)?,
             conv: self.tensor(&format!("{p}.conv1d.weight"), &[hc, c.ple_conv_kernel], DType::BF16)?,
         })
     }
@@ -352,9 +475,14 @@ impl Model {
         let cfg = Qwen4Config::from_dir(dir)?;
         let ck = Checkpoint::open_dir(dir)?;
         let be: &dyn Backend = backend.as_ref();
-        let l = Loader { ck: &ck, be, cfg: &cfg };
+        let mlx = !ck.contains("model.language_model.embed_tokens.weight") && ck.contains("model.embed_tokens.weight");
+        let l = Loader { ck: &ck, be, cfg: &cfg, mlx };
         let d = cfg.hidden_size;
-        let embed = l.tensor("model.language_model.embed_tokens.weight", &[cfg.vocab_size, d], DType::BF16)?;
+        let embed = match l.mlx_parts("model.language_model.embed_tokens")? {
+            // a quantized embedding is expanded once to bf16 (1 GB): lookups stay exact copies
+            Some(parts) => be.upload(HostData::Bf16(&dequant_affine_rows(&parts.w, &parts.scales, &parts.biases, cfg.vocab_size, d)?), &[cfg.vocab_size, d])?,
+            None => l.tensor("model.language_model.embed_tokens.weight", &[cfg.vocab_size, d], DType::BF16)?,
+        };
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             let p = format!("model.language_model.layers.{i}");
@@ -378,7 +506,7 @@ impl Model {
         }
         let final_hc = l.hyper("model.language_model.hyper_connection_mixer", false)?;
         let lm_head = l.linear("lm_head", cfg.vocab_size, d)?;
-        let mtp = if opts.load_mtp && cfg.mtp_layers > 0 {
+        let mtp = if opts.load_mtp && cfg.mtp_layers > 0 && (ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales")) {
             let mut mtp_layers = Vec::new();
             for i in 0..cfg.mtp_layers {
                 let p = format!("mtp.layers.{i}");
@@ -784,6 +912,45 @@ impl Model {
         let conv = be.conv1d_causal(&gvn, &w.conv, conv_state, c.ngram_size, true)?;
         be.binary(&gv, &conv, Binary::Add, Broadcast::Same)
     }
+}
+
+/// Expand an MLX affine matrix `[rows, cols]` to bf16 bits on the host
+/// (several threads; used for the embedding table).
+fn dequant_affine_rows(w: &TensorView, scales: &TensorView, biases: &TensorView, rows: usize, cols: usize) -> Result<Vec<u16>> {
+    if w.dtype != StDtype::U32 || w.shape.len() != 2 || w.shape[0] != rows || cols == 0 || (w.shape[1] * 32) % cols != 0 {
+        return Err(Error::model(format!("{}: unexpected packed shape {:?}", w.name, w.shape)));
+    }
+    let bits = w.shape[1] * 32 / cols;
+    if !(2..=8).contains(&bits) || scales.shape != biases.shape || scales.shape.len() != 2 || scales.shape[0] != rows || scales.shape[1] == 0 || cols % scales.shape[1] != 0 {
+        return Err(Error::model(format!("{}: unexpected scales/biases", w.name)));
+    }
+    if scales.dtype != StDtype::BF16 || biases.dtype != StDtype::BF16 {
+        return Err(Error::model(format!("{}: scales/biases are not bf16", w.name)));
+    }
+    let groups = scales.shape[1];
+    let group = cols / groups;
+    let row_bytes = cols * bits / 8;
+    let (wb, sb, bb) = (w.bytes(), scales.bytes(), biases.bytes());
+    let mut out = vec![0u16; rows * cols];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 64);
+    let per = rows.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (ci, chunk) in out.chunks_mut(per * cols).enumerate() {
+            s.spawn(move || {
+                for (ri, orow) in chunk.chunks_mut(cols).enumerate() {
+                    let r = ci * per + ri;
+                    let packed = &wb[r * row_bytes..(r + 1) * row_bytes];
+                    for (c, o) in orow.iter_mut().enumerate() {
+                        let g = r * groups + c / group;
+                        let sv = crate::numerics::bf16_to_f32(u16::from_le_bytes([sb[2 * g], sb[2 * g + 1]]));
+                        let bv = crate::numerics::bf16_to_f32(u16::from_le_bytes([bb[2 * g], bb[2 * g + 1]]));
+                        *o = crate::numerics::f32_to_bf16_bits(affine_value(packed, c, bits, sv, bv));
+                    }
+                }
+            });
+        }
+    });
+    Ok(out)
 }
 
 /// MoE routing on the host, as the reference does it: softmax (float32) over

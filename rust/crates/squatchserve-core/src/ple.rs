@@ -29,9 +29,17 @@ pub struct NgramTable {
     pub head_vocab: Vec<i64>,
     pub head_offset: Vec<i64>,
     pub rows_per_shard: usize,
-    shards: Vec<TensorView>,
-    /// bf16 value of the per-tensor scale
-    scale: f32,
+    store: Store,
+}
+
+/// Where the table's rows live.
+enum Store {
+    /// Qwen's FP8 checkpoint: equal shards of the whole table, one per-tensor
+    /// scale (its bf16 value).
+    Fp8 { shards: Vec<TensorView>, scale: f32 },
+    /// MLX files: one affine-quantized table per hash head, `(weight, scales,
+    /// biases)`; values are `rb(scale · q + bias)` like every MLX weight.
+    Affine { heads: Vec<(TensorView, TensorView, TensorView)>, bits: usize, group: usize },
 }
 
 const MASK64: u128 = (1u128 << 64) - 1;
@@ -145,8 +153,62 @@ impl NgramTable {
             head_vocab,
             head_offset,
             rows_per_shard,
-            shards,
-            scale,
+            store: Store::Fp8 { shards, scale },
+        })
+    }
+
+    /// The table from an MLX checkpoint (`model.layers.{layer}.ple...`): one
+    /// quantized table per head, sized by the reference's prime formula. The
+    /// hashing constants are not stored there; they come from the reference
+    /// formulas (the FP8 loader checks those formulas against Qwen's stored
+    /// values).
+    pub fn load_mlx(ck: &Checkpoint, cfg: &Qwen4Config, layer: usize, ple_index: usize) -> Result<Self> {
+        let p = format!("model.layers.{layer}.ple.ple_embedding.ngram_embedding");
+        let heads = cfg.ngram_heads();
+        let head_dim = cfg.ple_head_dim();
+        let multipliers = layer_multipliers(cfg.vocab_size as u64, cfg.ngram_size, ple_index as u64, cfg.ngram_seed);
+        let head_vocab = head_vocab_sizes(cfg.ngram_vocab_base, heads, ple_index);
+        let mut head_offset = Vec::with_capacity(heads);
+        let mut off = 0i64;
+        for &v in &head_vocab {
+            head_offset.push(off);
+            off += v;
+        }
+        let mut tables = Vec::with_capacity(heads);
+        let (mut bits, mut group) = (0usize, 0usize);
+        for (h, &rows) in head_vocab.iter().enumerate() {
+            let w = ck.get(&format!("{p}.{h}.weight"))?;
+            let sc = ck.get(&format!("{p}.{h}.scales"))?;
+            let bi = ck.get(&format!("{p}.{h}.biases"))?;
+            let rows = rows as usize;
+            let bad = |m: &str| Error::model(format!("n-gram table {h}: {m}"));
+            if w.dtype != StDtype::U32 || w.shape.len() != 2 || w.shape[0] != rows {
+                return Err(bad("unexpected weight shape"));
+            }
+            if (w.shape[1] * 32) % head_dim != 0 {
+                return Err(bad("packed width doesn't fit the head size"));
+            }
+            let b = w.shape[1] * 32 / head_dim;
+            if sc.dtype != StDtype::BF16 || bi.dtype != StDtype::BF16 || sc.shape != bi.shape || sc.shape.len() != 2 || sc.shape[0] != rows || sc.shape[1] == 0 || head_dim % sc.shape[1] != 0 {
+                return Err(bad("unexpected scales/biases"));
+            }
+            let g = head_dim / sc.shape[1];
+            if !(2..=8).contains(&b) || (h > 0 && (b != bits || g != group)) {
+                return Err(bad("unsupported or mixed bit widths"));
+            }
+            (bits, group) = (b, g);
+            tables.push((w, sc, bi));
+        }
+        Ok(NgramTable {
+            ngram_size: cfg.ngram_size,
+            heads_per_ngram: cfg.heads_per_ngram,
+            head_dim,
+            eos: cfg.eos_token_id,
+            multipliers,
+            head_vocab,
+            head_offset,
+            rows_per_shard: 0,
+            store: Store::Affine { heads: tables, bits, group },
         })
     }
 
@@ -198,13 +260,38 @@ impl NgramTable {
     /// bits: each value is `rb(fp8 · scale)`, like the reference's FP8 lookup.
     pub fn gather(&self, rows: &[u64]) -> Result<Vec<u16>> {
         let mut out = Vec::with_capacity(rows.len() * self.head_dim);
+        let (shards, scale) = match &self.store {
+            Store::Fp8 { shards, scale } => (shards, *scale),
+            Store::Affine { heads, bits, group } => {
+                for &r in rows {
+                    let r = r as i64;
+                    let h = (0..self.head_vocab.len())
+                        .find(|&h| r >= self.head_offset[h] && r < self.head_offset[h] + self.head_vocab[h])
+                        .ok_or_else(|| Error::model(format!("n-gram row {r} is outside the table")))?;
+                    let local = (r - self.head_offset[h]) as usize;
+                    let (w, sc, bi) = &heads[h];
+                    let row_bytes = self.head_dim * bits / 8;
+                    let groups = self.head_dim / group;
+                    let packed = &w.bytes()[local * row_bytes..(local + 1) * row_bytes];
+                    let s = &sc.bytes()[local * groups * 2..(local + 1) * groups * 2];
+                    let b = &bi.bytes()[local * groups * 2..(local + 1) * groups * 2];
+                    for c in 0..self.head_dim {
+                        let g = c / group;
+                        let sv = bf16_to_f32(u16::from_le_bytes([s[2 * g], s[2 * g + 1]]));
+                        let bv = bf16_to_f32(u16::from_le_bytes([b[2 * g], b[2 * g + 1]]));
+                        out.push(f32_to_bf16_bits(crate::backend::affine_value(packed, c, *bits, sv, bv)));
+                    }
+                }
+                return Ok(out);
+            }
+        };
         for &r in rows {
             let shard = (r / self.rows_per_shard as u64) as usize;
             let row = (r % self.rows_per_shard as u64) as usize;
-            let view = self.shards.get(shard).ok_or_else(|| Error::model(format!("n-gram row {r} is outside the table")))?;
+            let view = shards.get(shard).ok_or_else(|| Error::model(format!("n-gram row {r} is outside the table")))?;
             let bytes = &view.bytes()[row * self.head_dim..(row + 1) * self.head_dim];
             for &b in bytes {
-                out.push(f32_to_bf16_bits(fp8_e4m3_to_f32(b) * self.scale));
+                out.push(f32_to_bf16_bits(fp8_e4m3_to_f32(b) * scale));
             }
         }
         Ok(out)

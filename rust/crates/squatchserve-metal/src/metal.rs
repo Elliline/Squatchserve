@@ -190,6 +190,8 @@ pub struct MetalBackend {
     device_name: String,
     page: usize,
     pub dispatch_count: AtomicU64,
+    /// Bytes of mapped checkpoint wrapped as GPU buffers (for the memory report).
+    pub mapped_bytes: AtomicU64,
 }
 
 /// A buffer argument for a dispatch.
@@ -259,6 +261,7 @@ impl MetalBackend {
                     device_name,
                     page: page_size(),
                     dispatch_count: AtomicU64::new(0),
+                    mapped_bytes: AtomicU64::new(0),
                 })
             }
         })
@@ -365,6 +368,7 @@ impl MetalBackend {
                     return Err(Error::backend("Metal refused to wrap the mapped checkpoint"));
                 }
                 let gpu = self.gpu_address(o);
+                self.mapped_bytes.fetch_add((win_end - win_start) as u64, Ordering::Relaxed);
                 let c = Arc::new(Chunk { obj: Obj(o), gpu, _file: file.clone() });
                 reg.retain(|_, w| w.strong_count() > 0);
                 reg.insert(key, Arc::downgrade(&c));
@@ -519,6 +523,16 @@ impl MetalBackend {
                 let (b0, b1) = (i32_of(block[0], "block")?, i32_of(block[1], "block")?);
                 self.dispatch(r, if small { "gemv_fp8" } else { "gemm_fp8" }, &[B::T(y), B::T(x), B::T(wt), B::T(scale)], &[ni, mi, ki, b0, b1], &[], grid, threads, &[])
             }
+            LinearWeight::Affine { w: wt, scales, biases, bits, group, .. } => {
+                check_affine(wt, scales, biases, *bits, *group, m, k)?;
+                self.check_bf16(&[scales, biases], "linear")?;
+                if self.buf(wt)?.offset % 4 != 0 {
+                    return Err(Error::backend("linear: packed weight is not 4-byte aligned"));
+                }
+                let (bi, gi) = (i32_of(*bits, "bits")?, i32_of(*group, "group")?);
+                let name = if small { "gemv_affine" } else { "gemm_affine" };
+                self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi], &[], grid, threads, &[])
+            }
         }
     }
 
@@ -530,6 +544,81 @@ impl MetalBackend {
             self.buf(t)?;
         }
         Ok(())
+    }
+}
+
+/// Sizes of an MLX affine weight `[m, k]` must fit what the kernels read.
+fn check_affine(w: &Tensor, scales: &Tensor, biases: &Tensor, bits: usize, group: usize, m: usize, k: usize) -> Result<()> {
+    if !(2..=8).contains(&bits) || group == 0 || k % group != 0 || (k * bits) % 32 != 0 {
+        return Err(Error::backend(format!("affine weight: unsupported bits {bits} / group {group} for {k} inputs")));
+    }
+    if w.dtype != DType::U8 || w.numel() != m * k * bits / 8 || scales.numel() != m * (k / group) || biases.numel() != m * (k / group) {
+        return Err(Error::backend("affine weight: sizes don't match its shape"));
+    }
+    Ok(())
+}
+
+impl MetalBackend {
+    /// One table of GPU addresses per MoE layer: FP8 (ExpertFp8, 6 pointers
+    /// per expert) or MLX affine (ExpertAffine, 9 pointers).
+    fn pack_experts(&self, experts: &[Expert]) -> Result<PackedExperts> {
+        let first = experts.first().ok_or_else(|| Error::backend("no experts"))?;
+        let (inter, hidden) = (first.gate.out_features(), first.gate.in_features());
+        let mut words: Vec<u64> = Vec::new();
+        let mut keep: Vec<Tensor> = Vec::new();
+        let mut resources: Vec<Id> = Vec::new();
+        let mut add = |t: &Tensor, words: &mut Vec<u64>| -> Result<()> {
+            let b = self.buf(t)?;
+            words.push(b.gpu);
+            if !resources.contains(&b.id()) {
+                resources.push(b.id());
+            }
+            keep.push(t.clone());
+            Ok(())
+        };
+        let bad = || Error::backend("experts of one layer differ in shape or format");
+        let (kind, q) = match &first.gate {
+            LinearWeight::Fp8Block { block, .. } => (0, [i32_of(block[0], "block")?, i32_of(block[1], "block")?, 0]),
+            LinearWeight::Affine { bits, group, .. } => {
+                let bits_d = match &first.down {
+                    LinearWeight::Affine { bits, .. } => *bits,
+                    _ => return Err(bad()),
+                };
+                (1, [i32_of(*bits, "bits")?, i32_of(bits_d, "bits")?, i32_of(*group, "group")?])
+            }
+            LinearWeight::Bf16(_) => return Err(Error::backend("bf16 experts are not packed")),
+        };
+        for e in experts {
+            for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
+                let (m, k) = if i == 2 { (hidden, inter) } else { (inter, hidden) };
+                if lw.out_features() != m || lw.in_features() != k {
+                    return Err(bad());
+                }
+                match (kind, lw) {
+                    (0, LinearWeight::Fp8Block { w, scale, block }) => {
+                        if w.dtype != DType::U8 || [i32_of(block[0], "block")?, i32_of(block[1], "block")?] != [q[0], q[1]] || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || w.numel() != m * k {
+                            return Err(bad());
+                        }
+                        add(w, &mut words)?;
+                        add(scale, &mut words)?;
+                    }
+                    (1, LinearWeight::Affine { w, scales, biases, bits, group, .. }) => {
+                        let want_bits = if i == 2 { q[1] } else { q[0] };
+                        check_affine(w, scales, biases, *bits, *group, m, k)?;
+                        self.check_bf16(&[scales, biases], "experts")?;
+                        if i32_of(*bits, "bits")? != want_bits || i32_of(*group, "group")? != q[2] || self.buf(w)?.offset % 4 != 0 {
+                            return Err(bad());
+                        }
+                        add(w, &mut words)?;
+                        add(scales, &mut words)?;
+                        add(biases, &mut words)?;
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+        }
+        let table = self.host_buffer(bytes_of(&words), false)?;
+        Ok(PackedExperts { table, resources, kind, inter, hidden, q, _keep: keep })
     }
 }
 
@@ -573,18 +662,19 @@ impl Backend for MetalBackend {
     fn load_weight(&self, w: &MappedWeight, dtype: DType) -> Result<Tensor> {
         let v = &w.view;
         let numel = v.numel();
-        let same = matches!((v.dtype, dtype), (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U8, DType::U8));
+        let same = matches!((v.dtype, dtype), (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U8 | StDtype::U32, DType::U8));
         if same {
             let (file, start, end) = v.mapping();
-            let align = dsize(dtype);
-            if end - start == numel * align && (file.map.as_ptr() as usize + start) % align == 0 && end <= file.map.len() {
+            // packed MLX weights are read as 32-bit words
+            let align = if v.dtype == StDtype::U32 { 4 } else { dsize(dtype) };
+            if end - start == numel * dsize(dtype) && (file.map.as_ptr() as usize + start) % align == 0 && end <= file.map.len() {
                 let b = self.mapped_view(&file, start, end)?;
                 return Ok(Tensor::new(dtype, v.shape.clone(), Arc::new(b)));
             }
         }
         // converted or misaligned: a copy (small tensors only in practice)
         let bytes: Vec<u8> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U8, DType::U8) => v.bytes().to_vec(),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U8 | StDtype::U32, DType::U8) => v.bytes().to_vec(),
             (StDtype::BF16, DType::F32) => v.to_f32()?.iter().flat_map(|x| x.to_le_bytes()).collect(),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };
@@ -639,51 +729,10 @@ impl Backend for MetalBackend {
     }
 
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
-        let mut words: Vec<u64> = Vec::new();
-        let mut keep: Vec<Tensor> = Vec::new();
-        let mut resources: Vec<Id> = Vec::new();
-        let mut meta: Option<(usize, usize, [usize; 2])> = None;
-        let mut ok = !experts.is_empty();
-        for e in &experts {
-            for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
-                match lw {
-                    LinearWeight::Fp8Block { w, scale, block } if w.dtype == DType::U8 => {
-                        let (wb, sb) = (self.buf(w)?, self.buf(scale)?);
-                        words.push(wb.gpu);
-                        words.push(sb.gpu);
-                        for id in [wb.id(), sb.id()] {
-                            if !resources.contains(&id) {
-                                resources.push(id);
-                            }
-                        }
-                        keep.push(w.clone());
-                        keep.push(scale.clone());
-                        let (m, k) = (w.shape[0], w.shape[1]);
-                        match (i, meta) {
-                            (0, None) => meta = Some((m, k, *block)),
-                            (0 | 1, Some((im, ik, b))) => ok &= m == im && k == ik && *block == b,
-                            (2, Some((im, ik, b))) => ok &= m == ik && k == im && *block == b,
-                            _ => ok = false,
-                        }
-                    }
-                    _ => ok = false,
-                }
-            }
-        }
-        let packed = match (ok, meta) {
-            (true, Some((inter, hidden, block))) => {
-                let table = self.host_buffer(bytes_of(&words), false)?;
-                Some(Arc::new(PackedExperts {
-                    table,
-                    resources,
-                    kind: 0,
-                    inter,
-                    hidden,
-                    q: [i32_of(block[0], "block")?, i32_of(block[1], "block")?, 0],
-                    _keep: keep,
-                }) as Arc<dyn std::any::Any + Send + Sync>)
-            }
-            _ => None,
+        let packed = match self.pack_experts(&experts) {
+            Ok(p) => Some(Arc::new(p) as Arc<dyn std::any::Any + Send + Sync>),
+            // not a form the kernels read: moe_experts reports it if used
+            Err(_) => None,
         };
         Ok(ExpertSet { experts: Arc::new(experts), packed })
     }
@@ -711,13 +760,12 @@ impl Backend for MetalBackend {
         if k != w.in_features() {
             return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
         }
-        let (m, wk) = (w.out_features(), w.in_features());
-        let wt = match w {
-            LinearWeight::Bf16(t) => t,
-            LinearWeight::Fp8Block { w, .. } => w,
-        };
-        if wt.numel() != m * wk {
-            return Err(Error::backend("linear: weight size doesn't match its shape"));
+        let m = w.out_features();
+        match w {
+            LinearWeight::Bf16(t) | LinearWeight::Fp8Block { w: t, .. } if t.numel() != m * k => {
+                return Err(Error::backend("linear: weight size doesn't match its shape"));
+            }
+            _ => {}
         }
         let out = self.act(&[n, m])?;
         let mut r = self.lock()?;

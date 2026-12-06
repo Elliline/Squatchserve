@@ -152,6 +152,9 @@ impl Qwen4Config {
         let q = root.get("quantization_config").or_else(|| t.get("quantization_config"));
         let fp8_block = match q {
             None => None,
+            // mlx-lm's own format (no quant_method, mode "affine"): the loader reads
+            // bits and group sizes from the tensors themselves
+            Some(q) if q.get("quant_method").is_none() && q.get("mode").and_then(Value::as_str) == Some("affine") => None,
             Some(q) => {
                 let method = q.get("quant_method").and_then(Value::as_str).unwrap_or("");
                 if method != "fp8" {

@@ -104,6 +104,14 @@ pub enum LinearWeight {
     /// `rb(fp8_to_f32(w[o,i]) * scale[o/b0, i/b1])` — exactly the bf16 value
     /// the reference gets when it dequantizes the checkpoint at load time.
     Fp8Block { w: Tensor, scale: Tensor, block: [usize; 2] },
+    /// MLX "affine" quantization (the Unsloth / mlx-community 4-bit files):
+    /// `bits` per value (2..=8), packed least-significant-bit first into
+    /// little-endian 32-bit words, row by row; `w` holds those bytes as U8
+    /// `[out, in·bits/8]`. Every `group` consecutive inputs of a row share a
+    /// bf16 `scales[o, i/group]` and `biases[o, i/group]`. The effective
+    /// weight is `rb(scale · q + bias)` (float32 product and sum, one
+    /// rounding): the bf16 matrix MLX's `dequantize` gives.
+    Affine { w: Tensor, scales: Tensor, biases: Tensor, bits: usize, group: usize, out: usize, inp: usize },
 }
 
 impl LinearWeight {
@@ -111,14 +119,30 @@ impl LinearWeight {
         match self {
             LinearWeight::Bf16(t) => t.shape[0],
             LinearWeight::Fp8Block { w, .. } => w.shape[0],
+            LinearWeight::Affine { out, .. } => *out,
         }
     }
     pub fn in_features(&self) -> usize {
         match self {
             LinearWeight::Bf16(t) => t.shape[1],
             LinearWeight::Fp8Block { w, .. } => w.shape[1],
+            LinearWeight::Affine { inp, .. } => *inp,
         }
     }
+}
+
+/// The value of an affine-quantized weight element (see
+/// `LinearWeight::Affine`): `rb(scale · q + bias)`. `packed` is one row's bytes.
+#[inline(always)]
+pub fn affine_value(packed: &[u8], col: usize, bits: usize, scale: f32, bias: f32) -> f32 {
+    let bit = col * bits;
+    let byte = bit / 8;
+    let mut v: u32 = 0;
+    for (i, &b) in packed.iter().skip(byte).take(3).enumerate() {
+        v |= (b as u32) << (8 * i);
+    }
+    let q = (v >> (bit % 8)) & ((1u32 << bits) - 1);
+    crate::numerics::round_bf16(scale * q as f32 + bias)
 }
 
 /// One routed expert: three linears (FP8 in the official checkpoint).
@@ -225,7 +249,7 @@ pub trait Backend: Send + Sync {
             (StDtype::BF16, DType::BF16) => self.upload(HostData::Bf16(&v.to_u16()), &v.shape),
             (StDtype::F32, DType::F32) => self.upload(HostData::F32(&v.to_f32()?), &v.shape),
             (StDtype::BF16, DType::F32) => self.upload(HostData::F32(&v.to_f32()?), &v.shape),
-            (StDtype::F8E4M3 | StDtype::U8, DType::U8) => self.upload(HostData::U8(v.bytes()), &v.shape),
+            (StDtype::F8E4M3 | StDtype::U8 | StDtype::U32, DType::U8) => self.upload(HostData::U8(v.bytes()), &v.shape),
             (from, to) => Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         }
     }

@@ -50,6 +50,12 @@ pub struct Tokenizer {
 
 impl Tokenizer {
     pub fn from_dir(dir: &Path) -> Result<Self> {
+        if !dir.join("tiktoken.model").exists() && dir.join("tokenizer.json").exists() {
+            // MLX / Unsloth folders carry only the Hugging Face file
+            let json = std::fs::read_to_string(dir.join("tokenizer.json"))
+                .map_err(|e| Error::io(format!("can't read {}/tokenizer.json: {e}", dir.display())))?;
+            return Self::from_hf_json(&json);
+        }
         let vocab = std::fs::read_to_string(dir.join("tiktoken.model"))
             .map_err(|e| Error::io(format!("can't read {}/tiktoken.model: {e}", dir.display())))?;
         let cfg = std::fs::read_to_string(dir.join("tokenizer_config.json"))
@@ -98,6 +104,55 @@ impl Tokenizer {
         let mut special_sorted: Vec<(String, u32)> = special.iter().map(|(k, v)| (k.clone(), *v)).collect();
         special_sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
         Ok(Tokenizer { ranks, decoder, special, special_sorted, num_base })
+    }
+
+    /// The same tokenizer from a Hugging Face `tokenizer.json` (byte-level
+    /// BPE): token strings are mapped back to bytes with GPT-2's byte-to-
+    /// unicode table and ranked by id, which is exactly Qwen's tiktoken table
+    /// (checked for Qwen4: all 248,044 tokens and the 33 control tokens are
+    /// identical). Merges are not needed: tiktoken merges by rank.
+    pub fn from_hf_json(text: &str) -> Result<Self> {
+        let t = json::parse(text).map_err(|e| Error::model(format!("tokenizer.json: {e}")))?;
+        let model = t.get("model").ok_or_else(|| Error::model("tokenizer.json has no model"))?;
+        if model.get("type").and_then(Value::as_str) != Some("BPE") {
+            return Err(Error::model("tokenizer.json: only byte-level BPE is supported"));
+        }
+        let Some(Value::Object(vocab)) = model.get("vocab") else { return Err(Error::model("tokenizer.json has no vocab")) };
+        // GPT-2 byte <-> unicode table
+        let mut byte_of: HashMap<char, u8> = HashMap::new();
+        let mut n = 0u32;
+        for b in 0..=255u32 {
+            let printable = (0x21..=0x7E).contains(&b) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b);
+            let c = if printable {
+                b
+            } else {
+                n += 1;
+                255 + n
+            };
+            byte_of.insert(char::from_u32(c).ok_or_else(|| Error::model("byte table"))?, b as u8);
+        }
+        let mut by_id: Vec<Option<Vec<u8>>> = vec![None; vocab.len()];
+        for (tok, id) in vocab {
+            let id = id.as_i64().filter(|&i| i >= 0 && (i as usize) < by_id.len()).ok_or_else(|| Error::model("tokenizer.json: vocab ids are not 0..N"))? as usize;
+            let bytes: Option<Vec<u8>> = tok.chars().map(|c| byte_of.get(&c).copied()).collect();
+            by_id[id] = Some(bytes.ok_or_else(|| Error::model(format!("tokenizer.json: token {tok:?} is not byte-level")))?);
+        }
+        let mut tiktoken = String::with_capacity(by_id.len() * 16);
+        for (id, b) in by_id.iter().enumerate() {
+            let b = b.as_ref().ok_or_else(|| Error::model("tokenizer.json: vocab ids are not 0..N"))?;
+            tiktoken.push_str(&base64_encode(b));
+            tiktoken.push(' ');
+            tiktoken.push_str(&id.to_string());
+            tiktoken.push('\n');
+        }
+        let mut added = Vec::new();
+        for a in t.get("added_tokens").and_then(Value::as_array).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let id = a.get("id").and_then(Value::as_i64).ok_or_else(|| Error::model("tokenizer.json: added token without id"))?;
+            let content = a.get("content").and_then(Value::as_str).ok_or_else(|| Error::model("tokenizer.json: added token without content"))?;
+            added.push((id.to_string(), Value::obj([("content", Value::str(content))])));
+        }
+        let cfg = json::to_string(&Value::obj([("added_tokens_decoder", Value::Object(added))]));
+        Self::from_parts(&tiktoken, &cfg)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -508,6 +563,30 @@ fn match_at(chars: &[(usize, char)], cls: &[Cls], i: usize) -> usize {
 }
 
 // ---------------------------------------------------------------- base64
+
+fn base64_encode(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[((v >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn base64_round_trip() {
+    for n in 0..20usize {
+        let b: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+        assert_eq!(base64_decode(&base64_encode(&b)).as_deref(), Some(&b[..]));
+    }
+}
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {

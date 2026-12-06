@@ -346,6 +346,7 @@ impl CudaBackend {
                 self.dequant(w, scale, *block, tmp.ptr)?;
                 self.gemm(x, n, k, tmp.ptr, m, y)
             }
+            LinearWeight::Affine { .. } => Err(Error::backend("the CUDA backend doesn't read MLX-quantized weights (use the FP8 checkpoint)")),
         }
     }
 }
@@ -396,7 +397,7 @@ impl Backend for CudaBackend {
         let _g = self.enter()?;
         let v = &w.view;
         let bytes: std::borrow::Cow<[u8]> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U32, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
             (StDtype::BF16, DType::F32) => std::borrow::Cow::Owned(v.to_f32()?.iter().flat_map(|x| x.to_le_bytes()).collect()),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };
@@ -458,7 +459,7 @@ impl Backend for CudaBackend {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
                     }
-                    LinearWeight::Bf16(_) => all_fp8 = false,
+                    LinearWeight::Bf16(_) | LinearWeight::Affine { .. } => all_fp8 = false,
                 }
             }
         }

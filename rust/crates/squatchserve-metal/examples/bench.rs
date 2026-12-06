@@ -1,0 +1,164 @@
+//! Speed and sanity checks for the Metal backend.
+//!
+//!   cargo run --release -p squatchserve-metal --example bench -- <model dir> <command>
+//!
+//! Commands:
+//!   chat "<message>" [tokens]      greedy reply through the chat format (sanity)
+//!   speed [prompt tokens] [tokens] [drafts]
+//!                                  time to first token, prompt reading, then
+//!                                  writing speed (greedy); drafts > 0 uses MTP
+//!   breakdown [prompt tokens]      where the time goes (synchronized timings)
+
+use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
+use squatchserve_core::engine::{Engine, GenRequest};
+use squatchserve_core::json::Value;
+use squatchserve_core::model::{LoadOptions, Timings};
+use squatchserve_core::sampling::{argmax, SamplingParams};
+use std::sync::Arc;
+use std::time::Instant;
+
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
+}
+
+/// Peak resident memory of this process, in GB.
+fn peak_rss_gb() -> f64 {
+    let mut u = [0i64; 18];
+    // SAFETY: rusage is 18 longs on macOS arm64 (two timevals = 4, then 14 longs).
+    unsafe { getrusage(0, &mut u) };
+    u[4] as f64 / 1e9 // ru_maxrss, bytes on macOS
+}
+
+/// A prompt of exactly `n` tokens: ordinary English prose, repeated.
+fn prompt_ids(engine: &Engine, n: usize) -> Vec<u32> {
+    let text = "The lighthouse keeper climbed the narrow stairs every evening, counting the steps as his father had taught him. \
+        Outside, the sea rolled grey and patient against the rocks, and the gulls argued over scraps on the jetty. \
+        He trimmed the wick, polished the great lens, and wrote the weather in the logbook in small careful letters. \
+        Ships passed far out on the horizon, their lights moving slowly from east to west like thoughts across a quiet mind. ";
+    let mut ids = Vec::new();
+    while ids.len() < n {
+        ids.extend(engine.tokenizer.encode(text, false));
+    }
+    ids.truncate(n);
+    ids
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("usage: bench <model dir> chat|speed|breakdown ...");
+        std::process::exit(2);
+    }
+    let dir = std::path::PathBuf::from(&args[1]);
+    let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let load_mtp = std::env::var("SQUATCHSERVE_NO_MTP").is_err();
+    let t = Instant::now();
+    let mut engine = Engine::load(&dir, backend.clone(), &LoadOptions { load_mtp, ..Default::default() }).expect("load model");
+    println!(
+        "loaded {} in {:.1} s (MTP head: {}); {:.1} GB of the checkpoint mapped for the GPU",
+        dir.display(),
+        t.elapsed().as_secs_f64(),
+        engine.model.mtp.is_some(),
+        backend.mapped_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
+    );
+    let num = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+    match args[2].as_str() {
+        "chat" => {
+            let msg = args.get(3).cloned().unwrap_or_else(|| "Write two sentences about the sea.".into());
+            let req = GenRequest {
+                messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str(&msg))])],
+                tools: None,
+                chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+                sampling: Some(SamplingParams::greedy()),
+                max_tokens: num(4, 64),
+                stop: vec![],
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let r = engine.generate(&req, &cancel, &mut |_| {}).expect("generate");
+            println!("{}", engine.tokenizer.decode(&r.output_ids));
+            println!(
+                "{} prompt tokens, first token after {:.2} s, {} tokens at {:.1} tokens/s",
+                r.prompt_tokens,
+                r.ttft,
+                r.output_ids.len(),
+                r.output_ids.len() as f64 / r.decode_seconds
+            );
+        }
+        "speed" => {
+            let (np, nt, drafts) = (num(3, 16), num(4, 128), num(5, 0));
+            engine.prefill_chunk = 2048;
+            let ids = prompt_ids(&engine, np);
+            // warm-up (pipelines, first page faults of the weights)
+            {
+                let mut st = engine.model.new_state(64).unwrap();
+                let l = engine.prefill(&mut st, &ids[..ids.len().min(64)], None).unwrap();
+                let _ = engine.model.forward(&mut st, &[argmax(&l)], None).unwrap();
+            }
+            let mut st = engine.model.new_state(np + nt + 8).unwrap();
+            let t0 = Instant::now();
+            let logits = engine.prefill(&mut st, &ids, None).unwrap();
+            let ttft = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            let produced = if drafts == 0 {
+                let mut id = argmax(&logits);
+                for _ in 0..nt {
+                    let l = engine.model.forward(&mut st, &[id], None).unwrap();
+                    id = argmax(&l);
+                }
+                nt
+            } else {
+                let _ = (&logits, drafts);
+                unimplemented!("MTP drafting")
+            };
+            let secs = t1.elapsed().as_secs_f64();
+            println!(
+                "prompt {np} tokens: read in {ttft:.2} s ({:.0} tokens/s); wrote {produced} tokens in {secs:.2} s = {:.1} tokens/s; peak memory {:.1} GB",
+                np as f64 / ttft,
+                produced as f64 / secs,
+                peak_rss_gb()
+            );
+            let info = squatchserve_core::backend::Backend::info(backend.as_ref());
+            println!("GPU memory in use: {:.1} GB of {:.1} GB", (info.memory_total.unwrap_or(0) - info.memory_free.unwrap_or(0)) as f64 / 1e9, info.memory_total.unwrap_or(0) as f64 / 1e9);
+        }
+        "breakdown" => {
+            let np = num(3, 2048);
+            let ids = prompt_ids(&engine, np);
+            let mut st = engine.model.new_state(np + 64).unwrap();
+            let mut tm = Timings::default();
+            let t0 = Instant::now();
+            let logits = engine.prefill(&mut st, &ids, Some(&mut tm)).unwrap();
+            println!("prompt {np} tokens: {:.2} s", t0.elapsed().as_secs_f64());
+            print_timings(&tm, 1);
+            let mut tm = Timings::default();
+            let mut id = argmax(&logits);
+            let n = 32;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                let l = engine.model.forward(&mut st, &[id], Some(&mut tm)).unwrap();
+                id = argmax(&l);
+            }
+            println!("decode, per token: {:.1} ms (synchronized timing is slower than real decoding)", t0.elapsed().as_secs_f64() * 1e3 / n as f64);
+            print_timings(&tm, n);
+        }
+        other => eprintln!("unknown command {other}"),
+    }
+    println!("peak memory {:.1} GB", peak_rss_gb());
+}
+
+fn print_timings(t: &Timings, per: usize) {
+    let total = t.total();
+    let parts = [
+        ("embedding", t.embed),
+        ("n-gram (PLE)", t.ple),
+        ("hyper-connections", t.hyper),
+        ("DeltaNet layers", t.deltanet),
+        ("attention layers", t.attention),
+        ("MoE router", t.moe_router),
+        ("MoE experts", t.moe_experts),
+        ("MoE shared expert", t.moe_shared),
+        ("output head", t.head),
+    ];
+    for (name, v) in parts {
+        println!("  {name:<20} {:>8.2} ms  {:>5.1}%", v * 1e3 / per as f64, 100.0 * v / total.max(1e-12));
+    }
+}

@@ -27,3 +27,13 @@ fn ops_match_the_cpu_backend() {
     eprintln!("{}", squatchserve_core::conformance::report(&results));
     assert!(results.iter().all(|r| r.ok), "some Metal ops differ from the CPU backend");
 }
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn mlx_quantized_ops_match_the_cpu_backend() {
+    let gpu = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let cpu = Arc::new(squatchserve_cpu::CpuBackend::new());
+    let results = squatchserve_core::conformance::run_affine(gpu, cpu).unwrap();
+    eprintln!("{}", squatchserve_core::conformance::report(&results));
+    assert!(results.iter().all(|r| r.ok), "some Metal affine ops differ from the CPU backend");
+}
