@@ -847,11 +847,18 @@ fn shape2(t: &Tensor) -> (usize, usize) {
 }
 
 impl Backend for RocmBackend {
-    /// 1-2 rows give each row exactly what it gets alone (checked on the
-    /// Halo with 1 MTP draft, token-identical greedy output). 3-4 rows use
-    /// another kernel (`gemv_n4`), not yet checked: see MERGE-CHECK.md.
+    /// 1-4 rows give each row exactly what it gets alone. Checked on the
+    /// Halo (merge-dec6, 2026-12-06): greedy text with 1, 2 and 3 MTP
+    /// drafts was token-identical to plain decoding with bf16 and q4
+    /// weights (server bench `--mtp 1,2,3`; `mtp_drafting_matches_plain_greedy`
+    /// on bf16), the rollback test was exact for 1-3 drafts, and the sampled
+    /// drafting test passed for 1-3 drafts. For 3-4 rows the linears use the
+    /// 4-row kernels (`gemv_n4` for bf16, `qgemv8_n4`/`qgemv4_n4` for q8/q4),
+    /// fp8 and the experts one route per row; q8 and fp8 match by reading
+    /// the kernels, not by a run. It relies on top_k * 4 <= ROUTE_GEMV_MAX
+    /// and k % 8 == 0 (true for Qwen4-35B-A3B).
     fn invariant_rows(&self) -> usize {
-        2
+        4
     }
 
     fn name(&self) -> &'static str {
