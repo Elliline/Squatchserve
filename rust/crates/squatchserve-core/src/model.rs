@@ -179,6 +179,9 @@ pub fn quantize_int_fp8(fp8: &[u8], scale: &[f32], m: usize, k: usize, block: [u
 }
 
 fn quantize_int_with(w: impl Fn(usize) -> f32 + Sync, m: usize, k: usize, bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
+    if m == 0 || k == 0 || group == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let w = &w;
     let qmax = if bits == 8 { 127.0f32 } else { 7.0 };
     let row_bytes = k * bits as usize / 8;
@@ -217,6 +220,9 @@ fn quantize_int_with(w: impl Fn(usize) -> f32 + Sync, m: usize, k: usize, bits: 
 /// FP8 E4M3 with one scale per `block` (rows x columns) of a row-major
 /// bf16 matrix: scale = largest |w| / 448, so every value fits.
 pub fn quantize_fp8_blocks(bf16: &[u8], m: usize, k: usize, block: [usize; 2]) -> (Vec<u8>, Vec<f32>) {
+    if m == 0 || k == 0 || block[0] == 0 || block[1] == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let (br, bc) = (m.div_ceil(block[0]), k.div_ceil(block[1]));
     let w = |i: usize| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]]));
     let mut q = vec![0u8; m * k];

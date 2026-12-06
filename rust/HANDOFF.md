@@ -251,3 +251,22 @@ the output:
   CUDA backend gets it through the trait defaults (check it on Sparky).
 - The integer weight formats (`--weights q8|q4`) are not supported by the
   CUDA backend yet (it says so when loading).
+- Left from the `halo-layers` reviews:
+  - No test yet that `forward_ex(undo)` + `commit(keep)` + continuing gives
+    the same caches as plain forwarding (MTP rollback); today it is checked
+    end to end (greedy MTP text equals plain decoding on both Halo backends).
+  - With sampling and a seed, MTP draws extra random numbers, so a seeded
+    request gives different (equally distributed) text with `--mtp 0` and
+    `--mtp 1`.
+  - Routing on the GPU (`moe_route`) computes the softmax with the device's
+    exp; the expert choice is safe, but a routing weight can differ from the
+    host's by one bf16 step. Vulkan also routes prompts on the GPU, ROCm on
+    the host.
+  - `Model::commit` is not atomic: an error in the middle leaves the
+    sequence state inconsistent (the request fails; the next starts fresh).
+  - The ROCm build only warns when the prebuilt code object is older than
+    kernels.hip (timestamps); a source hash would be safer. `ffi.rs` may pair
+    HIP 7 with an older rocBLAS if both are installed.
+  - Vulkan conformance shows three MoE lines above the limit (explained in
+    its README), so `ops_match` is not green there; the model suite is the
+    gate.
