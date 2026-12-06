@@ -97,6 +97,47 @@ impl Ctx<'_> {
         })();
         self.out.push(r.unwrap_or_else(|e| OpResult { op: op.into(), elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
     }
+
+    /// `compare` for bf16 results of long sums (see `diff_rms`).
+    fn compare_rms(&mut self, op: &str, ta: Result<Tensor>, tb: Result<Tensor>) {
+        let r = (|| -> Result<OpResult> {
+            let (ta, tb) = (ta?, tb?);
+            let (va, vb) = (self.a.to_host_f32(&ta)?, self.b.to_host_f32(&tb)?);
+            Ok(diff_rms(op, &va, &vb))
+        })();
+        self.out.push(r.unwrap_or_else(|e| OpResult { op: op.into(), elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
+    }
+}
+
+/// Like `diff` for bf16 results, but each error is measured against the
+/// larger of the element and the reference's RMS: for chains of long sums
+/// (the experts) whose results can land near zero by cancellation, where a
+/// different, equally valid summation order flips an intermediate bf16
+/// rounding and moves those few results by more than their own size (seen:
+/// 0.4% of the RMS at most). A wrong kernel differs by about the RMS
+/// almost everywhere.
+fn diff_rms(op: &str, a: &[f32], b: &[f32]) -> OpResult {
+    if a.len() != b.len() {
+        return OpResult { op: op.into(), elements: a.len(), off: a.len(), max_rel: f64::INFINITY, ok: false, error: Some(format!("sizes differ: {} vs {}", a.len(), b.len())) };
+    }
+    let rms = (b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / b.len().max(1) as f64).sqrt();
+    let floor = rms.max(1e-3);
+    let tol = 1.0 / 128.0;
+    let (mut off, mut max_rel) = (0usize, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        if x.is_nan() || y.is_nan() {
+            off += 1;
+            max_rel = f64::INFINITY;
+            continue;
+        }
+        let rel = (x as f64 - y as f64).abs() / (x.abs().max(y.abs()) as f64).max(floor);
+        max_rel = max_rel.max(rel);
+        if rel > tol * 1.01 {
+            off += 1;
+        }
+    }
+    let ok = off * 200 <= a.len() && max_rel <= 4.0 * tol + 1e-9;
+    OpResult { op: op.into(), elements: a.len(), off, max_rel, ok, error: None }
 }
 
 fn diff(op: &str, a: &[f32], b: &[f32], bf16: bool) -> OpResult {
@@ -327,51 +368,81 @@ pub fn run_affine(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> R
         })();
         c.out.push(r.unwrap_or_else(|e| OpResult { op: name, elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
     }
-    // experts: gate/up 4-bit, down 5-bit (as in Unsloth's files), few and many routes
-    let (inter, hid) = (128usize, 256usize);
-    let mut ea = Vec::new();
-    let mut eb = Vec::new();
-    for _ in 0..6 {
-        let (g1, g2) = c.affine(inter, hid, 4, 64)?;
-        let (u1, u2) = c.affine(inter, hid, 4, 64)?;
-        let (d1, d2) = c.affine(hid, inter, 5, 64)?;
-        ea.push(Expert { gate: g1, up: u1, down: d1 });
-        eb.push(Expert { gate: g2, up: u2, down: d2 });
+    // other gate/up and down widths the decode kernels take (bits_gu, bits_d)
+    for (bg, bd) in [(8usize, 8usize), (4, 4), (4, 6)] {
+        let (inter, hid) = (512usize, 1024usize);
+        let mut ea = Vec::new();
+        let mut eb = Vec::new();
+        for _ in 0..4 {
+            let (g1, g2) = c.affine(inter, hid, bg, 64)?;
+            let (u1, u2) = c.affine(inter, hid, bg, 64)?;
+            let (d1, d2) = c.affine(hid, inter, bd, 64)?;
+            ea.push(Expert { gate: g1, up: u1, down: d1 });
+            eb.push(Expert { gate: g2, up: u2, down: d2 });
+        }
+        let (esa, esb) = (c.a.prepare_experts(ea)?, c.b.prepare_experts(eb)?);
+        let (mxa, mxb) = c.bf(&[2, hid], 1.0)?;
+        let routes: Vec<Route> = (0..2u32).flat_map(|t| (0..3u32).map(move |s| Route { token: t, slot: s, expert: (t + s) % 4, weight: round_bf16(0.2 + 0.1 * s as f32) })).collect();
+        let (ta, tb) = (c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb));
+        c.compare_rms(&format!("moe_experts affine{bg}/{bd} {inter}x{hid} 2 tokens (error vs RMS)"), ta, tb);
     }
-    let (esa, esb) = (c.a.prepare_experts(ea)?, c.b.prepare_experts(eb)?);
-    for tokens in [1usize, 40] {
-        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
-        let mut routes = Vec::new();
-        for t in 0..tokens {
-            for s in 0..3u32 {
-                let e = (t as u32 * 5 + s * 2) % 6;
-                routes.push(Route { token: t as u32, slot: s, expert: e, weight: round_bf16(0.2 + 0.1 * s as f32) });
+    // experts: gate/up 4-bit, down 5-bit (as in Unsloth's files), few and many routes
+    // (512 x 1024 takes the decode kernels made for those sizes)
+    for (inter, hid) in [(128usize, 256usize), (512, 1024)] {
+        let mut ea = Vec::new();
+        let mut eb = Vec::new();
+        for _ in 0..6 {
+            let (g1, g2) = c.affine(inter, hid, 4, 64)?;
+            let (u1, u2) = c.affine(inter, hid, 4, 64)?;
+            let (d1, d2) = c.affine(hid, inter, 5, 64)?;
+            ea.push(Expert { gate: g1, up: u1, down: d1 });
+            eb.push(Expert { gate: g2, up: u2, down: d2 });
+        }
+        let (esa, esb) = (c.a.prepare_experts(ea)?, c.b.prepare_experts(eb)?);
+        for tokens in [1usize, 40] {
+            let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+            let mut routes = Vec::new();
+            for t in 0..tokens {
+                for s in 0..3u32 {
+                    let e = (t as u32 * 5 + s * 2) % 6;
+                    routes.push(Route { token: t as u32, slot: s, expert: e, weight: round_bf16(0.2 + 0.1 * s as f32) });
+                }
+            }
+            let (ta, tb) = (c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb));
+            if inter >= 512 {
+                c.compare_rms(&format!("moe_experts affine {inter}x{hid} {tokens} tokens (error vs RMS)"), ta, tb);
+            } else {
+                c.compare(&format!("moe_experts affine {inter}x{hid} {tokens} tokens"), ta, tb, true);
             }
         }
-        c.compare(&format!("moe_experts affine {tokens} tokens"), c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb), true);
-    }
-    // routing on the device (if the candidate offers it) against host routing;
-    // logits from a few values so equal probabilities (ties) are common
-    for (tokens, normalize) in [(1usize, true), (4, true), (4, false)] {
-        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
-        let vals = [-1.0f32, -0.5, 0.0, 0.5, 1.0, 1.25];
-        let lg: Vec<f32> = (0..tokens * 6).map(|_| vals[(c.rng.next_u64() % 6) as usize]).collect();
-        let lb = bf16_bits(&lg);
-        let la = c.a.upload(HostData::Bf16(&lb), &[tokens, 6])?;
-        let routes = crate::model::route(&lg, tokens, 6, 3, normalize);
-        if let Some(t) = c.a.moe_routed(&mxa, &la, 3, normalize, &esa)? {
-            // the same backend with the host's routes: must be bit-identical
-            // (same experts, same slot order, same weights)
-            let name = format!("moe_routed {tokens} tokens (normalize {normalize}) = host routes, bitwise");
-            let r = (|| -> Result<OpResult> {
-                let own = c.a.to_host_f32(&c.a.moe_experts(&mxa, &routes, &esa)?)?;
-                let dev = c.a.to_host_f32(&t)?;
-                let off = own.iter().zip(&dev).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-                let ok = off == 0 && own.len() == dev.len();
-                Ok(OpResult { op: name.clone(), elements: own.len(), off, max_rel: 0.0, ok, error: None })
-            })();
-            c.out.push(r.unwrap_or_else(|e| OpResult { op: name, elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
-            c.compare(&format!("moe_routed {tokens} tokens (normalize {normalize})"), Ok(t), c.b.moe_experts(&mxb, &routes, &esb), true);
+        // routing on the device (if the candidate offers it) against host routing;
+        // logits from a few values so equal probabilities (ties) are common
+        for (tokens, normalize) in [(1usize, true), (4, true), (4, false)] {
+            let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+            let vals = [-1.0f32, -0.5, 0.0, 0.5, 1.0, 1.25];
+            let lg: Vec<f32> = (0..tokens * 6).map(|_| vals[(c.rng.next_u64() % 6) as usize]).collect();
+            let lb = bf16_bits(&lg);
+            let la = c.a.upload(HostData::Bf16(&lb), &[tokens, 6])?;
+            let routes = crate::model::route(&lg, tokens, 6, 3, normalize);
+            if let Some(t) = c.a.moe_routed(&mxa, &la, 3, normalize, &esa)? {
+                // the same backend with the host's routes: must be bit-identical
+                // (same experts, same slot order, same weights)
+                let name = format!("moe_routed {inter}x{hid} {tokens} tokens (normalize {normalize}) = host routes, bitwise");
+                let r = (|| -> Result<OpResult> {
+                    let own = c.a.to_host_f32(&c.a.moe_experts(&mxa, &routes, &esa)?)?;
+                    let dev = c.a.to_host_f32(&t)?;
+                    let off = own.iter().zip(&dev).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    let ok = off == 0 && own.len() == dev.len();
+                    Ok(OpResult { op: name.clone(), elements: own.len(), off, max_rel: 0.0, ok, error: None })
+                })();
+                c.out.push(r.unwrap_or_else(|e| OpResult { op: name, elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
+                let tb = c.b.moe_experts(&mxb, &routes, &esb);
+                if inter >= 512 {
+                    c.compare_rms(&format!("moe_routed {inter}x{hid} {tokens} tokens (normalize {normalize}, error vs RMS)"), Ok(t), tb);
+                } else {
+                    c.compare(&format!("moe_routed {inter}x{hid} {tokens} tokens (normalize {normalize})"), Ok(t), tb, true);
+                }
+            }
         }
     }
     Ok(c.out)

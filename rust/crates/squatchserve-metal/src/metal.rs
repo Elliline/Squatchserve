@@ -18,7 +18,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 10] = [
+const EXTRA_KERNELS: [&str; 16] = [
     "ple_gate",
     "attention_part",
     "attention_merge",
@@ -29,6 +29,12 @@ const EXTRA_KERNELS: [&str; 10] = [
     "gemv_aff4_8",
     "gemv_aff8_1",
     "gemv_aff8_8",
+    "moe_gate_up_aff4",
+    "moe_gate_up_aff8",
+    "moe_down_comb4",
+    "moe_down_comb5",
+    "moe_down_comb6",
+    "moe_down_comb8",
 ];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
@@ -242,6 +248,7 @@ pub struct MetalBackend {
 }
 
 /// A buffer argument for a dispatch.
+#[derive(Clone, Copy)]
 enum B<'a> {
     T(&'a Tensor),
     M(&'a MetalBuf),
@@ -835,6 +842,59 @@ fn check_affine(w: &Tensor, scales: &Tensor, biases: &Tensor, bits: usize, group
 }
 
 impl MetalBackend {
+    /// Decoding with MLX affine experts: gate/up (4 rows per simdgroup), then
+    /// down with the weighted combine fused in. Route i reads row `toks[i]` of
+    /// x, expert `exps[i]`, weight `wts[i]`; token t's routes in slot order
+    /// are `tok_routes[tok_off[t]..tok_off[t+1]]`. Ok(false): shapes these
+    /// kernels don't take (the caller uses the general ones).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_decode_affine(
+        &self,
+        r: &mut Rec,
+        pe: &PackedExperts,
+        ne: usize,
+        x: &Tensor,
+        out: &Tensor,
+        (toks, exps, wts): (B<'_>, B<'_>, B<'_>),
+        tok_off: &[u32],
+        tok_routes: &[u32],
+        rn: usize,
+    ) -> Result<bool> {
+        let (bits_gu, bits_d, gs) = (pe.q[0], pe.q[1], pe.q[2]);
+        let max_per_tok = tok_off.windows(2).map(|w| w[1].saturating_sub(w[0])).max().unwrap_or(0);
+        let gate_up = match bits_gu {
+            4 => "moe_gate_up_aff4",
+            8 => "moe_gate_up_aff8",
+            _ => return Ok(false),
+        };
+        let down = match bits_d {
+            4 => "moe_down_comb4",
+            5 => "moe_down_comb5",
+            6 => "moe_down_comb6",
+            8 => "moe_down_comb8",
+            _ => return Ok(false),
+        };
+        if pe.kind != 1 || gs < 16 || gs % 16 != 0 || (gs as u32).count_ones() != 1 || pe.inter % 512 != 0 || pe.hidden % 512 != 0 || max_per_tok > 16 || self.gemv_simple.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = tok_off.len() - 1;
+        let (inter, d) = (pe.inter, pe.hidden);
+        let ints = [i32_of(inter, "inter")?, i32_of(d, "hidden")?, gs, i32_of(ne, "experts")?, 4];
+        let a = self.alloc(rn * inter * 2, false)?;
+        self.dispatch(r, gate_up, &[B::M(&a), B::T(x), toks, exps.clone(), B::M(&pe.table)], &ints, &[], (inter.div_ceil(16), rn), 128, &pe.resources)?;
+        self.dispatch(
+            r,
+            down,
+            &[B::T(out), B::M(&a), B::H(bytes_of(tok_off)), B::H(bytes_of(tok_routes)), wts, exps, B::M(&pe.table)],
+            &ints[..4],
+            &[],
+            (d.div_ceil(4), n),
+            256,
+            &pe.resources,
+        )?;
+        Ok(true)
+    }
+
     /// One table of GPU addresses per MoE layer: FP8 (ExpertFp8, 6 pointers
     /// per expert) or MLX affine (ExpertAffine, 9 pointers).
     fn pack_experts(&self, experts: &[Expert]) -> Result<PackedExperts> {
@@ -1497,6 +1557,25 @@ impl Backend for MetalBackend {
             // Decoding: read the experts route by route.
             let toks: Vec<u32> = routes.iter().map(|rt| rt.token).collect();
             let exps: Vec<u32> = routes.iter().map(|rt| rt.expert).collect();
+            {
+                // routes in slot order per token (route i's weight at i)
+                let mut per_tok: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
+                for (i, rt) in routes.iter().enumerate() {
+                    per_tok[rt.token as usize].push((rt.slot, i as u32));
+                }
+                let mut tok_off = vec![0u32];
+                let mut tok_routes = Vec::with_capacity(rn);
+                for t in per_tok.iter_mut() {
+                    t.sort_unstable();
+                    tok_routes.extend(t.iter().map(|&(_, i)| i));
+                    tok_off.push(tok_routes.len() as u32);
+                }
+                let weights: Vec<f32> = routes.iter().map(|rt| rt.weight).collect();
+                let hb = (B::H(bytes_of(&toks)), B::H(bytes_of(&exps)), B::H(bytes_of(&weights)));
+                if self.moe_decode_affine(&mut r, pe, ne, x, &out, hb, &tok_off, &tok_routes, rn)? {
+                    return Ok(out);
+                }
+            }
             for (i, v) in y_row.iter_mut().enumerate() {
                 *v = i as u32;
             }
@@ -1713,8 +1792,6 @@ impl Backend for MetalBackend {
         let out = self.act(&[n, d])?;
         let exps = self.alloc(rn * 4, false)?;
         let wts = self.alloc(rn * 4, false)?;
-        let a = self.alloc(rn * inter * 2, false)?;
-        let y = self.alloc(rn * d * 2, false)?;
         let mut r = self.lock()?;
         self.dispatch(
             &mut r,
@@ -1726,6 +1803,11 @@ impl Backend for MetalBackend {
             32,
             &[],
         )?;
+        if self.moe_decode_affine(&mut r, pe, ne, x, &out, (B::H(bytes_of(&toks)), B::M(&exps), B::M(&wts)), &tok_off, &tok_routes, rn)? {
+            return Ok(Some(out));
+        }
+        let a = self.alloc(rn * inter * 2, false)?;
+        let y = self.alloc(rn * d * 2, false)?;
         self.dispatch(
             &mut r,
             "moe_gate_up",
