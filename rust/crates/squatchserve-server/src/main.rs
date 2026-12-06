@@ -32,8 +32,10 @@ pub struct Args {
     pub load: Option<String>,
 }
 
-/// MTP drafts per step unless set (--mtp N or SQUATCHSERVE_MTP).
-pub const DEFAULT_MTP_DRAFTS: usize = 0;
+/// MTP drafts per step unless set (--mtp N or SQUATCHSERVE_MTP). One draft
+/// measured best on Halo (Vulkan and ROCm, bf16 weights: +20% writing speed,
+/// same greedy text); 2-3 drafts lose more to rejected drafts than they win.
+pub const DEFAULT_MTP_DRAFTS: usize = 1;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8111;

@@ -60,6 +60,8 @@ struct Pool {
 }
 
 const POOL_LIMIT: usize = 8 << 30;
+/// `zeros` buffers below this size come from the pool.
+const ZEROS_POOL_MAX: usize = 64 << 20;
 
 impl Pool {
     fn take(&self, bytes: usize) -> Option<u64> {
@@ -675,8 +677,12 @@ impl Backend for RocmBackend {
     fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
         let _g = self.enter()?;
         let numel: usize = shape.iter().product();
-        // caches are long-lived: not pooled
-        let b = self.alloc_raw(numel * dsize(dtype), false)?;
+        // Big buffers (caches) get their own allocation; small ones (the
+        // per-step undo snapshots of MTP) come from the pool: a raw
+        // hipMalloc/hipFree pair per step costs time (hipFree synchronizes)
+        // and the runtime doesn't hand freed memory back.
+        let bytes = numel * dsize(dtype);
+        let b = self.alloc_raw(bytes, bytes < ZEROS_POOL_MAX)?;
         check(unsafe { hipMemsetD8Async(b.ptr, 0, b.bytes, std::ptr::null_mut()) }, "memset")?;
         Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
     }

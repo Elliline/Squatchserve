@@ -12,6 +12,7 @@ Every `Backend` op is implemented. On Halo:
   prompts, no different choice where the reference had a clear one,
   tokenizer 35/35. Ties (steps where the reference's own top two were
   within 2.5 logits) are 0-5 per prompt, like the Vulkan backend.
+- MTP drafting gives the same greedy text as plain decoding.
 
 ## How it is built
 
@@ -33,15 +34,23 @@ Every `Backend` op is implemented. On Halo:
   override of `Backend::moe_routed`) so decoding never reads the router
   logits back.
 - **Prompts**: rocBLAS `rocblas_gemm_ex` (bf16 in and out, float32
-  compute) for bf16 weights; experts are expanded one at a time to bf16
-  and multiplied with rocBLAS (as the CUDA backend does).
+  compute) for bf16 linears, and for FP8 linears after expanding them to
+  bf16 (both measured faster than our own tiled kernel). The experts use
+  `gemm_t64`, a HIP port of the Vulkan grouped tiled GEMM: routes sorted by
+  expert, one launch per projection for every used expert, FP8 or int4
+  read directly (this took the 2,048-token read from 3.8 s to 2.7 s).
+- **Opt-in integer weights** (`--weights q8|q4`): `qgemv{8,4}_n*` for
+  decoding (several short rows per block so all 256 threads work),
+  `qgemv4_route` for int4 experts, `gemm_t128` for prompts.
+- **Fused small jobs**: `unary` runs a chain of up to 3 elementwise ops
+  (`Backend::unary_chain`), rounding after each like separate calls.
 - **Small arrays** (token ids, key lists, routes) go into a 64 MB ring of
   pinned host memory that kernels read directly, instead of a blocking copy
   that waits for all queued GPU work; the ring synchronizes only when it
   wraps around.
 - **Memory**: `hipMalloc` works for the whole model on Halo (it allocates
-  from GTT, not only the 2 GB VRAM carve-out); a caching pool reuses the
-  many small activation buffers.
+  from GTT, not only the 2 GB VRAM carve-out); a caching pool (up to 8 GB)
+  reuses the many small activation buffers and small `zeros` buffers.
 
 ## Exactness notes
 

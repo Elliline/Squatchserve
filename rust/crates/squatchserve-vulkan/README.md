@@ -6,7 +6,9 @@ doesn't, and on other vendors' cards).
 ## Status
 
 Written and checked on Halo (Radeon 8060S, Mesa RADV 26.2). Every op is
-implemented; see "How it is built" and HANDOFF.md for results and speed.
+implemented. The shared reference suite passes (7/7 prompts, no different
+choice where the reference had a clear one); MTP drafting gives the same
+greedy text as plain decoding. Speeds are in HANDOFF.md.
 
 ## How it is built
 
@@ -34,26 +36,43 @@ implemented; see "How it is built" and HANDOFF.md for results and speed.
   activations; on Halo the memory is device-local *and* host-mapped (type 3,
   the 93 GB GTT heap), so weights are copied straight from the checkpoint
   mapping. AMD's device-coherent/uncached memory types are skipped.
-- **Matrix products**: `gemv_bf16` (up to 8 rows: one subgroup per output,
-  16-byte loads), `fp8_route_gemv` (FP8 experts and FP8 linears, decoding),
-  and a tiled `gemm` (64x64 tiles, float32 accumulation) for prompts. FP8
-  values become their exact bf16 (`rb(fp8 x scale)`) inside the kernels.
-- **MoE prompts are grouped**: routes are sorted by expert on the host and
-  one `gemm` dispatch per projection covers every used expert (tiles of up
-  to 64 rows of one expert); unused experts cost nothing.
+- **Decoding (up to 8 rows)**: `gemv_n{1,2,4,8}` for bf16 weights (one
+  output row per workgroup of 256, the k range split over all 8 subgroups,
+  16-byte loads; ~230 GB/s on Halo, the memory's limit), `fp8_gemv` for FP8
+  experts and linears (R rows per workgroup by size), `qgemv{8,4}_n*` and
+  `qgemv4_route` for the opt-in integer weights. FP8 values become their
+  exact bf16 (`rb(fp8 x scale)`) inside the kernels.
+- **Routing on the GPU**: `moe_route` (an override of `Backend::moe_routed`)
+  picks the top 8 experts and their weights from the router logits, so
+  decoding never waits for a read-back; `moe_combine_fixed` adds the
+  weighted expert outputs in slot order.
+- **Prompts**: tiled `gemm_t128` (128 x 128 tiles, k steps of 16, loads
+  prefetched into registers) for linears, and `gemm_t64` for the experts,
+  grouped: routes are sorted by expert on the host and one dispatch per
+  projection covers every used expert (tiles of up to 64 rows of one
+  expert); unused experts cost nothing. The old 64 x 64 `gemm` remains for
+  shapes that are not multiples of 16.
+- **Attention while decoding** splits the keys into chunks (a fixed count
+  for up to 16 query rows, so MTP's verify step gives the same numbers as
+  plain decoding) and combines them with `attention_combine`.
+- **Fused small jobs**: `unary` runs a chain of up to 3 elementwise ops
+  (`Backend::unary_chain`), rounding after each like separate calls.
 
 ## Conformance note
 
 `conformance::run(vulkan, cpu)`: every line "ok" except `moe_experts 40
 tokens` (53 of 10,240 elements more than one bf16 step from the CPU, limit
-51). This is summation-order rounding, not a bug: with the test's random FP8
+51) and `moe_routed` at 1 token (2 of 256) and 40 tokens (25 of 10,240, but
+up to 0.2 relative). This is summation-order rounding, not a bug: with the test's random FP8
 experts the intermediate values are large, so one bf16 flip in a gate/up
 value moves a whole output row. The CPU rounds every product before adding
 (no fused multiply-add) and sums in four strided partial sums; the GPU paths
 use fused multiply-add. The two GPU paths (grouped GEMM and per-route GEMV)
 differ from each other in 2 elements and from the CPU in the same places,
-and the 1-, 2-, 3- and 8-token cases match exactly. The model suite is the
-real check.
+and the 1-, 2-, 3- and 8-token cases match exactly. `moe_routed` routes on
+the GPU and picks exactly the CPU's experts and weights (checked bit for
+bit); its output equals Vulkan's own `moe_experts` on those routes, so its
+lines are the same amplification. The model suite is the real check.
 
 ## The ops to implement (`squatchserve_core::backend::Backend`)
 

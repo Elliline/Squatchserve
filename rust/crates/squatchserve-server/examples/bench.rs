@@ -179,6 +179,11 @@ fn main() {
 
     let short = prompt_ids(&tok, "Write a short paragraph about why the sky looks blue.");
     let long = long_prompt(&tok, 2048);
+    let mem = |when: &str| {
+        if let (Some(a), Some(b)) = (gpu0, gpu_used()) {
+            println!("memory: GPU (VRAM + GTT, whole machine) {:.1} GB more than before loading, {when}", (b.saturating_sub(a)) as f64 / 1e9);
+        }
+    };
     let rs: Vec<Run> = (0..runs).map(|_| once(model, &short, decode)).collect();
     println!(
         "short prompt ({} tokens): time to first token {:.3} s; writing {:.1} tokens/s ({decode} tokens)",
@@ -194,11 +199,13 @@ fn main() {
         2048.0 / t2k,
         median(rl.iter().map(|r| r.decode_tps).collect())
     );
+    mem("after the 2,048-token prompt");
     if do_8k {
         let l8 = long_prompt(&tok, 8192);
         let r8: Vec<Run> = (0..runs.min(2)).map(|_| once(model, &l8, 0)).collect();
         let t8 = median(r8.iter().map(|r| r.ttft).collect());
         println!("8,192-token prompt: read in {:.2} s ({:.0} tokens/s)", t8, 8192.0 / t8);
+        mem("after the 8,192-token prompt");
     }
 
     // breakdowns
