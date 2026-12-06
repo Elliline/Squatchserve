@@ -201,13 +201,16 @@ impl<'a> MtpDecoder<'a> {
         if let Some((p0, hs)) = self.pending.take() {
             let mut ids: Vec<u32> = self.prompt[p0 + 1..].to_vec();
             ids.push(next);
-            let mh = if last && self.opts.sampled {
+            // only the last chunk's last row needs the head's prediction
+            let mh = if !last {
+                self.model.mtp_catch_up(&mut self.ms, &hs, &ids, p0)?
+            } else if self.opts.sampled {
                 let (lg, mh) = self.model.mtp_step_logits(&mut self.ms, &hs, &ids, p0)?;
                 self.q1 = lg;
                 mh
             } else {
-                let (am, mh) = self.model.mtp_step(&mut self.ms, &hs, &ids, p0)?;
-                self.d1 = *am.last().unwrap();
+                let (d1, mh) = self.model.mtp_step_last(&mut self.ms, &hs, &ids, p0)?;
+                self.d1 = d1;
                 mh
             };
             self.mh_last = Some(rows(self.model, &mh, mh.rows() - 1, 1)?);
@@ -258,8 +261,8 @@ impl<'a> MtpDecoder<'a> {
         let t = Instant::now();
         let mut d = vec![self.d1];
         for j in 1..k {
-            let (am, h2) = model.mtp_step(&mut self.ms, &mh_last, &[d[j - 1]], self.m + j - 1)?;
-            d.push(am[0]);
+            let (dj, h2) = model.mtp_step_last(&mut self.ms, &mh_last, &[d[j - 1]], self.m + j - 1)?;
+            d.push(dj);
             mh_last = h2;
         }
         self.stats.draft_s += t.elapsed().as_secs_f64();
@@ -281,8 +284,8 @@ impl<'a> MtpDecoder<'a> {
         // the draft head catches up on the kept positions
         let t = Instant::now();
         let hk = rows(model, &hs, 0, a + 1)?;
-        let (am, mh) = model.mtp_step(&mut self.ms, &hk, &out, self.m)?;
-        self.d1 = *am.last().unwrap();
+        let (d1, mh) = model.mtp_step_last(&mut self.ms, &hk, &out, self.m)?;
+        self.d1 = d1;
         self.mh_last = Some(rows(model, &mh, a, 1)?);
         self.stats.draft_s += t.elapsed().as_secs_f64();
         self.m += a + 1;

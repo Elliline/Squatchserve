@@ -475,12 +475,37 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     // NVFP4 experts (the fused MoE op; 1 and 3 rows take the decode
     // kernels, 12 the grouped ones on CUDA)
     indexed_large(&mut c, " vs ref")?;
-    let m4 = nvfp4_moe(&mut c)?;
-    for rows in [1usize, 3, 12] {
-        let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
-        c.compare(&format!("moe nvfp4 {rows} rows vs ref"), c.a.moe(&xa, &m4[0].params()), c.b.moe(&xb, &m4[1].params()), true);
+    // NVFP4 runs on CUDA only, by design: another backend refusing it is
+    // reported as skipped. On CUDA a refusal or a mismatch is a failure.
+    // (The reference side is the CPU backend, which implements NVFP4.)
+    let nvfp4_skipped = |c: &mut Ctx, rows: usize, e: crate::Error| {
+        c.out.push(OpResult { op: format!("moe nvfp4 {rows} rows vs ref"), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
+    };
+    let m4 = match nvfp4_moe(&mut c) {
+        Ok(m4) => Some(m4),
+        Err(e) if !nvfp4_required(c.a) => {
+            for rows in [1usize, 3, 12] {
+                nvfp4_skipped(&mut c, rows, e.clone());
+            }
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(m4) = m4 {
+        for rows in [1usize, 3, 12] {
+            let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
+            match c.a.moe(&xa, &m4[0].params()) {
+                Err(e) if !nvfp4_required(c.a) => nvfp4_skipped(&mut c, rows, e),
+                ra => c.compare(&format!("moe nvfp4 {rows} rows vs ref"), ra, c.b.moe(&xb, &m4[1].params()), true),
+            }
+        }
     }
     Ok(c.out)
+}
+
+/// NVFP4 experts are a CUDA feature: only there must they run.
+fn nvfp4_required(be: &dyn Backend) -> bool {
+    be.name() == "cuda"
 }
 
 /// The indexer's selection at real sizes: budget 512 groups of 4, queries
@@ -986,10 +1011,18 @@ pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResul
         Ok(t)
     })();
     exact("attention_gated".into(), gated_all, gated_one, &mut out);
-    let m4 = nvfp4_moe(&mut c)?;
-    let (x4, _) = c.bf(&[rows, d], 1.0)?;
-    let p4 = m4[0].params();
-    exact("moe nvfp4".into(), b.moe(&x4, &p4), one_by_one(&x4, &mut |r| b.moe(r, &p4)), &mut out);
+    match nvfp4_moe(&mut c) {
+        Ok(m4) => {
+            let (x4, _) = c.bf(&[rows, d], 1.0)?;
+            let p4 = m4[0].params();
+            match b.moe(&x4, &p4) {
+                Err(e) if !nvfp4_required(b) => out.push(OpResult { op: "moe nvfp4".into(), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
+                all => exact("moe nvfp4".into(), all, one_by_one(&x4, &mut |r| b.moe(r, &p4)), &mut out),
+            }
+        }
+        Err(e) if !nvfp4_required(b) => out.push(OpResult { op: "moe nvfp4".into(), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
+        Err(e) => return Err(e),
+    }
     Ok(out)
 }
 

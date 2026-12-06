@@ -643,8 +643,14 @@ impl Loader<'_> {
         self.linear(prefix, out, inp)
     }
 
-    /// `linear`, never quantized.
+    /// `linear`, never converted to another format (`--weights` doesn't
+    /// apply). Weights the checkpoint itself stores quantized are used as
+    /// stored: MLX packed weights (e.g. the 8-bit shared-expert gate in the
+    /// 4-bit MLX files) and NVFP4.
     fn linear_exact(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        if let Some(parts) = self.mlx_parts(prefix)? {
+            return self.affine(parts, out, inp);
+        }
         let wname = format!("{prefix}.weight");
         let sname = format!("{}.weight_scale_inv", self.name(prefix));
         let v = self.ck.get(&self.name(&wname))?;
@@ -910,6 +916,19 @@ impl MtpState {
     pub fn set_limit(&mut self, tokens: usize) {
         self.limit = tokens;
     }
+}
+
+/// What an MTP step computes after the head's layers (`Model::mtp_run`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MtpHead {
+    /// Nothing: only the caches and the streams.
+    Skip,
+    /// The argmax of the last row.
+    LastArgmax,
+    /// The full-vocabulary logits of the last row (sampled drafting).
+    LastLogits,
+    /// The argmax of every row.
+    AllArgmax,
 }
 
 /// What `Model::rollback` needs to undo the tail of a verify step.
@@ -1688,20 +1707,36 @@ impl Model {
     /// after each `ids` entry and this step's pre-mixer streams. Drafts only
     /// guess: whatever they say, the verify step decides the output.
     pub fn mtp_step(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<(Vec<u32>, Tensor)> {
-        let (am, hs, _) = self.mtp_run(ms, hidden, ids, p0, false)?;
+        let (am, hs, _) = self.mtp_run(ms, hidden, ids, p0, MtpHead::AllArgmax)?;
         Ok((am, hs))
+    }
+
+    /// `mtp_step` that runs the head's output layer for the last row only
+    /// (the only prediction drafting uses): the predicted token after the
+    /// last `ids` entry, and the streams of every row.
+    pub fn mtp_step_last(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<(u32, Tensor)> {
+        let (am, hs, _) = self.mtp_run(ms, hidden, ids, p0, MtpHead::LastArgmax)?;
+        let last = am.last().copied().ok_or_else(|| Error::invalid("mtp_step_last: no tokens"))?;
+        Ok((last, hs))
+    }
+
+    /// `mtp_step` without any prediction: only fills the head's caches and
+    /// returns the streams (catching up on a prompt chunk that isn't the
+    /// last: its output layer, ~1 GFLOP per row, would be thrown away).
+    pub fn mtp_catch_up(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<Tensor> {
+        Ok(self.mtp_run(ms, hidden, ids, p0, MtpHead::Skip)?.1)
     }
 
     /// `mtp_step` for sampled drafting: instead of each row's argmax, the
     /// head's logits for the last row (`[vocab]`, float32 copies of the bf16
     /// logits, always over the full vocabulary).
     pub fn mtp_step_logits(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<(Vec<f32>, Tensor)> {
-        let (_, hs, lg) = self.mtp_run(ms, hidden, ids, p0, true)?;
+        let (_, hs, lg) = self.mtp_run(ms, hidden, ids, p0, MtpHead::LastLogits)?;
         Ok((lg.unwrap_or_default(), hs))
     }
 
     #[allow(clippy::type_complexity)]
-    fn mtp_run(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize, last_logits: bool) -> Result<(Vec<u32>, Tensor, Option<Vec<f32>>)> {
+    fn mtp_run(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize, head: MtpHead) -> Result<(Vec<u32>, Tensor, Option<Vec<f32>>)> {
         self.check_ids(ids)?;
         let be = self.backend.as_ref();
         let c = &self.cfg;
@@ -1744,20 +1779,23 @@ impl Model {
             let y = be.moe(&x, &self.moe_params(mw))?;
             hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
         }
-        if last_logits {
-            let last = if n == 1 {
-                hs.clone()
-            } else {
+        // the output layer only for the rows whose prediction is used
+        let rows = match head {
+            MtpHead::Skip => return Ok((Vec::new(), hs, None)),
+            MtpHead::AllArgmax => hs.clone(),
+            MtpHead::LastArgmax | MtpHead::LastLogits if n == 1 => hs.clone(),
+            MtpHead::LastArgmax | MtpHead::LastLogits => {
                 let r = be.empty(hs.dtype, &[1, hs.cols()])?;
                 be.copy_rows(&r, 0, &hs, n - 1, 1)?;
                 r
-            };
-            let (x, _) = self.hc_read(&mtp.mixer, &last)?;
+            }
+        };
+        let (x, _) = self.hc_read(&mtp.mixer, &rows)?;
+        if head == MtpHead::LastLogits {
             // the full head: a sampled draft's distribution must cover every token
             let lg = be.to_host_f32(&be.linear(&x, &self.lm_head)?)?;
             return Ok((Vec::new(), hs, Some(lg)));
         }
-        let (x, _) = self.hc_read(&mtp.mixer, &hs)?;
         let ids = match &mtp.head {
             Some((w, map)) => be.argmax_rows(&be.linear(&x, w)?)?.into_iter().map(|i| map[i as usize]).collect(),
             None => be.argmax_rows(&be.linear(&x, &self.lm_head)?)?,
@@ -2184,3 +2222,138 @@ mod quant_tests {
     }
 }
 
+/// `Loader::linear_exact` on MLX packed weights and on plain ones.
+#[cfg(test)]
+mod linear_exact_tests {
+    use super::*;
+    use crate::numerics::f32_to_bf16_bits;
+    use std::sync::Arc;
+
+    /// Keeps uploaded bytes on the host; nothing else is needed to load.
+    struct HostBytes;
+
+    #[allow(unused_variables)]
+    impl Backend for HostBytes {
+        fn name(&self) -> &'static str {
+            "host-bytes"
+        }
+        fn info(&self) -> BackendInfo {
+            BackendInfo { name: "host-bytes".into(), device: "test".into(), memory_total: None, memory_free: None }
+        }
+        fn upload(&self, data: HostData<'_>, shape: &[usize]) -> Result<Tensor> {
+            let (dtype, bytes): (DType, Vec<u8>) = match data {
+                HostData::U8(b) => (DType::U8, b.to_vec()),
+                HostData::Bf16(v) => (DType::BF16, v.iter().flat_map(|x| x.to_le_bytes()).collect()),
+                HostData::F32(v) => (DType::F32, v.iter().flat_map(|x| x.to_le_bytes()).collect()),
+                #[allow(unreachable_patterns)]
+                _ => unimplemented!(),
+            };
+            Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(bytes)))
+        }
+        fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> { unimplemented!() }
+        fn to_host_f32(&self, t: &Tensor) -> Result<Vec<f32>> { unimplemented!() }
+        fn copy_rows(&self, dst: &Tensor, dst_row: usize, src: &Tensor, src_row: usize, n: usize) -> Result<()> { unimplemented!() }
+        fn embedding(&self, table: &Tensor, ids: &[u32]) -> Result<Tensor> { unimplemented!() }
+        fn linear(&self, x: &Tensor, w: &LinearWeight) -> Result<Tensor> { unimplemented!() }
+        fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> { unimplemented!() }
+        fn gated_rms_norm(&self, x: &Tensor, z: &Tensor, w: &Tensor, group: usize, eps: f32) -> Result<Tensor> { unimplemented!() }
+        fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor> { unimplemented!() }
+        fn binary(&self, a: &Tensor, b: &Tensor, op: Binary, bc: Broadcast) -> Result<Tensor> { unimplemented!() }
+        fn swiglu(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> { unimplemented!() }
+        fn strided_cols(&self, x: &Tensor, groups: usize, stride: usize, offset: usize, len: usize) -> Result<Tensor> { unimplemented!() }
+        fn tile_cols(&self, x: &Tensor, times: usize) -> Result<Tensor> { unimplemented!() }
+        fn hc_mix(&self, x: &Tensor, w: &Tensor, streams: usize) -> Result<Tensor> { unimplemented!() }
+        fn hc_inject(&self, hyper: &Tensor, h: &Tensor, iw: &Tensor) -> Result<Tensor> { unimplemented!() }
+        fn conv1d_causal(&self, x: &Tensor, w: &Tensor, state: &Tensor, dilation: usize, silu: bool) -> Result<Tensor> { unimplemented!() }
+        fn deltanet_gates(&self, a: &Tensor, b: &Tensor, a_log: &Tensor, dt_bias: &Tensor) -> Result<(Tensor, Tensor)> { unimplemented!() }
+        fn delta_rule(&self, qkv: &Tensor, g: &Tensor, beta: &Tensor, state: &Tensor, hk: usize, hv: usize, dk: usize, dv: usize) -> Result<Tensor> { unimplemented!() }
+        fn rope(&self, x: &Tensor, positions: &[u32], head_dim: usize, rot_dim: usize, inv_freq: &[f32]) -> Result<Tensor> { unimplemented!() }
+        fn mean_rows(&self, x: &Tensor, group: usize) -> Result<Tensor> { unimplemented!() }
+        fn attention(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            queries: &[AttnQuery],
+            heads: usize,
+            kv_heads: usize,
+            head_dim: usize,
+            group_size: usize,
+            scale: f32,
+        ) -> Result<Tensor> { unimplemented!() }
+        fn index_scores(&self, q: &Tensor, keys: &Tensor, num_groups: usize, heads: usize, head_dim: usize) -> Result<Tensor> { unimplemented!() }
+        fn moe_experts(&self, x: &Tensor, routes: &[Route], experts: &ExpertSet) -> Result<Tensor> { unimplemented!() }
+        fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> { unimplemented!() }
+    }
+
+    /// A safetensors file from (name, dtype, shape, bytes).
+    fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let (mut header, mut data) = (Vec::new(), Vec::new());
+        for (name, dtype, shape, bytes) in tensors {
+            let dims: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            header.push(format!("\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}", dims.join(","), data.len(), data.len() + bytes.len()));
+            data.extend_from_slice(bytes);
+        }
+        let mut h = format!("{{{}}}", header.join(",")).into_bytes();
+        while h.len() % 8 != 0 {
+            h.push(b' ');
+        }
+        let mut f = (h.len() as u64).to_le_bytes().to_vec();
+        f.extend(h);
+        f.extend(data);
+        std::fs::write(path, f).unwrap();
+    }
+
+    fn bf16s(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|&x| f32_to_bf16_bits(x).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn linear_exact_uses_mlx_packed_weights_and_keeps_plain_ones() {
+        // 2 outputs, 64 inputs. The gate is stored as MLX packs it: 8-bit
+        // values in U32 words ([2, 64·8/32]), groups of 32 with a bf16 scale
+        // and bias each. The router is a plain bf16 matrix.
+        let (out, inp, group) = (2usize, 64usize, 32usize);
+        let dir = std::env::temp_dir().join(format!("squatchserve-linear-exact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let packed: Vec<u8> = (0..out * inp).map(|i| (i * 37 % 251) as u8).collect();
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("model.layers.0.mlp.shared_expert_gate.weight", "U32", vec![out, inp * 8 / 32], packed.clone()),
+                ("model.layers.0.mlp.shared_expert_gate.scales", "BF16", vec![out, inp / group], bf16s(&[0.5, 0.25, 0.125, 1.0])),
+                ("model.layers.0.mlp.shared_expert_gate.biases", "BF16", vec![out, inp / group], bf16s(&[-1.0, 0.0, 2.0, -0.5])),
+                ("model.layers.0.mlp.gate.weight", "BF16", vec![out, inp], bf16s(&vec![0.75; out * inp])),
+            ],
+        );
+        let ck = Checkpoint::open_dir(&dir).unwrap();
+        let cfg = Qwen4Config::from_json(include_str!("../testdata/qwen4-config.json")).unwrap();
+        let be = HostBytes;
+        let mut l = Loader::exact(&ck, &be, &cfg, &dir);
+        l.mlx = true;
+        // names are given in Qwen's layout; the MLX loader maps them
+        let gate = l.linear_exact("model.language_model.layers.0.mlp.shared_expert_gate", out, inp);
+        let router = l.linear_exact("model.language_model.layers.0.mlp.gate", out, inp);
+        // a wrong size is still refused (a wrong output count; a different
+        // input count can read as another bit width, which `affine` derives
+        // from the shapes, as for every MLX linear)
+        let wrong = l.linear_exact("model.language_model.layers.0.mlp.shared_expert_gate", out + 1, inp);
+        std::fs::remove_dir_all(&dir).ok();
+        let bytes = |t: &Tensor| t.buf.downcast_ref::<Vec<u8>>().unwrap().clone();
+        match gate.expect("the packed gate loads") {
+            LinearWeight::Affine { w, scales, biases, bits, group: g, out: o, inp: i } => {
+                assert_eq!((bits, g, o, i), (8, group, out, inp));
+                assert_eq!(w.shape, vec![out, inp]); // 8 bits: one byte per weight
+                assert_eq!(bytes(&w), packed);
+                assert_eq!(scales.shape, vec![out, inp / group]);
+                assert_eq!(biases.shape, vec![out, inp / group]);
+            }
+            other => panic!("expected the MLX affine weight, got {other:?}"),
+        }
+        match router.expect("the plain router loads") {
+            LinearWeight::Bf16(t) => assert_eq!(t.shape, vec![out, inp]),
+            other => panic!("expected a plain bf16 weight, got {other:?}"),
+        }
+        assert!(wrong.is_err(), "a packed weight of the wrong size must be refused");
+    }
+}
