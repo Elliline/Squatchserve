@@ -150,7 +150,7 @@ Expected, per backend:
   `conv1d_causal`, `delta_rule`), while plain decoding may use the
   backend's own fused `deltanet`. Where the two round differently, a
   rollback is off in the last bit. On CUDA (test-only replay, Sparky
-  2026-12-06) exactly this showed up in 3 of 36 cases: one head of layer 38
+  2026-12-06) exactly this showed up in 3 of 18 cases: one head of layer 38
   after a 4-row verify. With `invariant_rows() = 2` Halo verifies at most 2
   rows; if step 5 raises it, rerun this test.
 - `mtp_drafting_matches_plain_greedy`: "same as plain for 96 of 96
@@ -312,7 +312,7 @@ Expected:
   `Model::rollback`'s replay instead of the Studio's own code). The replay
   rebuilds the delta rule's inputs with the composed ops; if Metal's fused
   `deltanet` rounds differently, 2-3 drafts would show "differs" here (on
-  CUDA the forced replay was off by one head in 3 of 36 cases at 4 rows).
+  CUDA the forced replay was off by one head in 3 of 18 cases at 4 rows).
   If so, set Metal's `invariant_rows()` to the largest count that passes
   and report it.
 - `concurrent_dispatch_matches_serial`: passes.
@@ -382,7 +382,64 @@ commit any fix to `merge-dec6`.
 
 ## Sparky's results (2026-12-06)
 
-SPARKY-RESULTS
+Everything below ran on Sparky (GB10, CUDA) one model load at a time under
+the memory guard, with agentsrv stopped. "Before" = the cuda-speed build
+(e47a9f6) measured in the same session; "after" = merge-dec6.
+
+**Builds**: the whole workspace builds with all targets and the cuda, rocm
+and vulkan features (Metal as stubs). The only warnings are two that were
+already on cuda-speed.
+
+**Unit tests**: core 39, server 80 (incl. 74 security), CPU 1: all pass.
+
+**CUDA test file** (12 tests, 29 minutes): all pass.
+- Batched decoding: batches of 2, 3, 4 and 8 identical to decoding alone.
+- Greedy drafting, 1-3 drafts, short and 3,500-token prompts: identical
+  to plain decoding in every case.
+- Studio's sampled-drafting test: power check p = 1.6e-6; at 1, 2 and 3
+  drafts, for both settings, every p-value is above the limit (smallest
+  0.016, fails below 2.8e-5).
+- Rollback: CUDA's own checkpoints exact in 18 of 18 cases. The forced
+  replay (information only on CUDA) differs in 3 of 18: one head of layer
+  38 after a 4-row verify (see Halo step 4).
+- NVFP4 4-bit tolerance: PASS.
+- Quality (FP8 path): prose KL 0.043, top-1 91.6%; code KL 0.014, top-1
+  96.9%; facts 5/5. Recorded as the CUDA baseline.
+- Reference suite: PASS. Scheduler late arrivals: identical to alone.
+  Sampled drafting -> batched switch: identical to plain decoding.
+- Ops vs CPU: pass (formats CUDA refuses are reported as "skipped").
+
+**CPU reference suite** (alone, last): CPU-SUITE-RESULT
+
+**Speed, before -> after** (tokens/s unless noted):
+
+| | before | after |
+|---|---|---|
+| FP8 writing, short prompt | 34.0 | 34.2 |
+| FP8 writing after 2,048 tokens | 32.9 | 33.2 |
+| FP8 reading 2,048 tokens | 1.14 s | 1.10 s |
+| NVFP4 writing, short prompt | 35.3 | 35.4 |
+| FP8 drafting, all prompts: plain / 1 / 2 / 3 drafts | 33.5 / 45.1 / 43.8 / 39.9 | 33.3 / 43.9 / 43.5 / 39.7 |
+| NVFP4 drafting: plain / 1 draft | 35.3 / 47.9 | 35.0 / 47.8 |
+| 1 / 2 / 4 / 8 users at once, total | 40.3 / 53.3 / 75.5 / 97.6 | 40.5 / 53.3 / 76.4 / 96.5 |
+| 4 users, ~2,048-token prompts, total | 24.9 | 24.8 |
+| 4 users, first token, ~2,048-token prompts | 4.67 s | 4.71 s |
+
+All within run-to-run variation (FP8 1-draft: five of seven prompts within
+1%, prose 44.3 -> 42.6).
+
+**Sampled drafting on CUDA** (new; 5 replies of up to 256 tokens, top-k 20):
+
+| reply | temperature / top-p | plain | 1 draft | drafts kept |
+|---|---|---|---|---|
+| code | 1.0 / 0.95 | 34.2 | 48.7 | 91% |
+| code | 0.7 / 0.8 | 34.3 | 49.6 | 93% |
+| chat | 1.0 / 0.95 | 34.6 | 43.9 | 70% |
+| chat | 0.7 / 0.8 | 34.5 | 44.6 | 74% |
+
+Unlike the Studio, chat replies also gain on CUDA. The CUDA default
+stays at 0 sampled drafts (as on cuda-speed); `--mtp-sampled-drafts 1`
+turns it on.
 
 ---
 
