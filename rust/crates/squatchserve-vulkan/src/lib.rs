@@ -45,6 +45,9 @@ struct PackedExperts {
     up_s: VkBuf,
     down_w: VkBuf,
     down_s: VkBuf,
+    /// gate then up (2E each), for `gemm_t64d`
+    gu_w: VkBuf,
+    gu_s: VkBuf,
     inter: usize,
     hidden: usize,
     block: [usize; 2],
@@ -217,6 +220,13 @@ impl VulkanBackend {
     /// `quant`: (bits, group) for integer weights, (0, 0) otherwise.
     #[allow(clippy::too_many_arguments)]
     fn gemm(&self, y: u64, x: u64, w: u64, s: u64, n: usize, m: usize, k: usize, block: [usize; 2], grouped: Option<(u64, u64, u64, usize)>, fp8: bool, quant: (u32, usize)) -> Result<()> {
+        self.gemm_n(y, x, w, s, n, m, k, block, grouped, fp8, quant, 0)
+    }
+
+    /// `gemm` with the tile count read on the GPU from `ntiles` (a device
+    /// u32; 0 = all `grouped.3` tiles are real).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_n(&self, y: u64, x: u64, w: u64, s: u64, n: usize, m: usize, k: usize, block: [usize; 2], grouped: Option<(u64, u64, u64, usize)>, fp8: bool, quant: (u32, usize), ntiles: u64) -> Result<()> {
         let (tiles, xr, yr, ty) = grouped.unwrap_or((0, 0, 0, n.div_ceil(64)));
         if ty == 0 {
             return Ok(());
@@ -254,8 +264,146 @@ impl VulkanBackend {
                 Arg::U(fp8 as u32),
                 Arg::U(quant.0),
                 Arg::U(quant.1 as u32),
+                Arg::P(ntiles),
             ],
         )
+    }
+
+    /// Prompt attention (`flash_attn`, head size 256): tiles of 64 query
+    /// rows, each with the sorted union of its queries' keys (padded to a
+    /// multiple of 64) and a 64-bit mask of which queries see each key.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention(&self, q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, queries: &[AttnQuery], heads: usize, kv_heads: usize, group_size: usize, scale: f32) -> Result<Tensor> {
+        let (n, qc) = shape2(q);
+        let ntiles = n.div_ceil(64);
+        if ntiles > 65535 || heads > 65535 {
+            return Err(Error::backend("attention: too many rows for one dispatch"));
+        }
+        let mut toff: Vec<u32> = Vec::with_capacity(ntiles + 1);
+        let mut keys: Vec<u32> = Vec::new();
+        let mut masks: Vec<u64> = Vec::new();
+        let mut dense: Vec<u64> = Vec::new();
+        toff.push(0);
+        for t in 0..ntiles {
+            let tq = &queries[64 * t..(64 * t + 64).min(n)];
+            let top = tq.iter().map(|qr| qr.pos).max().unwrap_or(0);
+            dense.clear();
+            dense.resize(top + 1, 0);
+            for (i, qr) in tq.iter().enumerate() {
+                let bit = 1u64 << i;
+                match &qr.keys {
+                    KeySelection::Causal => dense[..=qr.pos].iter_mut().for_each(|m| *m |= bit),
+                    KeySelection::Groups(_) => {
+                        for p in selected_keys(qr, group_size) {
+                            dense[p] |= bit;
+                        }
+                    }
+                }
+            }
+            let first = keys.len();
+            for (p, &m) in dense.iter().enumerate() {
+                if m != 0 {
+                    keys.push(p as u32);
+                    masks.push(m);
+                }
+            }
+            let pad = (keys.len() - first).next_multiple_of(64) - (keys.len() - first);
+            let fill = keys.get(first).copied().unwrap_or(0);
+            keys.extend(std::iter::repeat_n(fill, pad));
+            masks.extend(std::iter::repeat_n(0u64, pad));
+            toff.push(keys.len() as u32);
+        }
+        if keys.len() > u32::MAX as usize {
+            return Err(Error::backend("attention: too many keys"));
+        }
+        let kb = self.stage(&bytes_u32(&keys))?;
+        let ob = self.stage(&bytes_u32(&toff))?;
+        let mbytes: Vec<u8> = masks.iter().flat_map(|m| m.to_le_bytes()).collect();
+        let mb = self.stage(&mbytes)?;
+        let out = self.act(&[n, qc])?;
+        self.launch(
+            "flash_attn",
+            (ntiles as u32, heads as u32, 1),
+            &[
+                Arg::P(self.ptr(&out)?),
+                Arg::P(self.ptr(q)?),
+                Arg::P(self.ptr(k_cache)?),
+                Arg::P(self.ptr(v_cache)?),
+                Arg::P(ob),
+                Arg::P(kb),
+                Arg::P(mb),
+                Arg::U(n as u32),
+                Arg::U(heads as u32),
+                Arg::U(kv_heads as u32),
+                Arg::F(scale),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Prompt-sized MoE without a read-back: route on the GPU, group the
+    /// routes by expert on the GPU (moe_count / moe_plan / moe_scatter),
+    /// gate+up+swiglu in one grouped dispatch (`gemm_t64d`), then down, and
+    /// add each token's routes in slot order.
+    fn moe_prompt_gpu(&self, x: &Tensor, rt: &VkBuf, n: usize, ne: usize, top_k: usize, pe: &PackedExperts) -> Result<Tensor> {
+        const TILE: usize = 64;
+        let d = pe.hidden;
+        let inter = pe.inter;
+        let r = n * top_k;
+        let max_tiles = r.div_ceil(TILE) + ne;
+        if max_tiles > 65535 || ne > 1024 {
+            return Err(Error::backend("moe: too many routes for one dispatch"));
+        }
+        let rank = self.gpu.alloc(r * 4, true)?;
+        let order = self.gpu.alloc(r * 4, true)?;
+        let toks = self.gpu.alloc(r * 4, true)?;
+        let plan = self.gpu.alloc((2 * ne + 1 + 3 * max_tiles) * 4, true)?;
+        self.gpu.zero(&plan)?;
+        let rb = (r.div_ceil(256) as u32, 1, 1);
+        self.launch("moe_count", rb, &[Arg::P(rt.addr()), Arg::P(plan.addr()), Arg::P(rank.addr()), Arg::U(r as u32)])?;
+        self.launch("moe_plan", (1, 1, 1), &[Arg::P(plan.addr()), Arg::U(ne as u32), Arg::U(TILE as u32), Arg::U(max_tiles as u32)])?;
+        self.launch(
+            "moe_scatter",
+            rb,
+            &[Arg::P(rt.addr()), Arg::P(rank.addr()), Arg::P(plan.addr()), Arg::P(order.addr()), Arg::P(toks.addr()), Arg::U(r as u32), Arg::U(ne as u32)],
+        )?;
+        let ntiles = plan.addr() + (2 * ne * 4) as u64;
+        let tiles = ntiles + 4;
+        let a = self.gpu.alloc(r * inter * 2, true)?;
+        let y = self.gpu.alloc(r * d * 2, true)?;
+        let fp8 = pe.quant.0 == 0;
+        let b = pe.block;
+        // gate + up + swiglu: 64 output columns per workgroup
+        self.launch(
+            "gemm_t64d",
+            (inter.div_ceil(64) as u32, max_tiles as u32, 1),
+            &[
+                Arg::P(a.addr()),
+                Arg::P(self.ptr(x)?),
+                Arg::P(pe.gu_w.addr()),
+                Arg::P(pe.gu_s.addr()),
+                Arg::U(r as u32),
+                Arg::U(inter as u32),
+                Arg::U(d as u32),
+                Arg::U(b[0] as u32),
+                Arg::U(b[1] as u32),
+                Arg::P(tiles),
+                Arg::P(toks.addr()),
+                Arg::U(ne as u32),
+                Arg::U(fp8 as u32),
+                Arg::U(pe.quant.0),
+                Arg::U(pe.quant.1 as u32),
+                Arg::P(ntiles),
+            ],
+        )?;
+        self.gemm_n(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tiles, 0, order.addr(), max_tiles)), fp8, pe.quant, ntiles)?;
+        let out = self.act(&[n, d])?;
+        self.launch(
+            "moe_combine_fixed",
+            grid_for(n * d),
+            &[Arg::P(self.ptr(&out)?), Arg::P(y.addr()), Arg::P(rt.addr() + (r * 4) as u64), Arg::U(n as u32), Arg::U(d as u32), Arg::U(top_k as u32)],
+        )?;
+        Ok(out)
     }
 
     fn linear_into(&self, x: u64, n: usize, w: &LinearWeight, y: u64) -> Result<()> {
@@ -415,6 +563,8 @@ impl Backend for VulkanBackend {
                     up_s: up(&cols[3])?,
                     down_w: up(&cols[4])?,
                     down_s: up(&cols[5])?,
+                    gu_w: up(&cols[0].iter().chain(&cols[2]).copied().collect())?,
+                    gu_s: up(&cols[1].iter().chain(&cols[3]).copied().collect())?,
                     inter,
                     hidden,
                     block,
@@ -703,6 +853,9 @@ impl Backend for VulkanBackend {
         if k_cache.cols() != kv_heads * head_dim || v_cache.cols() != kv_heads * head_dim {
             return Err(Error::backend("attention: cache width doesn't fit"));
         }
+        if head_dim == 256 && n > 16 && queries.iter().all(|qr| qr.pos < k_cache.rows() && qr.pos < v_cache.rows()) {
+            return self.flash_attention(q, k_cache, v_cache, queries, heads, kv_heads, group_size, scale);
+        }
         let mut keys: Vec<u32> = Vec::new();
         let mut off: Vec<u32> = vec![0];
         for qr in queries {
@@ -888,6 +1041,11 @@ impl Backend for VulkanBackend {
             (n as u32, 1, 1),
             &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
         )?;
+        let fast = d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && (pe.quant.0 != 0 || pe.block[1].is_multiple_of(16)) && (pe.quant.0 == 0 || pe.quant.1.is_multiple_of(16));
+        if r > ROUTE_GEMV_MAX && fast && ne <= 1024 {
+            // Prompt reading: group the routes by expert on the GPU too.
+            return self.moe_prompt_gpu(x, &rt, n, ne, top_k, pe);
+        }
         if r > ROUTE_GEMV_MAX {
             // Prompt reading: bring the compact routes back (8 bytes each) and
             // group them by expert on the host.

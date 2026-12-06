@@ -21,6 +21,7 @@
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 
 layout(push_constant) uniform PC { uint64_t a[16]; } pc;
@@ -522,18 +523,28 @@ float rbw(float x) {
 }
 
 
-#if defined(KERNEL_gemm_t128) || defined(KERNEL_gemm_t64)
+#if defined(KERNEL_gemm_t128) || defined(KERNEL_gemm_t64) || defined(KERNEL_gemm_t64d)
 // Faster tiled product for prompts (same contract and arguments as `gemm`, plus
 // k % 16 == 0): a 128 (m) x BN (rows) tile per workgroup, k steps of 16, each
 // thread 8 m x RPT rows. 16-byte (bf16) / 8-byte (FP8) loads, prefetched into
 // registers while the previous step computes. bf16 x bf16 products are exact in
 // float32, so fma changes nothing but the (free) order of the sum.
+// A(15): with a tile list, a device u32 holding the real tile count (tile
+// lists built on the GPU, moe_plan); workgroups past it do nothing. 0 = all.
+// gemm_t64d (grouped only): gate, up and swiglu in one dispatch. The weight
+// tables A(2)/A(3) then hold 2E pointers (gate experts, then up experts),
+// A(11) = E (no yrows: the output rows are the sorted rows), and a workgroup
+// covers 64 columns: its 128 W rows are 64 gate rows and the same 64 up rows;
+// the output is rb(rb(silu(g)) · u).
 #ifdef KERNEL_gemm_t128
 #define BN 128u
 #define RPT 8
 #else
 #define BN 64u
 #define RPT 4
+#endif
+#ifdef KERNEL_gemm_t64d
+#define DUAL 1
 #endif
 #define BM 128u
 #define BK 16u
@@ -549,7 +560,14 @@ void main() {
     uint qbits = AU(13), qgroup = AU(14);
     uint64_t tiles = A(9), xrows = A(10), yrows = A(11);
     uint tid = gl_LocalInvocationID.x;
+    if (tiles != 0ul && A(15) != 0ul && gl_WorkGroupID.y >= U32(A(15)).v[0]) return;
+#ifdef DUAL
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint ne = AU(11);
+    yrows = 0ul;
+#else
     uint m0 = gl_WorkGroupID.x * BM;
+#endif
     uint start, count;
     uint64_t W = A(2), S = A(3);
     if (tiles == 0ul) {
@@ -560,8 +578,15 @@ void main() {
         uint e = U32(tiles).v[3u * t];
         start = U32(tiles).v[3u * t + 1u];
         count = U32(tiles).v[3u * t + 2u];
+#ifdef DUAL
+        // this thread's W row: the gate rows first, then the same up rows
+        uint we = (tid >> 1) < 64u ? e : ne + e;
+        W = U64(A(2)).v[we];
+        if (fp8 || qbits != 0u) S = U64(A(3)).v[we];
+#else
         W = U64(A(2)).v[e];
         if (fp8 || qbits != 0u) S = U64(A(3)).v[e];
+#endif
     }
     if (tid < BN) {
         uint s = start + min(tid, count - 1u);
@@ -574,7 +599,11 @@ void main() {
     uint lr = tid >> 1, lk = (tid & 1u) * 8u;
     bool xload = lr < BN;
     bool xok = lr < count;
+#ifdef DUAL
+    uint mrow = m0 + (lr & 63u);
+#else
     uint mrow = m0 + lr;
+#endif
     bool wok = mrow < mm;
     float acc[RPT][8];
     [[unroll]] for (uint a = 0; a < RPT; a++) [[unroll]] for (uint b = 0; b < 8; b++) acc[a][b] = 0.0;
@@ -641,10 +670,18 @@ void main() {
         uint r = (i < 4 ? 0u : 64u) + ty * 4u + (i & 3u);
         if (r >= count) continue;
         uint yo = yrow_s[r] * mm;
+#ifdef DUAL
+        // acc[i][j] (j < 4) is the gate of column tx*4+j, acc[i][j+4] its up
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            uint mcol = m0 + tx * 4u + j;
+            if (mcol < mm) st(A(0), yo + mcol, rb(silu_f(rb(acc[i][j]))) * rb(acc[i][j + 4]));
+        }
+#else
         [[unroll]] for (uint j = 0; j < 8; j++) {
             uint mcol = m0 + (j < 4 ? 0u : 64u) + tx * 4u + (j & 3u);
             if (mcol < mm) st(A(0), yo + mcol, acc[i][j]);
         }
+#endif
     }
 }
 #endif
@@ -1161,6 +1198,210 @@ void main() {
 }
 #endif
 
+// ---------------------------------------------------------------- prompt attention, tiled
+
+#ifdef KERNEL_flash_attn
+// Attention for prompts (head size 256): one workgroup per (64 query rows,
+// head). The keys of a tile are the union of its queries' keys (built on the
+// host, padded to a multiple of 64), with a 64-bit mask per key saying which
+// of the 64 queries see it. Per block of 64 keys: S = Q·Kᵀ (float32 sums of
+// exact bf16 products) times `scale`, masked; online softmax in float32
+// (running max and sum per row, like the decoding kernel); O += P·V with the
+// float32 probabilities. Output rb(O / l). Each thread holds a 4 x 4 block of
+// S and 4 rows x 16 columns of O.
+// out, q, kc, vc, toff, keys, masks (uvec2 per key), n, heads, kv_heads, scale
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U2 { uvec2 v[]; };
+shared uint qs_[64][129];
+shared uint kv_[64][33];
+shared float ss_[64][65];
+shared float corr_[64], lsum_[64];
+shared uint klist_[64];
+shared uvec2 mk_[64];
+float blo(uint p) { return uintBitsToFloat(p << 16); }
+float bhi(uint p) { return uintBitsToFloat(p & 0xFFFF0000u); }
+void main() {
+    uint n = AU(7), heads = AU(8), kvh = AU(9);
+    float scale = AF(10);
+    uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, kh = h / (heads / kvh);
+    uint tid = gl_LocalInvocationID.x, tx = tid % 16u, ty = tid / 16u;
+    uint q0 = t * 64u;
+    uint qcols = heads * 256u, kcols = kvh * 256u;
+    for (uint c = tid; c < 64u * 128u; c += 256u) {
+        uint r = c / 128u, j = c % 128u;
+        qs_[r][j] = q0 + r < n ? U32(A(1)).v[((q0 + r) * qcols + h * 256u) / 2u + j] : 0u;
+    }
+    uint sr = tid / 4u, sp = tid % 4u;
+    float m_run = uintBitsToFloat(0xFF800000u), l_run = 0.0;
+    float acc[4][4][4];
+    [[unroll]] for (uint c = 0; c < 4u; c++) [[unroll]] for (uint a = 0; a < 4u; a++) [[unroll]] for (uint b = 0; b < 4u; b++) acc[c][a][b] = 0.0;
+    uint kbeg = U32(A(4)).v[t], kend = U32(A(4)).v[t + 1u];
+    for (uint kb0 = kbeg; kb0 < kend; kb0 += 64u) {
+        barrier();
+        if (tid < 64u) {
+            klist_[tid] = U32(A(5)).v[kb0 + tid];
+            mk_[tid] = U2(A(6)).v[kb0 + tid];
+        }
+        barrier();
+        float s[4][4];
+        [[unroll]] for (uint a = 0; a < 4u; a++) [[unroll]] for (uint b = 0; b < 4u; b++) s[a][b] = 0.0;
+        [[unroll]] for (uint c = 0; c < 4u; c++) {
+            for (uint i = tid; i < 64u * 32u; i += 256u) {
+                uint key = i / 32u, j = i % 32u;
+                kv_[key][j] = U32(A(2)).v[(klist_[key] * kcols + kh * 256u + c * 64u) / 2u + j];
+            }
+            barrier();
+            for (uint j = 0; j < 32u; j++) {
+                uint qa[4], kb[4];
+                [[unroll]] for (uint a = 0; a < 4u; a++) qa[a] = qs_[ty * 4u + a][c * 32u + j];
+                [[unroll]] for (uint b = 0; b < 4u; b++) kb[b] = kv_[tx * 4u + b][j];
+                [[unroll]] for (uint a = 0; a < 4u; a++) [[unroll]] for (uint b = 0; b < 4u; b++) {
+                    s[a][b] = fma(blo(qa[a]), blo(kb[b]), s[a][b]);
+                    s[a][b] = fma(bhi(qa[a]), bhi(kb[b]), s[a][b]);
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for (uint a = 0; a < 4u; a++) [[unroll]] for (uint b = 0; b < 4u; b++) {
+            uint row = ty * 4u + a;
+            uvec2 m = mk_[tx * 4u + b];
+            bool see = ((row < 32u ? m.x >> row : m.y >> (row - 32u)) & 1u) != 0u;
+            ss_[row][tx * 4u + b] = see ? s[a][b] * scale : uintBitsToFloat(0xFF800000u);
+        }
+        barrier();
+        {
+            float sv[16];
+            float mb = uintBitsToFloat(0xFF800000u);
+            [[unroll]] for (uint j = 0; j < 16u; j++) { sv[j] = ss_[sr][sp * 16u + j]; mb = max(mb, sv[j]); }
+            mb = max(mb, subgroupShuffleXor(mb, 1u));
+            mb = max(mb, subgroupShuffleXor(mb, 2u));
+            float mn = max(m_run, mb);
+            bool none = isinf(mn) && mn < 0.0;
+            float corr = none ? 1.0 : exp(m_run - mn);
+            float ls = 0.0;
+            [[unroll]] for (uint j = 0; j < 16u; j++) {
+                float p = (none || (isinf(sv[j]) && sv[j] < 0.0)) ? 0.0 : exp(sv[j] - mn);
+                ls += p;
+                ss_[sr][sp * 16u + j] = p;
+            }
+            ls += subgroupShuffleXor(ls, 1u);
+            ls += subgroupShuffleXor(ls, 2u);
+            l_run = l_run * corr + ls;
+            m_run = mn;
+            if (sp == 0u) corr_[sr] = corr;
+        }
+        barrier();
+        [[unroll]] for (uint a = 0; a < 4u; a++) {
+            float cr = corr_[ty * 4u + a];
+            [[unroll]] for (uint c = 0; c < 4u; c++) [[unroll]] for (uint b = 0; b < 4u; b++) acc[c][a][b] *= cr;
+        }
+        [[unroll]] for (uint c = 0; c < 4u; c++) {
+            for (uint i = tid; i < 64u * 32u; i += 256u) {
+                uint key = i / 32u, j = i % 32u;
+                kv_[key][j] = U32(A(3)).v[(klist_[key] * kcols + kh * 256u + c * 64u) / 2u + j];
+            }
+            barrier();
+            for (uint key = 0; key < 64u; key++) {
+                float p[4];
+                [[unroll]] for (uint a = 0; a < 4u; a++) p[a] = ss_[ty * 4u + a][key];
+                uint v0 = kv_[key][tx * 2u], v1 = kv_[key][tx * 2u + 1u];
+                float v[4] = float[4](blo(v0), bhi(v0), blo(v1), bhi(v1));
+                [[unroll]] for (uint a = 0; a < 4u; a++) [[unroll]] for (uint b = 0; b < 4u; b++) acc[c][a][b] = fma(p[a], v[b], acc[c][a][b]);
+            }
+            barrier();
+        }
+    }
+    if (sp == 0u) lsum_[sr] = l_run;
+    barrier();
+    [[unroll]] for (uint a = 0; a < 4u; a++) {
+        uint row = ty * 4u + a;
+        if (q0 + row >= n) continue;
+        float l = lsum_[row];
+        [[unroll]] for (uint c = 0; c < 4u; c++) [[unroll]] for (uint b = 0; b < 4u; b++)
+            st(A(0), (q0 + row) * qcols + h * 256u + c * 64u + tx * 4u + b, l > 0.0 ? acc[c][a][b] / l : 0.0);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------- grouping routes by expert on the GPU
+//
+// routes: experts u32 [R] | weights f32 [R] | rows u32 [R] (moe_route's
+// output). moe_count ranks each route within its expert (counts zeroed
+// before), moe_plan lays the experts out one after another and cuts them
+// into tiles of at most T rows, moe_scatter writes each route to its place.
+// The order within an expert follows the atomics, but every row is computed
+// on its own, so the results don't depend on it.
+// plan: counts [E] | offsets [E] | ntiles [1] | tiles [3 * max_tiles].
+
+#ifdef KERNEL_moe_count
+// routes, plan, rank, R
+layout(local_size_x = 256) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x, R = AU(3);
+    if (i < R) U32(A(2)).v[i] = atomicAdd(U32(A(1)).v[U32(A(0)).v[i]], 1u);
+}
+#endif
+
+#ifdef KERNEL_moe_plan
+// plan, E (<= 1024), T, max_tiles. Thread t takes experts 4t .. 4t+3.
+layout(local_size_x = 256) in;
+shared uint pc_[256], pt_[256];
+void main() {
+    uint E = AU(1), T = AU(2), maxt = AU(3);
+    uint t = gl_LocalInvocationID.x;
+    uint c[4], nt[4], sc = 0u, st_ = 0u;
+    [[unroll]] for (uint j = 0; j < 4u; j++) {
+        uint e = 4u * t + j;
+        c[j] = e < E ? U32(A(0)).v[e] : 0u;
+        nt[j] = (c[j] + T - 1u) / T;
+        sc += c[j];
+        st_ += nt[j];
+    }
+    pc_[t] = sc;
+    pt_[t] = st_;
+    barrier();
+    for (uint o = 1u; o < 256u; o <<= 1) {
+        uint a = t >= o ? pc_[t - o] : 0u, b = t >= o ? pt_[t - o] : 0u;
+        barrier();
+        pc_[t] += a;
+        pt_[t] += b;
+        barrier();
+    }
+    uint start = pc_[t] - sc, t0 = pt_[t] - st_;
+    [[unroll]] for (uint j = 0; j < 4u; j++) {
+        uint e = 4u * t + j;
+        if (e < E) {
+            U32(A(0)).v[E + e] = start;
+            for (uint q = 0u; q < nt[j]; q++) {
+                uint ti = t0 + q;
+                if (ti < maxt) {
+                    U32(A(0)).v[2u * E + 1u + 3u * ti] = e;
+                    U32(A(0)).v[2u * E + 2u + 3u * ti] = start + q * T;
+                    U32(A(0)).v[2u * E + 3u + 3u * ti] = min(T, c[j] - q * T);
+                }
+            }
+        }
+        start += c[j];
+        t0 += nt[j];
+    }
+    if (t == 255u) U32(A(0)).v[2u * E] = min(pt_[255], maxt);
+}
+#endif
+
+#ifdef KERNEL_moe_scatter
+// routes, rank, plan, order, toks, R, E
+layout(local_size_x = 256) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x, R = AU(5), E = AU(6);
+    if (i < R) {
+        uint e = U32(A(0)).v[i];
+        uint d = U32(A(2)).v[E + e] + U32(A(1)).v[i];
+        U32(A(3)).v[d] = i;
+        U32(A(4)).v[d] = U32(A(0)).v[2u * R + i];
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- PLE gate
 
 #ifdef KERNEL_ple_gate
@@ -1191,6 +1432,7 @@ void main() {
  && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
  && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
  && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
- && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8) && !defined(KERNEL_qgemv4_route)
+ && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8) && !defined(KERNEL_qgemv4_route) \
+ && !defined(KERNEL_gemm_t64d) && !defined(KERNEL_moe_count) && !defined(KERNEL_moe_plan) && !defined(KERNEL_moe_scatter) && !defined(KERNEL_flash_attn)
 #error "compile with -DKERNEL_<name>"
 #endif
