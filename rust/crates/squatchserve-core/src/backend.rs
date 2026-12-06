@@ -60,6 +60,11 @@ impl std::fmt::Debug for Tensor {
 }
 
 impl Tensor {
+    /// The same buffer seen with another shape of the same size.
+    pub fn view(&self, shape: &[usize]) -> Tensor {
+        assert_eq!(shape.iter().product::<usize>(), self.numel(), "view must keep the size");
+        Tensor { dtype: self.dtype, shape: shape.to_vec(), buf: self.buf.clone() }
+    }
     pub fn new(dtype: DType, shape: Vec<usize>, buf: Arc<dyn Any + Send + Sync>) -> Self {
         Tensor { dtype, shape, buf }
     }
@@ -366,6 +371,79 @@ pub trait Backend: Send + Sync {
     /// `d = rb(rb(Σ_c rb(k·q)) / sqrt(D))` (float32 sum, then divide in float32),
     /// `a = rb(sqrt(max(|d|, 1e-6)))·sign(d)`, `y_s = rb(rb(sigmoid(a)) · value)`.
     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor>;
+
+    // ------------------------------------------------------------ fused block ops
+    //
+    // Bigger steps of the graph as one call each. The default composes the
+    // primitive ops above, and that composition (in `fused.rs`) is the
+    // specification: an override must follow the same rounding points. A
+    // backend gains speed by overriding them (fewer launches, no host
+    // round trips); it loses nothing by not doing so.
+
+    /// Hyper-connection read: see `fused::hc_read`.
+    fn hc_read(&self, hs: &Tensor, p: &crate::fused::HcParams) -> Result<(Tensor, Option<Tensor>)> {
+        crate::fused::hc_read(self, hs, p)
+    }
+
+    /// Gated DeltaNet mixer, updating both states: see `fused::deltanet`.
+    fn deltanet(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor) -> Result<Tensor> {
+        crate::fused::deltanet(self, x, p, conv_state, rec_state)
+    }
+
+    /// `deltanet` that also records, for every token t but the last, both
+    /// states as they stand after token t (for undoing rejected draft
+    /// tokens): `conv_ck [(n-1)·hist, C]`, `rec_ck [n-1, Hv·dk·dv]` (f32).
+    /// See `fused::deltanet_ckpt`.
+    #[allow(clippy::too_many_arguments)]
+    fn deltanet_ckpt(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor, conv_ck: &Tensor, rec_ck: &Tensor) -> Result<Tensor> {
+        crate::fused::deltanet_ckpt(self, x, p, conv_state, rec_state, conv_ck, rec_ck)
+    }
+
+    /// Index of the largest value in each row (ties: the lowest index), as
+    /// `sampling::argmax` picks it on the host.
+    fn argmax_rows(&self, x: &Tensor) -> Result<Vec<u32>> {
+        let v = self.to_host_f32(x)?;
+        let c = x.cols();
+        Ok((0..x.rows()).map(|r| crate::sampling::argmax(&v[r * c..(r + 1) * c])).collect())
+    }
+
+    /// MoE block (routing, routed experts, shared expert): see `fused::moe`.
+    fn moe(&self, x: &Tensor, p: &crate::fused::MoeParams) -> Result<Tensor> {
+        crate::fused::moe(self, x, p)
+    }
+
+    /// Sparse attention's projections and cache writes: see `fused::attn_project`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_project(
+        &self,
+        x: &Tensor,
+        p: &crate::fused::AttnParams,
+        positions: &[u32],
+        p0: usize,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        idx_raw: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        crate::fused::attn_project(self, x, p, positions, p0, k_cache, v_cache, idx_raw)
+    }
+
+    /// Attention with the output gate: see `fused::attention_gated`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_gated(
+        &self,
+        q: &Tensor,
+        gate: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        queries: &[AttnQuery],
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        crate::fused::attention_gated(self, q, gate, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)
+    }
 }
 
 /// Checks shared by backends.

@@ -24,3 +24,14 @@ fn ops_match_the_cpu_backend() {
     eprintln!("{}", squatchserve_core::conformance::report(&results));
     assert!(results.iter().all(|r| r.ok), "some CUDA ops differ from the CPU backend");
 }
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn small_batches_are_batch_invariant() {
+    let gpu: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    for rows in [2usize, 3, 4, 8] {
+        let results = squatchserve_core::conformance::batch_invariance(gpu.clone(), rows).unwrap();
+        eprintln!("{rows} rows:\n{}", squatchserve_core::conformance::report(&results));
+        assert!(results.iter().all(|r| r.ok), "a small-batch kernel gives different bits for {rows} rows at once");
+    }
+}

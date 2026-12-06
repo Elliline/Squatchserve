@@ -13,11 +13,25 @@
 //!
 //! All calls are serialized by one lock (the engine runs one forward pass at
 //! a time anyway); the CUDA context is made current on whichever thread calls.
+//!
+//! Speed (branch cuda-speed):
+//! - All work goes on one non-blocking stream; uploads go through a pinned
+//!   ring with async copies, so nothing waits for the GPU except reading
+//!   results back (the logits once per token). The first build drained the
+//!   GPU on every small upload, about 320 times per token.
+//! - The fused block ops (`squatchserve_core::fused`) are overridden with
+//!   kernels from `kernels/fused.cu`: MoE routing runs on the GPU, the
+//!   experts' gate/up/SwiGLU and down/combine/shared-expert are one kernel
+//!   each, the DeltaNet step is gemv + conv + one fused kernel + gemv, and
+//!   so on. For up to `SMALL_N` rows (decoding, MTP verify) every kernel is
+//!   batch-invariant: a row's result doesn't depend on how many rows run
+//!   together, so drafted and plain greedy decoding give the same bits.
 
 mod ffi;
 
 use ffi::*;
 use squatchserve_core::backend::*;
+use squatchserve_core::fused;
 use squatchserve_core::error::{Error, Result};
 use squatchserve_core::numerics::bf16_to_f32;
 use squatchserve_core::safetensors::StDtype;
@@ -49,6 +63,7 @@ struct Handles {
     dev: CUdevice,
     module: CUmodule,
     blas: cublasHandle_t,
+    stream: CUstream,
     funcs: HashMap<&'static str, CUfunction>,
 }
 // SAFETY: see above; every use goes through `CudaBackend::enter`, which holds
@@ -81,9 +96,11 @@ impl Pool {
         };
         if *c + bytes > POOL_LIMIT {
             drop(c);
-            // SAFETY: ptr came from cuMemAlloc in this context; make it current first.
+            // SAFETY: ptr came from cuMemAlloc in this context; make it current
+            // first, and let queued work that may still use it finish.
             unsafe {
                 cuCtxSetCurrent(self.ctx as CUcontext);
+                cuCtxSynchronize();
                 cuMemFree_v2(ptr);
             }
             return;
@@ -122,8 +139,10 @@ impl Drop for CudaBuf {
         match &self.pool {
             Some(p) => p.give(self.ptr, self.bytes),
             None => unsafe {
-                // SAFETY: owned allocation from this context
+                // SAFETY: owned allocation from this context; queued work that
+                // may still read it finishes first.
                 cuCtxSetCurrent(self.ctx as CUcontext);
+                cuCtxSynchronize();
                 cuMemFree_v2(self.ptr);
             },
         }
@@ -143,19 +162,90 @@ struct PackedExperts {
     block: [usize; 2],
 }
 
+/// Pinned host memory for uploads: each upload is copied here and sent with
+/// an async copy on the stream. When the ring wraps, the stream is drained
+/// first, so a region is never rewritten while its copy is still queued.
+struct Ring {
+    host: *mut u8,
+    size: usize,
+    pos: usize,
+}
+// SAFETY: the pinned buffer is only touched under the ring's mutex.
+unsafe impl Send for Ring {}
+
+const RING_BYTES: usize = 64 << 20;
+
 pub struct CudaBackend {
     h: Handles,
     pool: Arc<Pool>,
     lock: Mutex<()>,
+    ring: Mutex<Ring>,
+    /// Small constant tables uploaded once (rotary frequencies), by content.
+    consts: Mutex<HashMap<Vec<u32>, Arc<CudaBuf>>>,
     device_name: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Arg {
     P(u64),
     I(i32),
     F(f32),
     Z(u64),
+    /// A struct passed by value (its bytes, laid out as in kernels/fused.cu).
+    B(Vec<u8>),
+}
+
+/// Rows handled by the batch-invariant small-batch kernels.
+const SMALL_N: usize = 8;
+
+/// `GvSeg` / `GvArgs` of kernels/fused.cu.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GvSeg {
+    w: u64,
+    y: u64,
+    rows: i32,
+    ldy: i32,
+    epi: i32,
+    c: f32,
+}
+const GV_SEGS: usize = 6;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GvArgs {
+    seg: [GvSeg; GV_SEGS],
+    row_start: [i32; GV_SEGS + 1],
+    nseg: i32,
+    x: u64,
+    ldx: i32,
+    k: i32,
+    n: i32,
+    ksplit: i32,
+}
+const _: () = assert!(std::mem::size_of::<GvArgs>() == 248);
+
+/// gemv epilogues (kernels/fused.cu `gv_epilogue`).
+const EPI_NONE: i32 = 0;
+const EPI_HC_DOWN: i32 = 1;
+const EPI_HC_INJECT: i32 = 2;
+const EPI_SIGMOID: i32 = 3;
+
+/// One output block of a small-batch gemv: weight `[rows, K]` bf16 pointer,
+/// output pointer and its row stride, epilogue.
+struct Seg {
+    w: u64,
+    rows: usize,
+    y: u64,
+    ldy: usize,
+    epi: i32,
+    c: f32,
+}
+
+fn bf16_ptr(w: &LinearWeight) -> Option<&Tensor> {
+    match w {
+        LinearWeight::Bf16(t) => Some(t),
+        _ => None,
+    }
 }
 
 fn dsize(d: DType) -> usize {
@@ -166,11 +256,12 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 29] = [
+const FUNCS: [&str; 44] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
-    "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "embedding", "unary",
-    "binary", "swiglu",
+    "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
+    "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
+    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k",
 ];
 
 impl CudaBackend {
@@ -202,11 +293,32 @@ impl CudaBackend {
                 check(cuModuleGetFunction(&mut func, module, cname.as_ptr()), f)?;
                 funcs.insert(f, func);
             }
+            let mut stream = std::ptr::null_mut();
+            check(cuStreamCreate(&mut stream, CU_STREAM_NON_BLOCKING), "create stream")?;
             let mut blas = std::ptr::null_mut();
             check_blas(cublasCreate_v2(&mut blas), "create")?;
+            check_blas(cublasSetStream_v2(blas, stream), "set stream")?;
+            let mut host = std::ptr::null_mut();
+            check(cuMemHostAlloc(&mut host, RING_BYTES, 0), "pinned upload buffer")?;
             let pool = Arc::new(Pool { free: Mutex::new(HashMap::new()), cached: Mutex::new(0), ctx: ctx as usize });
-            Ok(CudaBackend { h: Handles { ctx, dev, module, blas, funcs }, pool, lock: Mutex::new(()), device_name })
+            Ok(CudaBackend {
+                h: Handles { ctx, dev, module, blas, stream, funcs },
+                pool,
+                lock: Mutex::new(()),
+                ring: Mutex::new(Ring { host: host as *mut u8, size: RING_BYTES, pos: 0 }),
+                consts: Mutex::new(HashMap::new()),
+                device_name,
+            })
         }
+    }
+
+    /// Start or stop the CUDA profiler's capture range (nsys
+    /// `--capture-range=cudaProfilerApi`), for the speed tools.
+    pub fn profiler(&self, on: bool) -> Result<()> {
+        let _g = self.enter()?;
+        self.sync_stream()?;
+        // SAFETY: plain driver calls; harmless without a profiler attached.
+        check(unsafe { if on { cuProfilerStart() } else { cuProfilerStop() } }, "profiler")
     }
 
     fn enter(&self) -> Result<MutexGuard<'_, ()>> {
@@ -252,9 +364,58 @@ impl CudaBackend {
     fn upload_bytes(&self, bytes: &[u8], pooled: bool) -> Result<CudaBuf> {
         let b = self.alloc_raw(bytes.len(), pooled)?;
         if !bytes.is_empty() {
-            // SAFETY: b has at least bytes.len() bytes; source slice is valid.
-            check(unsafe { cuMemcpyHtoD_v2(b.ptr, bytes.as_ptr() as *const c_void, bytes.len()) }, "copy to GPU")?;
+            self.h2d(b.ptr, bytes)?;
         }
+        Ok(b)
+    }
+
+    /// Copy host bytes to the device, in stream order. Small copies go
+    /// through the pinned ring asynchronously; big ones (weights) drain the
+    /// stream and copy directly.
+    fn h2d(&self, dst: u64, bytes: &[u8]) -> Result<()> {
+        let mut r = self.ring.lock().map_err(|_| Error::backend("CUDA upload ring lock poisoned"))?;
+        let len = bytes.len();
+        if len > r.size / 4 {
+            drop(r);
+            self.sync_stream()?;
+            // SAFETY: dst holds at least len bytes (callers allocate it); source is valid.
+            return check(unsafe { cuMemcpyHtoD_v2(dst, bytes.as_ptr() as *const c_void, len) }, "copy to GPU");
+        }
+        let mut off = r.pos.next_multiple_of(256);
+        if off + len > r.size {
+            self.sync_stream()?;
+            off = 0;
+        }
+        // SAFETY: off + len <= size; the region's previous copy has finished
+        // (regions are used once between wraps, and a wrap drains the stream).
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), r.host.add(off), len);
+            check(cuMemcpyHtoDAsync_v2(dst, r.host.add(off) as *const c_void, len, self.h.stream), "copy to GPU")?;
+        }
+        r.pos = off + len;
+        Ok(())
+    }
+
+    fn sync_stream(&self) -> Result<()> {
+        // SAFETY: the stream lives as long as the backend.
+        check(unsafe { cuStreamSynchronize(self.h.stream) }, "synchronize")
+    }
+
+    fn upload_i32_raw(&self, v: &[i32]) -> Result<CudaBuf> {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.upload_bytes(&bytes, true)
+    }
+
+    /// A small table uploaded once and kept (keyed by its exact contents).
+    fn const_f32(&self, v: &[f32]) -> Result<Arc<CudaBuf>> {
+        let key: Vec<u32> = v.iter().map(|x| x.to_bits()).collect();
+        let mut c = self.consts.lock().map_err(|_| Error::backend("CUDA constants lock poisoned"))?;
+        if let Some(b) = c.get(&key) {
+            return Ok(b.clone());
+        }
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let b = Arc::new(self.upload_bytes(&bytes, false)?);
+        c.insert(key, b.clone());
         Ok(b)
     }
 
@@ -269,24 +430,35 @@ impl CudaBackend {
     }
 
     fn launch(&self, name: &'static str, grid: (u32, u32), block: u32, args: &[Arg]) -> Result<()> {
+        self.launch3(name, (grid.0, grid.1, 1), block, args)
+    }
+
+    fn launch3(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[Arg]) -> Result<()> {
         let f = *self.h.funcs.get(name).ok_or_else(|| Error::backend(format!("no kernel {name}")))?;
         let mut vals: Vec<[u8; 8]> = args
             .iter()
             .map(|a| {
                 let mut b = [0u8; 8];
-                match *a {
+                match a {
                     Arg::P(p) | Arg::Z(p) => b.copy_from_slice(&p.to_ne_bytes()),
                     Arg::I(i) => b[..4].copy_from_slice(&i.to_ne_bytes()),
                     Arg::F(x) => b[..4].copy_from_slice(&x.to_ne_bytes()),
+                    Arg::B(_) => {}
                 }
                 b
             })
             .collect();
-        let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v.as_mut_ptr() as *mut c_void).collect();
+        let mut blobs: Vec<Vec<u8>> = args.iter().map(|a| if let Arg::B(b) = a { b.clone() } else { Vec::new() }).collect();
+        let mut ptrs: Vec<*mut c_void> = vals
+            .iter_mut()
+            .zip(blobs.iter_mut())
+            .zip(args)
+            .map(|((v, b), a)| if matches!(a, Arg::B(_)) { b.as_mut_ptr() as *mut c_void } else { v.as_mut_ptr() as *mut c_void })
+            .collect();
         // SAFETY: argument types match the kernel signature (see kernels.cu); every
         // pointer argument is a live device allocation held by the caller.
         check(
-            unsafe { cuLaunchKernel(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
+            unsafe { cuLaunchKernel(f, grid.0.max(1), grid.1.max(1), grid.2.max(1), block, 1, 1, 0, self.h.stream, ptrs.as_mut_ptr(), std::ptr::null_mut()) },
             name,
         )
     }
@@ -296,7 +468,20 @@ impl CudaBackend {
     }
 
     /// y[n, m] = x[n, k] · w[m, k]ᵀ, bf16 in/out, float32 accumulation.
+    ///
+    /// cuBLAS writes float32 and one kernel rounds to bf16: with a bf16
+    /// output cuBLAS's split-K algorithms (chosen for few rows and long
+    /// rows) add the partial sums in bf16, several roundings instead of the
+    /// contract's one (seen as errors up to 150% on near-zero outputs).
     fn gemm(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
+        let tmp = self.alloc_raw(n * m * 4, true)?;
+        self.gemm_f32(x, n, k, w, m, tmp.ptr)?;
+        let total = n * m;
+        self.launch("f32_to_bf16", Self::grid_for(total), 256, &[Arg::P(y), Arg::P(tmp.ptr), Arg::Z(total as u64)])
+    }
+
+    /// y[n, m] (float32) = x[n, k] · w[m, k]ᵀ, bf16 inputs.
+    fn gemm_f32(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
         let (alpha, beta) = (1.0f32, 0.0f32);
         // SAFETY: device pointers sized n*k, m*k and n*m bf16 by the callers.
         check_blas(
@@ -317,7 +502,7 @@ impl CudaBackend {
                     k as i32,
                     &beta as *const f32 as *const c_void,
                     y as *mut c_void,
-                    CUDA_R_16BF,
+                    CUDA_R_32F,
                     m as i32,
                     CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT,
@@ -347,6 +532,310 @@ impl CudaBackend {
                 self.gemm(x, n, k, tmp.ptr, m, y)
             }
         }
+    }
+
+    /// Batch-invariant matrix-vector products for up to SMALL_N rows of x
+    /// (`[n, ldx]` bf16, K columns used): every segment's rows in one launch.
+    /// K must be a multiple of 256.
+    fn gemv(&self, x: u64, ldx: usize, n: usize, k: usize, segs: &[Seg]) -> Result<()> {
+        if n == 0 || n > SMALL_N || k % 256 != 0 || segs.is_empty() || segs.len() > GV_SEGS {
+            return Err(Error::backend("gemv: unsupported shape"));
+        }
+        let mut a = GvArgs { x, ldx: ldx as i32, k: k as i32, n: n as i32, nseg: segs.len() as i32, ..Default::default() };
+        let mut total = 0usize;
+        for (i, sg) in segs.iter().enumerate() {
+            a.seg[i] = GvSeg { w: sg.w, y: sg.y, rows: sg.rows as i32, ldy: sg.ldy as i32, epi: sg.epi, c: sg.c };
+            a.row_start[i] = total as i32;
+            total += sg.rows;
+        }
+        for i in segs.len()..=GV_SEGS {
+            a.row_start[i] = total as i32;
+        }
+        // Warps per row: chosen from the shape only (never from n), so the
+        // sum order of a row is the same for every batch size.
+        let mut ks = 1usize;
+        while ks < 8 && total * ks < 3072 && (k / (ks * 2)) % 256 == 0 {
+            ks *= 2;
+        }
+        a.ksplit = ks as i32;
+        let rows_per_block = 8 / ks;
+        let blocks = total.div_ceil(rows_per_block);
+        let name = match n {
+            1 => "gemv_n1",
+            2 => "gemv_n2",
+            3 | 4 => "gemv_n4",
+            _ => "gemv_n8",
+        };
+        // SAFETY: GvArgs is repr(C) plain data (pointers and numbers).
+        let bytes = unsafe { std::slice::from_raw_parts(&a as *const GvArgs as *const u8, std::mem::size_of::<GvArgs>()) }.to_vec();
+        self.launch(name, (blocks as u32, 1), 256, &[Arg::B(bytes)])
+    }
+
+    /// conv_step kernel: causal depthwise conv over `n` rows of x (row stride
+    /// `ldx`), state updated in place, optional per-token state checkpoints.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_step(&self, out: u64, x: u64, ldx: usize, w: u64, state: u64, ckpt: u64, n: usize, c: usize, k: usize, dil: usize, silu: bool) -> Result<()> {
+        self.launch(
+            "conv_step",
+            (c.div_ceil(128) as u32, 1),
+            128,
+            &[Arg::P(out), Arg::P(x), Arg::I(ldx as i32), Arg::P(w), Arg::P(state), Arg::P(ckpt), Arg::I(n as i32), Arg::I(c as i32), Arg::I(k as i32), Arg::I(dil as i32), Arg::I(silu as i32)],
+        )
+    }
+
+    /// Split ("flash-decoding") attention plus the optional output gate.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_into(&self, out: u64, q: u64, gate: u64, kc: &Tensor, vc: &Tensor, queries: &[AttnQuery], heads: usize, kv_heads: usize, hd: usize, group_size: usize, scale: f32) -> Result<()> {
+        let n = queries.len();
+        if hd % 32 != 0 || hd > 512 || heads % kv_heads != 0 || heads / kv_heads > 32 {
+            return Err(Error::backend("attention: head size must be a multiple of 32 (at most 512), at most 32 query heads per key head"));
+        }
+        let pos: Vec<u32> = queries.iter().map(|q| q.pos as u32).collect();
+        if pos.iter().any(|&p| p as usize >= kc.rows()) {
+            return Err(Error::backend("attention: key outside the cache"));
+        }
+        let all_causal = queries.iter().all(|q| q.keys == KeySelection::Causal);
+        let mut lens: Vec<usize> = Vec::with_capacity(n);
+        let (kb, ob) = if all_causal {
+            lens.extend(pos.iter().map(|&p| p as usize + 1));
+            (None, None)
+        } else {
+            let mut keys: Vec<u32> = Vec::new();
+            let mut off: Vec<u32> = vec![0];
+            for qr in queries {
+                let ks = selected_keys(qr, group_size);
+                if ks.iter().any(|&p| p >= kc.rows()) {
+                    return Err(Error::backend("attention: key outside the cache"));
+                }
+                lens.push(ks.len());
+                keys.extend(ks.iter().map(|&p| p as u32));
+                off.push(keys.len() as u32);
+            }
+            (Some(self.upload_u32(&keys)?), Some(self.upload_u32(&off)?))
+        };
+        // keys per split: fixed for small batches (batch invariance), bigger for prompts
+        let chunk = if n <= SMALL_N { 64 } else { 512 };
+        let splits = lens.iter().map(|l| l.div_ceil(chunk)).max().unwrap_or(1).max(1);
+        let pb = self.upload_u32(&pos)?;
+        let part = self.alloc_raw(n * heads * splits * (hd + 2) * 4, true)?;
+        let (kp, op) = (kb.as_ref().map_or(0, |b| b.ptr), ob.as_ref().map_or(0, |b| b.ptr));
+        self.launch3(
+            "attn_split",
+            (kv_heads as u32, splits as u32, n as u32),
+            (32 * (heads / kv_heads)) as u32,
+            &[
+                Arg::P(part.ptr),
+                Arg::P(q),
+                Arg::P(self.ptr(kc)?),
+                Arg::P(self.ptr(vc)?),
+                Arg::P(kp),
+                Arg::P(op),
+                Arg::P(pb.ptr),
+                Arg::I(heads as i32),
+                Arg::I(kv_heads as i32),
+                Arg::I(hd as i32),
+                Arg::F(scale),
+                Arg::I(chunk as i32),
+                Arg::I(splits as i32),
+            ],
+        )?;
+        self.launch(
+            "attn_merge",
+            ((n * heads * 32).div_ceil(256) as u32, 1),
+            256,
+            &[Arg::P(out), Arg::P(part.ptr), Arg::P(gate), Arg::P(kp), Arg::P(op), Arg::P(pb.ptr), Arg::I(n as i32), Arg::I(heads as i32), Arg::I(hd as i32), Arg::I(chunk as i32), Arg::I(splits as i32)],
+        )
+    }
+
+    /// Routed experts for prompts: GPU routing, routes sorted by expert on
+    /// the GPU, two grouped tensor-core GEMMs (kernels/fused.cu), combine.
+    fn moe_grouped(&self, x: &Tensor, p: &fused::MoeParams, pe: &PackedExperts) -> Result<Tensor> {
+        let (n, d) = shape2(x);
+        let (ne, k, inter) = (p.router.out_features(), p.top_k, pe.inter);
+        let b = pe.block;
+        let r = n * k;
+        let logits = self.act(&[n, ne])?;
+        self.linear_into(self.ptr(x)?, n, p.router, self.ptr(&logits)?)?;
+        let eb = self.alloc_raw(r * 4, true)?;
+        let wb = self.alloc_raw(r * 4, true)?;
+        self.launch(
+            "moe_topk",
+            (n.div_ceil(8) as u32, 1),
+            256,
+            &[Arg::P(eb.ptr), Arg::P(wb.ptr), Arg::P(self.ptr(&logits)?), Arg::I(ne as i32), Arg::I(n as i32), Arg::I(ne as i32), Arg::I(k as i32), Arg::I(p.normalize as i32)],
+        )?;
+        const BM: usize = 32;
+        let max_tiles = r / BM + ne + 1;
+        let sorted = self.alloc_raw(r * 4, true)?;
+        let te = self.alloc_raw(max_tiles * 4, true)?;
+        let t0 = self.alloc_raw(max_tiles * 4, true)?;
+        let tr = self.alloc_raw(max_tiles * 4, true)?;
+        let nt = self.alloc_raw(4, true)?;
+        self.launch(
+            "moe_sort",
+            (1, 1),
+            1024,
+            &[Arg::P(sorted.ptr), Arg::P(te.ptr), Arg::P(t0.ptr), Arg::P(tr.ptr), Arg::P(nt.ptr), Arg::P(eb.ptr), Arg::I(r as i32), Arg::I(ne as i32)],
+        )?;
+        let a = self.alloc_raw(r * inter * 2, true)?;
+        self.launch(
+            "moe_gg_gateup",
+            ((inter / 64) as u32, max_tiles as u32),
+            128,
+            &[
+                Arg::P(a.ptr),
+                Arg::P(self.ptr(x)?),
+                Arg::I(d as i32),
+                Arg::P(sorted.ptr),
+                Arg::I(k as i32),
+                Arg::P(te.ptr),
+                Arg::P(t0.ptr),
+                Arg::P(tr.ptr),
+                Arg::P(nt.ptr),
+                Arg::P(pe.gate_w.ptr),
+                Arg::P(pe.gate_s.ptr),
+                Arg::P(pe.up_w.ptr),
+                Arg::P(pe.up_s.ptr),
+                Arg::I(inter as i32),
+                Arg::I(d as i32),
+                Arg::I(b[0] as i32),
+                Arg::I(b[1] as i32),
+            ],
+        )?;
+        let y = self.alloc_raw(r * d * 2, true)?;
+        self.launch(
+            "moe_gg_down",
+            ((d / 64) as u32, max_tiles as u32),
+            128,
+            &[
+                Arg::P(y.ptr),
+                Arg::P(a.ptr),
+                Arg::P(sorted.ptr),
+                Arg::P(te.ptr),
+                Arg::P(t0.ptr),
+                Arg::P(tr.ptr),
+                Arg::P(nt.ptr),
+                Arg::P(pe.down_w.ptr),
+                Arg::P(pe.down_s.ptr),
+                Arg::I(d as i32),
+                Arg::I(inter as i32),
+                Arg::I(b[0] as i32),
+                Arg::I(b[1] as i32),
+            ],
+        )?;
+        let out = self.act(&[n, d])?;
+        self.launch("moe_combine_k", Self::grid_for(n * d), 256, &[Arg::P(self.ptr(&out)?), Arg::P(y.ptr), Arg::P(wb.ptr), Arg::I(n as i32), Arg::I(d as i32), Arg::I(k as i32)])?;
+        Ok(out)
+    }
+
+    /// The fused DeltaNet, optionally keeping per-token checkpoints.
+    fn deltanet_impl(&self, x: &Tensor, p: &fused::DeltaNetParams, conv_state: &Tensor, rec: &Tensor, ck: Option<(&Tensor, &Tensor)>) -> Result<Tensor> {
+        let (n, d) = shape2(x);
+        let cdim = 2 * p.hk * p.dk + p.hv * p.dv;
+        let vd = p.hv * p.dv;
+        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(bf16_ptr);
+        let shapes_ok = p.dk == 128
+            && p.dv == 128
+            && p.hv % p.hk == 0
+            && p.conv.shape == [cdim, p.conv.shape[1]]
+            && conv_state.rows() == p.conv.shape[1] - 1
+            && rec.numel() == p.hv * p.dk * p.dv
+            && p.norm.numel() == p.dv;
+        if !shapes_ok {
+            return match ck {
+                None => fused::deltanet(self, x, p, conv_state, rec),
+                Some((cc, rc)) => fused::deltanet_ckpt(self, x, p, conv_state, rec, cc, rc),
+            };
+        }
+        let _g = self.enter()?;
+        let (ck_conv, ck_rec) = match ck {
+            Some((cc, rc)) => (self.ptr(cc)?, self.ptr(rc)?),
+            None => (0, 0),
+        };
+        let qkv = self.act(&[n, cdim])?;
+        let z = self.act(&[n, vd])?;
+        let b = self.act(&[n, p.hv])?;
+        let a = self.act(&[n, p.hv])?;
+        if n <= SMALL_N && d % 256 == 0 && ws.iter().all(Option::is_some) {
+            let segs = [
+                Seg { w: self.ptr(ws[0].unwrap())?, rows: cdim, y: self.ptr(&qkv)?, ldy: cdim, epi: EPI_NONE, c: 0.0 },
+                Seg { w: self.ptr(ws[1].unwrap())?, rows: vd, y: self.ptr(&z)?, ldy: vd, epi: EPI_NONE, c: 0.0 },
+                Seg { w: self.ptr(ws[2].unwrap())?, rows: p.hv, y: self.ptr(&b)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+                Seg { w: self.ptr(ws[3].unwrap())?, rows: p.hv, y: self.ptr(&a)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+            ];
+            self.gemv(self.ptr(x)?, d, n, d, &segs)?;
+        } else {
+            for (w, t) in [(p.in_qkv, &qkv), (p.in_z, &z), (p.in_b, &b), (p.in_a, &a)] {
+                self.linear_into(self.ptr(x)?, n, w, self.ptr(t)?)?;
+            }
+        }
+        let qc = self.act(&[n, cdim])?;
+        self.conv_step(self.ptr(&qc)?, self.ptr(&qkv)?, cdim, self.ptr(p.conv)?, self.ptr(conv_state)?, ck_conv, n, cdim, p.conv.shape[1], 1, true)?;
+        let o = self.act(&[n, vd])?;
+        self.launch(
+            "dn_fused_128",
+            (p.hv as u32, 1),
+            128,
+            &[
+                Arg::P(self.ptr(&o)?),
+                Arg::P(self.ptr(&qc)?),
+                Arg::I(cdim as i32),
+                Arg::P(self.ptr(&z)?),
+                Arg::I(vd as i32),
+                Arg::P(self.ptr(&a)?),
+                Arg::P(self.ptr(&b)?),
+                Arg::I(p.hv as i32),
+                Arg::P(self.ptr(p.a_log)?),
+                Arg::P(self.ptr(p.dt_bias)?),
+                Arg::P(self.ptr(p.norm)?),
+                Arg::P(self.ptr(rec)?),
+                Arg::P(ck_rec),
+                Arg::I(n as i32),
+                Arg::I(p.hk as i32),
+                Arg::I(p.hv as i32),
+                Arg::F(p.eps),
+            ],
+        )?;
+        let out = self.act(&[n, p.out.out_features()])?;
+        match bf16_ptr(p.out) {
+            Some(t) if n <= SMALL_N && vd % 256 == 0 => {
+                self.gemv(self.ptr(&o)?, vd, n, vd, &[Seg { w: self.ptr(t)?, rows: t.shape[0], y: self.ptr(&out)?, ldy: t.shape[0], epi: EPI_NONE, c: 0.0 }])?
+            }
+            _ => self.linear_into(self.ptr(&o)?, n, p.out, self.ptr(&out)?)?,
+        }
+        Ok(out)
+    }
+
+    /// Small-batch hyper-connection read (see fused::hc_read).
+    fn hc_read_small(&self, hs: &Tensor, p: &squatchserve_core::fused::HcParams, down: &Tensor, up: &Tensor, inject: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>)> {
+        let (n, c) = shape2(hs);
+        let (s, d) = (p.streams, p.dim);
+        let r = down.shape[0];
+        let normed = self.act(&[n, c])?;
+        self.launch(
+            "rms_norm",
+            ((n * s) as u32, 1),
+            256,
+            &[Arg::P(self.ptr(&normed)?), Arg::P(self.ptr(hs)?), Arg::P(self.ptr(p.norm)?), Arg::I(c as i32), Arg::I(d as i32), Arg::I(p.norm.numel() as i32), Arg::F(p.eps), Arg::I(1)],
+        )?;
+        let m = self.act(&[n, r])?;
+        let iw = match inject {
+            Some(_) => Some(self.act(&[n, s])?),
+            None => None,
+        };
+        let mut segs = vec![Seg { w: self.ptr(down)?, rows: r, y: self.ptr(&m)?, ldy: r, epi: EPI_HC_DOWN, c: 1.0 / s as f32 }];
+        if let (Some(inj), Some(iw)) = (inject, iw.as_ref()) {
+            segs.push(Seg { w: self.ptr(inj)?, rows: s, y: self.ptr(iw)?, ldy: s, epi: EPI_HC_INJECT, c: 1.0 / s as f32 });
+        }
+        self.gemv(self.ptr(&normed)?, c, n, c, &segs)?;
+        let x = self.act(&[n, d])?;
+        self.launch(
+            "hc_up_mix",
+            ((n * d * 32).div_ceil(256) as u32, 1),
+            256,
+            &[Arg::P(self.ptr(&x)?), Arg::P(self.ptr(&m)?), Arg::P(self.ptr(up)?), Arg::P(self.ptr(&normed)?), Arg::I(n as i32), Arg::I(d as i32), Arg::I(s as i32), Arg::I(r as i32)],
+        )?;
+        Ok((x, iw))
     }
 }
 
@@ -409,7 +898,8 @@ impl Backend for CudaBackend {
         let numel: usize = shape.iter().product();
         // caches are long-lived: not pooled
         let b = self.alloc_raw(numel * dsize(dtype), false)?;
-        check(unsafe { cuMemsetD8_v2(b.ptr, 0, b.bytes) }, "memset")?;
+        // SAFETY: b holds b.bytes bytes.
+        check(unsafe { cuMemsetD8Async(b.ptr, 0, b.bytes, self.h.stream) }, "memset")?;
         Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
     }
 
@@ -418,7 +908,8 @@ impl Backend for CudaBackend {
         let n = t.numel();
         let mut raw = vec![0u8; n * dsize(t.dtype)];
         if n > 0 {
-            // SAFETY: the tensor holds at least that many bytes.
+            self.sync_stream()?;
+            // SAFETY: the tensor holds at least that many bytes; the stream is drained.
             check(unsafe { cuMemcpyDtoH_v2(raw.as_mut_ptr() as *mut c_void, self.ptr(t)?, raw.len()) }, "copy from GPU")?;
         }
         Ok(match t.dtype {
@@ -438,7 +929,7 @@ impl Backend for CudaBackend {
             return Ok(());
         }
         check(
-            unsafe { cuMemcpyDtoD_v2(self.ptr(dst)? + (dst_row * rb) as u64, self.ptr(src)? + (src_row * rb) as u64, n * rb) },
+            unsafe { cuMemcpyDtoDAsync_v2(self.ptr(dst)? + (dst_row * rb) as u64, self.ptr(src)? + (src_row * rb) as u64, n * rb, self.h.stream) },
             "copy rows",
         )
     }
@@ -487,7 +978,7 @@ impl Backend for CudaBackend {
 
     fn synchronize(&self) -> Result<()> {
         let _g = self.enter()?;
-        check(unsafe { cuCtxSynchronize() }, "synchronize")
+        self.sync_stream()
     }
 
     fn embedding(&self, table: &Tensor, ids: &[u32]) -> Result<Tensor> {
@@ -509,7 +1000,12 @@ impl Backend for CudaBackend {
             return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
         }
         let out = self.act(&[n, w.out_features()])?;
-        self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?)?;
+        match bf16_ptr(w) {
+            Some(t) if n <= SMALL_N && k % 256 == 0 => {
+                self.gemv(self.ptr(x)?, k, n, k, &[Seg { w: self.ptr(t)?, rows: w.out_features(), y: self.ptr(&out)?, ldy: w.out_features(), epi: EPI_NONE, c: 0.0 }])?
+            }
+            _ => self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?)?,
+        }
         Ok(out)
     }
 
@@ -655,20 +1151,7 @@ impl Backend for CudaBackend {
             return Err(Error::backend("conv1d: shapes don't fit"));
         }
         let out = self.act(&[n, c])?;
-        self.launch(
-            "conv1d_causal",
-            Self::grid_for(n * c),
-            256,
-            &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(x)?), Arg::P(self.ptr(w)?), Arg::P(self.ptr(state)?), Arg::I(n as i32), Arg::I(c as i32), Arg::I(k as i32), Arg::I(dilation as i32), Arg::I(silu as i32)],
-        )?;
-        let next = self.alloc_raw(hist * c * 2, true)?;
-        self.launch(
-            "conv_state_next",
-            Self::grid_for(hist * c),
-            256,
-            &[Arg::P(next.ptr), Arg::P(self.ptr(x)?), Arg::P(self.ptr(state)?), Arg::I(n as i32), Arg::I(c as i32), Arg::I(hist as i32)],
-        )?;
-        check(unsafe { cuMemcpyDtoD_v2(self.ptr(state)?, next.ptr, hist * c * 2) }, "conv state")?;
+        self.conv_step(self.ptr(&out)?, self.ptr(x)?, c, self.ptr(w)?, self.ptr(state)?, 0, n, c, k, dilation, silu)?;
         Ok(out)
     }
 
@@ -713,7 +1196,7 @@ impl Backend for CudaBackend {
             return Err(Error::backend("rope: shapes don't fit"));
         }
         let pb = self.upload_u32(positions)?;
-        let fb = self.upload_f32(inv_freq)?;
+        let fb = self.const_f32(inv_freq)?;
         let out = self.act(&[n, c])?;
         self.launch(
             "rope",
@@ -749,39 +1232,11 @@ impl Backend for CudaBackend {
     ) -> Result<Tensor> {
         let _g = self.enter()?;
         let (n, qc) = shape2(q);
-        if qc != heads * head_dim || queries.len() != n || head_dim % 32 != 0 || head_dim > 512 {
-            return Err(Error::backend("attention: shapes don't fit (head size must be a multiple of 32, at most 512)"));
+        if qc != heads * head_dim || queries.len() != n {
+            return Err(Error::backend("attention: shapes don't fit"));
         }
-        let mut keys: Vec<u32> = Vec::new();
-        let mut off: Vec<u32> = vec![0];
-        for qr in queries {
-            let ks = selected_keys(qr, group_size);
-            if ks.iter().any(|&p| p >= k_cache.rows()) {
-                return Err(Error::backend("attention: key outside the cache"));
-            }
-            keys.extend(ks.iter().map(|&p| p as u32));
-            off.push(keys.len() as u32);
-        }
-        let kb = self.upload_u32(&keys)?;
-        let ob = self.upload_u32(&off)?;
         let out = self.act(&[n, qc])?;
-        self.launch(
-            "attention",
-            ((n * heads) as u32, 1),
-            256,
-            &[
-                Arg::P(self.ptr(&out)?),
-                Arg::P(self.ptr(q)?),
-                Arg::P(self.ptr(k_cache)?),
-                Arg::P(self.ptr(v_cache)?),
-                Arg::P(kb.ptr),
-                Arg::P(ob.ptr),
-                Arg::I(heads as i32),
-                Arg::I(kv_heads as i32),
-                Arg::I(head_dim as i32),
-                Arg::F(scale),
-            ],
-        )?;
+        self.attn_into(self.ptr(&out)?, self.ptr(q)?, 0, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)?;
         Ok(out)
     }
 
@@ -821,7 +1276,7 @@ impl Backend for CudaBackend {
         let inter = pe.inter;
         let out = self.act(&[n, d])?;
         if r == 0 {
-            check(unsafe { cuMemsetD8_v2(self.ptr(&out)?, 0, n * d * 2) }, "memset")?;
+            check(unsafe { cuMemsetD8Async(self.ptr(&out)?, 0, n * d * 2, self.h.stream) }, "memset")?;
             return Ok(out);
         }
         // per-token route lists in slot order
@@ -925,6 +1380,259 @@ impl Backend for CudaBackend {
             256,
             &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(k)?), Arg::P(self.ptr(q)?), Arg::P(self.ptr(value)?), Arg::I(streams as i32), Arg::I(d as i32)],
         )?;
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ fused block ops
+
+    fn hc_read(&self, hs: &Tensor, p: &fused::HcParams) -> Result<(Tensor, Option<Tensor>)> {
+        let n = hs.rows();
+        let (down, up) = (bf16_ptr(p.down), bf16_ptr(p.up));
+        let inject = p.inject.map(bf16_ptr);
+        let c = p.streams * p.dim;
+        let fits = n <= SMALL_N
+            && hs.cols() == c
+            && c % 256 == 0
+            && down.is_some_and(|t| t.shape[1] == c)
+            && up.is_some_and(|t| t.shape[1] % 256 == 0 && t.shape[0] == c)
+            && inject.is_none_or(|i| i.is_some());
+        if !fits {
+            return fused::hc_read(self, hs, p);
+        }
+        let _g = self.enter()?;
+        self.hc_read_small(hs, p, down.unwrap(), up.unwrap(), inject.flatten())
+    }
+
+    fn deltanet(&self, x: &Tensor, p: &fused::DeltaNetParams, conv_state: &Tensor, rec: &Tensor) -> Result<Tensor> {
+        self.deltanet_impl(x, p, conv_state, rec, None)
+    }
+
+    fn deltanet_ckpt(&self, x: &Tensor, p: &fused::DeltaNetParams, conv_state: &Tensor, rec: &Tensor, conv_ck: &Tensor, rec_ck: &Tensor) -> Result<Tensor> {
+        let (n, hist) = (x.rows(), conv_state.rows());
+        if n < 2 || conv_ck.shape != [(n - 1) * hist, conv_state.cols()] || rec_ck.dtype != DType::F32 || rec_ck.numel() != (n - 1) * rec.numel() || conv_ck.dtype != conv_state.dtype {
+            return fused::deltanet_ckpt(self, x, p, conv_state, rec, conv_ck, rec_ck);
+        }
+        self.deltanet_impl(x, p, conv_state, rec, Some((conv_ck, rec_ck)))
+    }
+
+    fn argmax_rows(&self, x: &Tensor) -> Result<Vec<u32>> {
+        let (n, c) = shape2(x);
+        if x.dtype != DType::BF16 {
+            let v = self.to_host_f32(x)?;
+            return Ok((0..n).map(|r| squatchserve_core::sampling::argmax(&v[r * c..(r + 1) * c])).collect());
+        }
+        let _g = self.enter()?;
+        let out = self.alloc_raw(n * 4, true)?;
+        self.launch("argmax_rows", (n as u32, 1), 1024, &[Arg::P(out.ptr), Arg::P(self.ptr(x)?), Arg::I(n as i32), Arg::I(c as i32)])?;
+        let mut v = vec![0i32; n];
+        self.sync_stream()?;
+        // SAFETY: `out` holds n i32 written by the kernel above; the stream is drained.
+        check(unsafe { cuMemcpyDtoH_v2(v.as_mut_ptr() as *mut std::ffi::c_void, out.ptr, n * 4) }, "argmax copy")?;
+        Ok(v.into_iter().map(|i| i as u32).collect())
+    }
+
+    fn moe(&self, x: &Tensor, p: &fused::MoeParams) -> Result<Tensor> {
+        let (n, d) = shape2(x);
+        let pe = p.experts.packed.as_ref().and_then(|q| q.downcast_ref::<PackedExperts>());
+        let ne = p.router.out_features();
+        let k = p.top_k;
+        let shared = [p.router, p.sh_gate, p.sh_up, p.sh_gate_w, p.sh_down].map(bf16_ptr);
+        let small_ok = n <= SMALL_N
+            && d % 512 == 0
+            && ne <= 1024
+            && (1..=32).contains(&k)
+            && shared.iter().all(Option::is_some)
+            && pe.is_some_and(|pe| pe.hidden == d && pe.inter % 512 == 0 && pe.block[1] % 16 == 0 && pe.inter == p.sh_gate.out_features())
+            && p.experts.experts.len() == ne;
+        if !small_ok {
+            let grouped_ok = n > SMALL_N
+                && ne <= 1024
+                && (1..=32).contains(&k)
+                && bf16_ptr(p.router).is_some()
+                && p.experts.experts.len() == ne
+                && pe.is_some_and(|pe| pe.hidden == d && pe.inter % 64 == 0 && d % 64 == 0 && pe.block[1] % 16 == 0);
+            if grouped_ok {
+                let routed = {
+                    let _g = self.enter()?;
+                    self.moe_grouped(x, p, pe.unwrap())?
+                };
+                return fused::moe_shared_add(self, x, p, &routed);
+            }
+            return fused::moe(self, x, p);
+        }
+        let pe = pe.unwrap();
+        let _g = self.enter()?;
+        let si = p.sh_gate.out_features();
+        let logits = self.act(&[n, ne])?;
+        let gsh = self.act(&[n, si])?;
+        let ush = self.act(&[n, si])?;
+        let sg = self.act(&[n, 1])?;
+        let segs = [
+            Seg { w: self.ptr(shared[0].unwrap())?, rows: ne, y: self.ptr(&logits)?, ldy: ne, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(shared[1].unwrap())?, rows: si, y: self.ptr(&gsh)?, ldy: si, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(shared[2].unwrap())?, rows: si, y: self.ptr(&ush)?, ldy: si, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(shared[3].unwrap())?, rows: 1, y: self.ptr(&sg)?, ldy: 1, epi: EPI_SIGMOID, c: 0.0 },
+        ];
+        self.gemv(self.ptr(x)?, d, n, d, &segs)?;
+        let eb = self.alloc_raw(n * k * 4, true)?;
+        let wb = self.alloc_raw(n * k * 4, true)?;
+        self.launch(
+            "moe_topk",
+            (n.div_ceil(8) as u32, 1),
+            256,
+            &[Arg::P(eb.ptr), Arg::P(wb.ptr), Arg::P(self.ptr(&logits)?), Arg::I(ne as i32), Arg::I(n as i32), Arg::I(ne as i32), Arg::I(k as i32), Arg::I(p.normalize as i32)],
+        )?;
+        let inter = pe.inter;
+        let a = self.alloc_raw(n * k * inter * 2, true)?;
+        let b = pe.block;
+        self.launch(
+            "moe_gateup_fp8",
+            (inter.div_ceil(8) as u32, (n * k) as u32),
+            256,
+            &[
+                Arg::P(a.ptr),
+                Arg::P(self.ptr(x)?),
+                Arg::I(d as i32),
+                Arg::P(eb.ptr),
+                Arg::I(k as i32),
+                Arg::P(pe.gate_w.ptr),
+                Arg::P(pe.gate_s.ptr),
+                Arg::P(pe.up_w.ptr),
+                Arg::P(pe.up_s.ptr),
+                Arg::I(inter as i32),
+                Arg::I(d as i32),
+                Arg::I(b[0] as i32),
+                Arg::I(b[1] as i32),
+            ],
+        )?;
+        let y = self.act(&[n, d])?;
+        self.launch(
+            "moe_down_fp8",
+            ((n * d * 32).div_ceil(256) as u32, 1),
+            256,
+            &[
+                Arg::P(self.ptr(&y)?),
+                Arg::P(a.ptr),
+                Arg::P(eb.ptr),
+                Arg::P(wb.ptr),
+                Arg::I(k as i32),
+                Arg::P(pe.down_w.ptr),
+                Arg::P(pe.down_s.ptr),
+                Arg::I(d as i32),
+                Arg::I(inter as i32),
+                Arg::I(b[0] as i32),
+                Arg::I(b[1] as i32),
+                Arg::P(self.ptr(shared[4].unwrap())?),
+                Arg::P(self.ptr(&gsh)?),
+                Arg::P(self.ptr(&ush)?),
+                Arg::I(si as i32),
+                Arg::P(self.ptr(&sg)?),
+                Arg::I(1),
+                Arg::I(n as i32),
+            ],
+        )?;
+        Ok(y)
+    }
+
+    fn attn_project(&self, x: &Tensor, p: &fused::AttnParams, positions: &[u32], p0: usize, kc: &Tensor, vc: &Tensor, idx_raw: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        let (n, d) = shape2(x);
+        let (h, hkv, hd, hi, di) = (p.heads, p.kv_heads, p.head_dim, p.idx_heads, p.idx_dim);
+        let fits = positions.len() == n
+            && hd <= 512
+            && di <= 512
+            && p.rot_dim <= hd.min(di)
+            && p.inv_freq.len() * 2 == p.rot_dim
+            && p.q.out_features() == 2 * h * hd
+            && p.k.out_features() == hkv * hd
+            && p.v.out_features() == hkv * hd
+            && p.idx_qk.out_features() == (hi + 1) * di
+            && kc.cols() == hkv * hd
+            && vc.cols() == hkv * hd
+            && idx_raw.cols() == di
+            && p0 + n <= kc.rows().min(vc.rows()).min(idx_raw.rows());
+        if !fits {
+            return fused::attn_project(self, x, p, positions, p0, kc, vc, idx_raw);
+        }
+        let _g = self.enter()?;
+        let qg = self.act(&[n, 2 * h * hd])?;
+        let kraw = self.act(&[n, hkv * hd])?;
+        let qk = self.act(&[n, (hi + 1) * di])?;
+        let vdst = self.ptr(vc)? + (p0 * hkv * hd * 2) as u64;
+        let ws = [p.q, p.k, p.v, p.idx_qk].map(bf16_ptr);
+        if n <= SMALL_N && d % 256 == 0 && ws.iter().all(Option::is_some) {
+            let segs = [
+                Seg { w: self.ptr(ws[0].unwrap())?, rows: 2 * h * hd, y: self.ptr(&qg)?, ldy: 2 * h * hd, epi: EPI_NONE, c: 0.0 },
+                Seg { w: self.ptr(ws[1].unwrap())?, rows: hkv * hd, y: self.ptr(&kraw)?, ldy: hkv * hd, epi: EPI_NONE, c: 0.0 },
+                Seg { w: self.ptr(ws[2].unwrap())?, rows: hkv * hd, y: vdst, ldy: hkv * hd, epi: EPI_NONE, c: 0.0 },
+                Seg { w: self.ptr(ws[3].unwrap())?, rows: (hi + 1) * di, y: self.ptr(&qk)?, ldy: (hi + 1) * di, epi: EPI_NONE, c: 0.0 },
+            ];
+            self.gemv(self.ptr(x)?, d, n, d, &segs)?;
+        } else {
+            self.linear_into(self.ptr(x)?, n, p.q, self.ptr(&qg)?)?;
+            self.linear_into(self.ptr(x)?, n, p.k, self.ptr(&kraw)?)?;
+            self.linear_into(self.ptr(x)?, n, p.v, vdst)?;
+            self.linear_into(self.ptr(x)?, n, p.idx_qk, self.ptr(&qk)?)?;
+        }
+        let q = self.act(&[n, h * hd])?;
+        let gate = self.act(&[n, h * hd])?;
+        let iq = self.act(&[n, hi * di])?;
+        let pb = self.upload_u32(positions)?;
+        let fb = self.const_f32(p.inv_freq)?;
+        self.launch(
+            "attn_prep",
+            ((n * (h + hkv + hi + 1)) as u32, 1),
+            128,
+            &[
+                Arg::P(self.ptr(&q)?),
+                Arg::P(self.ptr(&gate)?),
+                Arg::P(self.ptr(&iq)?),
+                Arg::P(self.ptr(&qg)?),
+                Arg::I((2 * h * hd) as i32),
+                Arg::P(self.ptr(&kraw)?),
+                Arg::I((hkv * hd) as i32),
+                Arg::P(self.ptr(&qk)?),
+                Arg::I(((hi + 1) * di) as i32),
+                Arg::P(self.ptr(kc)?),
+                Arg::P(self.ptr(idx_raw)?),
+                Arg::P(self.ptr(p.q_norm)?),
+                Arg::P(self.ptr(p.k_norm)?),
+                Arg::P(self.ptr(p.idx_q_norm)?),
+                Arg::P(pb.ptr),
+                Arg::P(fb.ptr),
+                Arg::I(p0 as i32),
+                Arg::I(h as i32),
+                Arg::I(hkv as i32),
+                Arg::I(hd as i32),
+                Arg::I(hi as i32),
+                Arg::I(di as i32),
+                Arg::I(p.rot_dim as i32),
+                Arg::F(p.eps),
+            ],
+        )?;
+        Ok((q, gate, iq))
+    }
+
+    fn attention_gated(
+        &self,
+        q: &Tensor,
+        gate: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        queries: &[AttnQuery],
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        let _g = self.enter()?;
+        check_same_shape(q, gate, "attention_gated")?;
+        let (n, qc) = shape2(q);
+        if qc != heads * head_dim || queries.len() != n {
+            return Err(Error::backend("attention: shapes don't fit"));
+        }
+        let out = self.act(&[n, qc])?;
+        self.attn_into(self.ptr(&out)?, self.ptr(q)?, self.ptr(gate)?, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)?;
         Ok(out)
     }
 }

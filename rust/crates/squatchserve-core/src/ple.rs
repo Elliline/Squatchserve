@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::numerics::{bf16_to_f32, f32_to_bf16_bits, fp8_e4m3_to_f32};
 use crate::safetensors::{Checkpoint, StDtype, TensorView};
 
+#[derive(Clone)]
 pub struct NgramTable {
     pub ngram_size: usize,
     pub heads_per_ngram: usize,
@@ -196,8 +197,25 @@ impl NgramTable {
 
     /// The bf16 embedding `[n, heads*head_dim]` for the given row ids, as bf16
     /// bits: each value is `rb(fp8 · scale)`, like the reference's FP8 lookup.
+    /// Start reading the whole table into the page cache in the background
+    /// (the pages stay ordinary, reclaimable cache). Without this every new
+    /// n-gram is a page fault from disk while decoding: 16 of them per token
+    /// took 0.8 ms on Sparky.
+    pub fn prefetch_all(&self) {
+        for v in &self.shards {
+            v.will_need(0, v.bytes().len());
+        }
+    }
+
     pub fn gather(&self, rows: &[u64]) -> Result<Vec<u16>> {
         let mut out = Vec::with_capacity(rows.len() * self.head_dim);
+        // start every row's read first, so cold rows load in parallel
+        for &r in rows {
+            let (shard, row) = ((r / self.rows_per_shard as u64) as usize, (r % self.rows_per_shard as u64) as usize);
+            if let Some(v) = self.shards.get(shard) {
+                v.will_need(row * self.head_dim, self.head_dim);
+            }
+        }
         for &r in rows {
             let shard = (r / self.rows_per_shard as u64) as usize;
             let row = (r % self.rows_per_shard as u64) as usize;

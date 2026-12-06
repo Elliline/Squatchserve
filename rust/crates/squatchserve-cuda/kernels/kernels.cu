@@ -129,6 +129,10 @@ __global__ void tile_cols(bf16* out, const bf16* x, int n, int d, int times) {
     }
 }
 
+__global__ void f32_to_bf16(bf16* out, const float* x, size_t n) {
+    for (size_t k = blockIdx.x * (size_t)blockDim.x + threadIdx.x; k < n; k += (size_t)gridDim.x * blockDim.x) out[k] = f2b(x[k]);
+}
+
 __global__ void bf16_to_f32(float* out, const bf16* x, size_t n) {
     for (size_t k = blockIdx.x * (size_t)blockDim.x + threadIdx.x; k < n; k += (size_t)gridDim.x * blockDim.x) out[k] = b2f(x[k]);
 }
@@ -448,3 +452,5 @@ __global__ void ple_gate(bf16* out, const bf16* k, const bf16* q, const bf16* va
 }
 
 }  // extern "C"
+
+#include "fused.cu"
