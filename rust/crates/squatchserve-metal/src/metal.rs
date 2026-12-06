@@ -532,7 +532,9 @@ impl MetalBackend {
     }
 
     /// y[n, out] = x[n, in] · Wᵀ into `y` (a tensor of shape [n, out]).
-    fn linear_into(&self, r: &mut Rec, x: &Tensor, w: &LinearWeight, y: &Tensor) -> Result<()> {
+    /// `y = x·wᵀ`, then `ops` (as `unary` does them) when the matrix-vector
+    /// kernels run; returns whether the ops were applied.
+    fn linear_into(&self, r: &mut Rec, x: &Tensor, w: &LinearWeight, y: &Tensor, ops: &[Unary]) -> Result<bool> {
         let (n, k) = (x.rows(), x.cols());
         let m = w.out_features();
         let (ni, mi, ki) = (i32_of(n, "rows")?, i32_of(m, "outputs")?, i32_of(k, "inputs")?);
@@ -549,19 +551,34 @@ impl MetalBackend {
         // I[15]: the tile kernels may read 8 inputs at a time
         let v8 = vec_ok as i32;
         let threads = if small { 256 } else { 128 };
+        // I[10..15), F: ops after the product (matrix-vector kernels only)
+        let fused = small && !ops.is_empty() && ops.len() <= 4;
+        let mut epi = [0i32; 5];
+        let mut fl = [0f32; 4];
+        if fused {
+            epi[0] = ops.len() as i32;
+            for (i, op) in ops.iter().enumerate() {
+                (epi[1 + i], fl[i]) = match *op {
+                    Unary::Silu => (0, 0.0),
+                    Unary::Sigmoid => (1, 0.0),
+                    Unary::Scale(c) => (2, c),
+                };
+            }
+        }
+        let [e0, e1, e2, e3, e4] = epi;
         match w {
             LinearWeight::Bf16(t) => {
                 if t.dtype != DType::BF16 {
                     return Err(Error::backend("linear: bf16 weight has the wrong dtype"));
                 }
-                self.dispatch(r, if small { "gemv_bf16" } else { "gemm_bf16" }, &[B::T(y), B::T(x), B::T(t)], &[ni, mi, ki, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v8], &[], grid, threads, &[])
+                self.dispatch(r, if small { "gemv_bf16" } else { "gemm_bf16" }, &[B::T(y), B::T(x), B::T(t)], &[ni, mi, ki, 0, 0, 0, 0, 0, 0, 0, e0, e1, e2, e3, e4, v8], &fl, grid, threads, &[])?
             }
             LinearWeight::Fp8Block { w: wt, scale, block } => {
                 if wt.dtype != DType::U8 || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || block[0] == 0 || block[1] == 0 {
                     return Err(Error::backend("linear: FP8 weight or scales have the wrong shape"));
                 }
                 let (b0, b1) = (i32_of(block[0], "block")?, i32_of(block[1], "block")?);
-                self.dispatch(r, if small { "gemv_fp8" } else { "gemm_fp8" }, &[B::T(y), B::T(x), B::T(wt), B::T(scale)], &[ni, mi, ki, b0, b1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v8], &[], grid, threads, &[])
+                self.dispatch(r, if small { "gemv_fp8" } else { "gemm_fp8" }, &[B::T(y), B::T(x), B::T(wt), B::T(scale)], &[ni, mi, ki, b0, b1, 0, 0, 0, 0, 0, e0, e1, e2, e3, e4, v8], &fl, grid, threads, &[])?
             }
             LinearWeight::Affine { w: wt, scales, biases, bits, group, .. } => {
                 check_affine(wt, scales, biases, *bits, *group, m, k)?;
@@ -571,9 +588,10 @@ impl MetalBackend {
                 }
                 let (bi, gi) = (i32_of(*bits, "bits")?, i32_of(*group, "group")?);
                 let name = if small { "gemv_affine" } else { "gemm_affine" };
-                self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v8], &[], grid, threads, &[])
+                self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, e0, e1, e2, e3, e4, v8], &fl, grid, threads, &[])?
             }
         }
+        Ok(fused)
     }
 
     fn check_bf16(&self, ts: &[&Tensor], what: &str) -> Result<()> {
@@ -813,8 +831,36 @@ impl Backend for MetalBackend {
         }
         let out = self.act(&[n, m])?;
         let mut r = self.lock()?;
-        self.linear_into(&mut r, x, w, &out)?;
+        self.linear_into(&mut r, x, w, &out, &[])?;
         Ok(out)
+    }
+
+    fn linear_unary(&self, x: &Tensor, w: &LinearWeight, ops: &[Unary]) -> Result<Tensor> {
+        self.check_bf16(&[x], "linear")?;
+        let (n, k) = shape2(x);
+        if k != w.in_features() {
+            return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
+        }
+        let m = w.out_features();
+        match w {
+            LinearWeight::Bf16(t) | LinearWeight::Fp8Block { w: t, .. } if t.numel() != m * k => {
+                return Err(Error::backend("linear: weight size doesn't match its shape"));
+            }
+            _ => {}
+        }
+        let out = self.act(&[n, m])?;
+        let fused = {
+            let mut r = self.lock()?;
+            self.linear_into(&mut r, x, w, &out, ops)?
+        };
+        if fused {
+            return Ok(out);
+        }
+        let mut y = out;
+        for &op in ops {
+            y = self.unary(&y, op)?;
+        }
+        Ok(y)
     }
 
     fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> {

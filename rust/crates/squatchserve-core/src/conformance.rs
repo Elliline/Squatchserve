@@ -149,6 +149,11 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         c.compare(&format!("linear bf16 {rows}x{k}->{m}"), c.a.linear(&xa, &LinearWeight::Bf16(wa)), c.b.linear(&xb, &LinearWeight::Bf16(wb)), true);
         let (fa, fb) = c.fp8(m, k, [128, 128])?;
         c.compare(&format!("linear fp8 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
+        // a linear with elementwise ops after it (as the hyper-connections use)
+        let ops = [Unary::Scale(0.25), Unary::Sigmoid, Unary::Scale(2.0)];
+        c.compare(&format!("linear_unary fp8 {rows}x{k}->{m}"), c.a.linear_unary(&xa, &fa, &ops), c.b.linear_unary(&xb, &fb, &ops), true);
+        let ops = [Unary::Scale(0.25), Unary::Silu];
+        c.compare(&format!("linear_unary fp8 silu {rows}x{k}->{m}"), c.a.linear_unary(&xa, &fa, &ops), c.b.linear_unary(&xb, &fb, &ops), true);
     }
 
     // norms
@@ -290,6 +295,8 @@ pub fn run_affine(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> R
         let (xa, xb) = c.bf(&[rows, k], 1.0)?;
         let (wa, wb) = c.affine(m, k, bits, 64)?;
         c.compare(&format!("linear affine{bits} {rows}x{k}->{m}"), c.a.linear(&xa, &wa), c.b.linear(&xb, &wb), true);
+        let ops = [Unary::Sigmoid];
+        c.compare(&format!("linear_unary affine{bits} {rows}x{k}->{m}"), c.a.linear_unary(&xa, &wa, &ops), c.b.linear_unary(&xb, &wb, &ops), true);
     }
     // experts: gate/up 4-bit, down 5-bit (as in Unsloth's files), few and many routes
     let (inter, hid) = (128usize, 256usize);

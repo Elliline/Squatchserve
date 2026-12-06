@@ -927,19 +927,11 @@ impl Model {
         let c = &self.cfg;
         let s = c.hc_count as f32;
         let normed = be.rms_norm(hs, &w.norm, c.hidden_size, c.rms_norm_eps, true)?;
-        let m = be.linear(&normed, &w.down)?;
-        let m = be.unary(&m, Unary::Scale(1.0 / s))?;
-        let m = be.unary(&m, Unary::Silu)?;
-        let u = be.linear(&m, &w.up)?;
-        let u = be.unary(&u, Unary::Sigmoid)?;
+        let m = be.linear_unary(&normed, &w.down, &[Unary::Scale(1.0 / s), Unary::Silu])?;
+        let u = be.linear_unary(&m, &w.up, &[Unary::Sigmoid])?;
         let x = be.hc_mix(&normed, &u, c.hc_count)?;
         let iw = match &w.inject {
-            Some(inj) => {
-                let iw = be.linear(&normed, inj)?;
-                let iw = be.unary(&iw, Unary::Scale(1.0 / s))?;
-                let iw = be.unary(&iw, Unary::Sigmoid)?;
-                Some(be.unary(&iw, Unary::Scale(2.0))?)
-            }
+            Some(inj) => Some(be.linear_unary(&normed, inj, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?),
             None => None,
         };
         Ok((x, iw))
@@ -1069,7 +1061,7 @@ impl Model {
             tm.moe_experts += t.elapsed().as_secs_f64();
         }
         let t = Instant::now();
-        let sg = be.unary(&be.linear(x, &w.sh_gate_w)?, Unary::Sigmoid)?;
+        let sg = be.linear_unary(x, &w.sh_gate_w, &[Unary::Sigmoid])?;
         let sh = be.swiglu(&be.linear(x, &w.sh_gate)?, &be.linear(x, &w.sh_up)?)?;
         let sh = be.linear(&sh, &w.sh_down)?;
         self.dump(&format!("layer{li}.moe.shared"), &sh);

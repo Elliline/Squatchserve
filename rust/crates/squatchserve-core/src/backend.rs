@@ -308,6 +308,16 @@ pub trait Backend: Send + Sync {
     /// `rb(op(x))` elementwise.
     fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor>;
 
+    /// `linear` followed by `unary` with each of `ops` in turn (same results;
+    /// a backend may do it in one step).
+    fn linear_unary(&self, x: &Tensor, w: &LinearWeight, ops: &[Unary]) -> Result<Tensor> {
+        let mut y = self.linear(x, w)?;
+        for &op in ops {
+            y = self.unary(&y, op)?;
+        }
+        Ok(y)
+    }
+
     /// `rb(a op b)` elementwise, with b broadcast per `bc`.
     fn binary(&self, a: &Tensor, b: &Tensor, op: Binary, bc: Broadcast) -> Result<Tensor>;
 

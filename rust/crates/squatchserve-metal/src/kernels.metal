@@ -124,17 +124,19 @@ struct WAffine {
             gi = uc / uint(gs);
         }
         uint g = uint(o) * gpr + gi;
+        // scale·q is exact in float32 (8-bit scale mantissa, q < 256), so
+        // fma(scale, q, bias) rounds once exactly as scale·q + bias does
         float sv = b2f(s[g]), bv = b2f(bz[g]);
         if (bits == 4) {
             // 8 values = one aligned word (c % 8 == 0, k % 8 == 0)
             uint a = w[word];
-            for (int i = 0; i < 8; i++) v[i] = rb_normal(sv * float((a >> (4 * i)) & 15u) + bv);
+            for (int i = 0; i < 8; i++) v[i] = rb_normal(fma(sv, float((a >> (4 * i)) & 15u), bv));
             return;
         }
         if (bits == 8) {
             uint a = w[word], b = w[word + 1];
-            for (int i = 0; i < 4; i++) v[i] = rb_normal(sv * float((a >> (8 * i)) & 255u) + bv);
-            for (int i = 0; i < 4; i++) v[4 + i] = rb_normal(sv * float((b >> (8 * i)) & 255u) + bv);
+            for (int i = 0; i < 4; i++) v[i] = rb_normal(fma(sv, float((a >> (8 * i)) & 255u), bv));
+            for (int i = 0; i < 4; i++) v[4 + i] = rb_normal(fma(sv, float((b >> (8 * i)) & 255u), bv));
             return;
         }
         // other widths: 8 values may straddle two words
@@ -145,7 +147,7 @@ struct WAffine {
         for (int i = 0; i < 8; i++) {
             uint b = sh + uint(i * bits);
             uint q = b >= 32 ? (hi >> (b - 32)) : (b == 0 ? lo : ((lo >> b) | (hi << (32 - b))));
-            v[i] = rb_normal(sv * float(q & mask) + bv);
+            v[i] = rb_normal(fma(sv, float(q & mask), bv));
         }
     }
 };
@@ -347,50 +349,78 @@ kernel void gemm_affine(device ushort* y [[buffer(0)]], device const ushort* x [
 
 // One simdgroup per output row, up to 8 input rows at once (decoding).
 #define GV_MAXN 8
-// Each lane takes 8 consecutive inputs per step (k % 8 == 0).
+// Elementwise ops after a linear, each rounded as the unary kernel rounds:
+// codes 0 silu, 1 sigmoid, 2 scale by sc[i].
+inline float unary_chain(float v, int nops, constant int* ops, constant float* sc) {
+    v = rb(v);
+    for (int i = 0; i < nops; i++) {
+        int op = ops[i];
+        v = rb(op == 0 ? silu_f(v) : (op == 1 ? sigmoid_f(v) : v * sc[i]));
+    }
+    return v;
+}
+
+// Each lane takes 8 consecutive inputs per step (k % 8 == 0). `nops` ops of
+// `unary_chain` are applied to each output.
 template <typename WL>
-inline void gemv_row(WL wl, device const ushort* x, int x_stride, int n, int k, device ushort* y, int y_stride, int row, uint lane) {
+inline void gemv_row(WL wl, device const ushort* x, int x_stride, int n, int k, device ushort* y, int y_stride, int row, uint lane,
+                     int nops = 0, constant int* ops = nullptr, constant float* sc = nullptr) {
     float acc[GV_MAXN];
     for (int t = 0; t < GV_MAXN; t++) acc[t] = 0.0f;
-    float wv[8];
-    for (int c = lane * 8; c < k; c += 256) {
-        wl.load8(row, c, wv);
+    float wv[4][8];
+    int c = lane * 8;
+    // four steps at a time: their weight loads are all in flight together
+    for (; c + 768 < k; c += 1024) {
+        for (int j = 0; j < 4; j++) wl.load8(row, c + 256 * j, wv[j]);
+        for (int t = 0; t < n; t++) {
+            float a = 0.0f;
+            for (int j = 0; j < 4; j++) {
+                device const ushort* xr = x + (ulong)t * x_stride + c + 256 * j;
+                for (int i = 0; i < 8; i++) a += b2f(xr[i]) * wv[j][i];
+            }
+            acc[t] += a;
+        }
+    }
+    for (; c < k; c += 256) {
+        wl.load8(row, c, wv[0]);
         for (int t = 0; t < n; t++) {
             device const ushort* xr = x + (ulong)t * x_stride + c;
             float a = 0.0f;
-            for (int i = 0; i < 8; i++) a += b2f(xr[i]) * wv[i];
+            for (int i = 0; i < 8; i++) a += b2f(xr[i]) * wv[0][i];
             acc[t] += a;
         }
     }
     for (int t = 0; t < n; t++) {
         float v = simd_sum(acc[t]);
+        if (nops > 0) v = unary_chain(v, nops, ops, sc);
         if (lane == 0) y[(ulong)t * y_stride + row] = f2b(v);
     }
 }
 
-// I: n, m, k
+// I: n, m, k, (format), ..., I[10] = number of ops after the product (<= 4),
+// I[11..15) their codes, F[0..4) their scales.
 // Grid (ceil(m/8), ceil(n/8)): 8 output rows per threadgroup, 8 tokens per grid row.
 #define GEMV_ARGS uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 #define GEMV_SETUP int n = I[0], m = I[1], k = I[2]; int row = tg.x * 8 + sg; if (row >= m) return; \
     int t0 = tg.y * GV_MAXN; int nn = min(GV_MAXN, n - t0); device const ushort* xs = x + (ulong)t0 * k; device ushort* ys = y + (ulong)t0 * m;
-kernel void gemv_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP, GEMV_ARGS) {
+kernel void gemv_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP, FP, GEMV_ARGS) {
     GEMV_SETUP
     WBf16 wl = {w, k};
-    gemv_row(wl, xs, k, nn, k, ys, m, row, lane);
+    gemv_row(wl, xs, k, nn, k, ys, m, row, lane, I[10], I + 11, F);
 }
 
 kernel void gemv_fp8(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uchar* w [[buffer(2)]],
-                     device const float* s [[buffer(3)]], IP, GEMV_ARGS) {
+                     device const float* s [[buffer(3)]], IP, FP, GEMV_ARGS) {
     GEMV_SETUP
     WFp8 wl = {w, s, k, I[3], I[4], (k + I[4] - 1) / I[4]};
-    gemv_row(wl, xs, k, nn, k, ys, m, row, lane);
+    gemv_row(wl, xs, k, nn, k, ys, m, row, lane, I[10], I + 11, F);
 }
 
 kernel void gemv_affine(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* w [[buffer(2)]],
-                        device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP, GEMV_ARGS) {
+                        device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP, FP, GEMV_ARGS) {
     GEMV_SETUP
     WAffine wl = {w, s, bz, k, I[3], I[4]};
-    gemv_row(wl, xs, k, nn, k, ys, m, row, lane);
+    gemv_row(wl, xs, k, nn, k, ys, m, row, lane, I[10], I + 11, F);
 }
 
 // ---------------------------------------------------------------- MoE
@@ -425,14 +455,28 @@ inline WAffine aff_of(device const ExpertAffine& e, int which, int inter, int hi
 template <typename WL>
 inline void gate_up_row(WL g, WL u, device const ushort* xr, int k, uint lane, thread float& ag, thread float& au, int row) {
     float a1 = 0.0f, a2 = 0.0f;
-    float gv[8], uv[8];
-    for (int c = lane * 8; c < k; c += 256) {
-        g.load8(row, c, gv);
-        u.load8(row, c, uv);
+    float gv[2][8], uv[2][8];
+    int c = lane * 8;
+    // two steps at a time (four weight loads in flight)
+    for (; c + 256 < k; c += 512) {
+        for (int j = 0; j < 2; j++) {
+            g.load8(row, c + 256 * j, gv[j]);
+            u.load8(row, c + 256 * j, uv[j]);
+        }
+        for (int j = 0; j < 2; j++)
+            for (int i = 0; i < 8; i++) {
+                float xv = b2f(xr[c + 256 * j + i]);
+                a1 += xv * gv[j][i];
+                a2 += xv * uv[j][i];
+            }
+    }
+    for (; c < k; c += 256) {
+        g.load8(row, c, gv[0]);
+        u.load8(row, c, uv[0]);
         for (int i = 0; i < 8; i++) {
             float xv = b2f(xr[c + i]);
-            a1 += xv * gv[i];
-            a2 += xv * uv[i];
+            a1 += xv * gv[0][i];
+            a2 += xv * uv[0][i];
         }
     }
     ag = simd_sum(a1);
