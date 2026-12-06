@@ -169,6 +169,33 @@ fn main() {
             let info = squatchserve_core::backend::Backend::info(backend.as_ref());
             println!("GPU memory in use: {:.1} GB of {:.1} GB", (info.memory_total.unwrap_or(0) - info.memory_free.unwrap_or(0)) as f64 / 1e9, info.memory_total.unwrap_or(0) as f64 / 1e9);
         }
+        "trace" => {
+            // the GPU jobs of one decoded token, grouped into the steps that
+            // memory barriers separate
+            let np = num(3, 16);
+            let ids = prompt_ids(&engine, np);
+            let mut st = engine.model.new_state(np + 8).unwrap();
+            let logits = engine.prefill(&mut st, &ids, None).unwrap();
+            squatchserve_core::backend::Backend::synchronize(backend.as_ref()).unwrap();
+            backend.start_trace();
+            let _ = engine.model.forward(&mut st, &[argmax(&logits)], None).unwrap();
+            let t = backend.take_trace();
+            let mut line = String::new();
+            let mut steps = 0;
+            for (k, barrier) in &t {
+                if *barrier && !line.is_empty() {
+                    println!("{line}");
+                    line.clear();
+                    steps += 1;
+                }
+                if !line.is_empty() {
+                    line.push_str(" | ");
+                }
+                line.push_str(k);
+            }
+            println!("{line}");
+            println!("{} GPU jobs in {} steps", t.len(), steps + 1);
+        }
         "profile" => {
             // per-kernel GPU time (run with SQUATCHSERVE_METAL_PROFILE=1)
             let np = num(3, 2048);

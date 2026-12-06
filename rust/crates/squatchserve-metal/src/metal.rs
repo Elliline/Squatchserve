@@ -199,6 +199,9 @@ struct Rec {
     barriers: u64,
     /// The open encoder is concurrent.
     concurrent: bool,
+    /// Tracing (`start_trace`): each dispatch's kernel and whether a barrier
+    /// came before it.
+    trace: Option<Vec<(String, bool)>>,
 }
 
 /// Packed per-layer expert table for the MoE kernels.
@@ -346,6 +349,18 @@ impl MetalBackend {
         self.sync(&mut r)?;
         self.concurrent.store(on, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Record the kernels dispatched from now on (for the speed report).
+    pub fn start_trace(&self) {
+        if let Ok(mut r) = self.rec.lock() {
+            r.trace = Some(Vec::new());
+        }
+    }
+
+    /// The recorded kernels and whether each waited for a barrier; stops recording.
+    pub fn take_trace(&self) -> Vec<(String, bool)> {
+        self.rec.lock().ok().and_then(|mut r| r.trace.take()).unwrap_or_default()
     }
 
     /// Memory barriers the concurrent encoder has inserted so far.
@@ -579,6 +594,9 @@ impl MetalBackend {
                 r.pend_r.clear();
                 r.pend_w.clear();
                 r.barriers += 1;
+            }
+            if let Some(t) = r.trace.as_mut() {
+                t.push((name.to_string(), conflict));
             }
             for &(id, a, b, w) in &touch {
                 if w {

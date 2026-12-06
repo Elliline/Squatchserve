@@ -973,13 +973,14 @@ impl Model {
         let c = &self.cfg;
         let s = c.hc_count as f32;
         let normed = be.rms_norm(hs, &w.norm, c.hidden_size, c.rms_norm_eps, true)?;
-        let m = be.linear_unary(&normed, &w.down, &[Unary::Scale(1.0 / s), Unary::Silu])?;
-        let u = be.linear_unary(&m, &w.up, &[Unary::Sigmoid])?;
-        let x = be.hc_mix(&normed, &u, c.hc_count)?;
+        // inject weights next to `down` (both read only `normed`)
         let iw = match &w.inject {
             Some(inj) => Some(be.linear_unary(&normed, inj, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?),
             None => None,
         };
+        let m = be.linear_unary(&normed, &w.down, &[Unary::Scale(1.0 / s), Unary::Silu])?;
+        let u = be.linear_unary(&m, &w.up, &[Unary::Sigmoid])?;
+        let x = be.hc_mix(&normed, &u, c.hc_count)?;
         Ok((x, iw))
     }
 
@@ -1021,12 +1022,17 @@ impl Model {
         let n = positions.len();
         let eps = c.rms_norm_eps;
 
+        // all four projections first: they only read x, so a device that can
+        // overlap work runs them together
         let qg = be.linear(x, &w.q)?;
+        let kl = be.linear(x, &w.k)?;
+        let v = be.linear(x, &w.v)?;
+        let qk = be.linear(x, &w.idx_qk)?;
         let q = be.strided_cols(&qg, h, 2 * hd, 0, hd)?;
         let gate = be.strided_cols(&qg, h, 2 * hd, hd, hd)?;
+        let gate = be.unary(&gate, Unary::Sigmoid)?;
         let q = be.rms_norm(&q, &w.q_norm, hd, eps, true)?;
-        let k = be.rms_norm(&be.linear(x, &w.k)?, &w.k_norm, hd, eps, true)?;
-        let v = be.linear(x, &w.v)?;
+        let k = be.rms_norm(&kl, &w.k_norm, hd, eps, true)?;
         let q = be.rope(&q, positions, hd, rot, &self.inv_freq)?;
         let k = be.rope(&k, positions, hd, rot, &self.inv_freq)?;
         be.copy_rows(kc, p0, &k, 0, n)?;
@@ -1034,7 +1040,6 @@ impl Model {
 
         // Indexer: compressed keys for each finished group of `gs` tokens.
         let (hi, di, gs) = (c.indexer_heads, c.indexer_head_dim, c.indexer_group);
-        let qk = be.linear(x, &w.idx_qk)?;
         let width = (hi + 1) * di;
         let iq = be.strided_cols(&qk, 1, width, 0, hi * di)?;
         let ik = be.strided_cols(&qk, 1, width, hi * di, di)?;
@@ -1064,7 +1069,6 @@ impl Model {
             // the backend may choose the groups itself (no round trip to the host)
             let pos: Vec<usize> = positions.iter().map(|&p| p as usize).collect();
             if let Some(att) = be.attention_topk(&q, kc, vc, &pos, &scores_t, budget_groups, h, hkv, hd, gs, 1.0 / (hd as f32).sqrt())? {
-                let gate = be.unary(&gate, Unary::Sigmoid)?;
                 let att = be.binary(&att, &gate, Binary::Mul, Broadcast::Same)?;
                 self.dump(&format!("layer{li}.attn.gated"), &att);
                 return be.linear(&att, &w.o);
@@ -1084,7 +1088,6 @@ impl Model {
             }
         }
         let att = be.attention(&q, kc, vc, &queries, h, hkv, hd, gs, 1.0 / (hd as f32).sqrt())?;
-        let gate = be.unary(&gate, Unary::Sigmoid)?;
         let att = be.binary(&att, &gate, Binary::Mul, Broadcast::Same)?;
         self.dump(&format!("layer{li}.attn.gated"), &att);
         be.linear(&att, &w.o)
@@ -1094,6 +1097,13 @@ impl Model {
         let be = self.backend.as_ref();
         let c = &self.cfg;
         let n = x.rows();
+        // the shared expert's input projections first, next to the router
+        // (all read only x; overlapped where the device can)
+        let (sg, sh_g, sh_u) = if timed {
+            (None, None, None)
+        } else {
+            (Some(be.linear_unary(x, &w.sh_gate_w, &[Unary::Sigmoid])?), Some(be.linear(x, &w.sh_gate)?), Some(be.linear(x, &w.sh_up)?))
+        };
         let t = Instant::now();
         let router_logits = be.linear(x, &w.router)?;
         if timed {
@@ -1115,8 +1125,19 @@ impl Model {
             tm.moe_experts += moe_clock(be, tm.gpu_clock, t)?;
         }
         let t = Instant::now();
-        let sg = be.linear_unary(x, &w.sh_gate_w, &[Unary::Sigmoid])?;
-        let sh = be.swiglu(&be.linear(x, &w.sh_gate)?, &be.linear(x, &w.sh_up)?)?;
+        let sg = match sg {
+            Some(v) => v,
+            None => be.linear_unary(x, &w.sh_gate_w, &[Unary::Sigmoid])?,
+        };
+        let sh_g = match sh_g {
+            Some(v) => v,
+            None => be.linear(x, &w.sh_gate)?,
+        };
+        let sh_u = match sh_u {
+            Some(v) => v,
+            None => be.linear(x, &w.sh_up)?,
+        };
+        let sh = be.swiglu(&sh_g, &sh_u)?;
         let sh = be.linear(&sh, &w.sh_down)?;
         self.dump(&format!("layer{li}.moe.shared"), &sh);
         let sh = be.binary(&sh, &sg, Binary::Mul, Broadcast::RowScalar)?;
