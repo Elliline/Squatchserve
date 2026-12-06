@@ -561,7 +561,7 @@ void main() {
         start = U32(tiles).v[3u * t + 1u];
         count = U32(tiles).v[3u * t + 2u];
         W = U64(A(2)).v[e];
-        if (fp8) S = U64(A(3)).v[e];
+        if (fp8 || qbits != 0u) S = U64(A(3)).v[e];
     }
     if (tid < BN) {
         uint s = start + min(tid, count - 1u);
@@ -862,6 +862,57 @@ void main() {
 }
 #endif
 
+#ifdef KERNEL_qgemv4_route
+// int4 experts (LinearWeight::Quant, 4 bits), one matrix-vector product per
+// route (workgroup row y): out[r, row] = rb(sum_c x[rows[r], c] * q * scale)
+// with expert experts[r] (w_ptrs / s_ptrs: per-expert int4 [m, k/2] and
+// scales [m, k/group]). R output rows per workgroup, 8/R subgroups split k;
+// 32 weights per 16-byte load. k % 32 == 0, group % 32 == 0, x_cols % 8 == 0.
+// out, x, rows, experts, w_ptrs, s_ptrs, m, k, group, x_cols, R
+layout(local_size_x = 256) in;
+shared float qrpart[8];
+void main() {
+    uint mm = AU(6), k = AU(7), group = AU(8), x_cols = AU(9), R = AU(10);
+    uint S = 8u / R;
+    uint r = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = sg / S, part = sg % S;
+    uint row = gl_WorkGroupID.x * R + rl;
+    float acc = 0.0;
+    if (row < mm) {
+        uint e = U32(A(3)).v[r];
+        uint64_t w = U64(A(4)).v[e] + uint64_t(row) * uint64_t(k / 2u);
+        uint64_t s = U64(A(5)).v[e] + uint64_t(row) * uint64_t(k / group) * 4ul;
+        uint64_t xr = A(1) + uint64_t(U32(A(2)).v[r]) * uint64_t(x_cols) * 2ul;
+        uint nch = k / 32u;
+        for (uint c = part * 32u + lane; c < nch; c += 32u * S) {
+            uvec4 q = V4(w).v[c];
+            float sc = F32(s).v[(c * 32u) / group];
+            uint qw[4] = uint[4](q.x, q.y, q.z, q.w);
+            float p = 0.0;
+            [[unroll]] for (uint i = 0; i < 4u; i++) {
+                float xf[8];
+                unpack8(V4(xr).v[c * 4u + i], xf);
+                [[unroll]] for (uint j = 0; j < 8u; j++) p = fma(xf[j], float(int(qw[i] << (28u - 4u * j)) >> 28), p);
+            }
+            acc = fma(p, sc, acc);
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) qrpart[sg] = acc;
+    barrier();
+    uint t = gl_LocalInvocationID.x;
+    if (t < R) {
+        uint orow = gl_WorkGroupID.x * R + t;
+        if (orow < mm) {
+            float sum = 0.0;
+            for (uint p = 0; p < S; p++) sum += qrpart[t * S + p];
+            st(A(0), r * mm + orow, sum);
+        }
+    }
+}
+#endif
+
 #ifdef KERNEL_fp8_route_gemv
 // One FP8 block-scaled matrix-vector product per route, many routes at once.
 // w_ptrs[e] / s_ptrs[e]: expert e's weight [m, k] (fp8) and scales [m/b0, k/b1].
@@ -1140,6 +1191,6 @@ void main() {
  && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
  && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
  && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
- && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8)
+ && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8) && !defined(KERNEL_qgemv4_route)
 #error "compile with -DKERNEL_<name>"
 #endif

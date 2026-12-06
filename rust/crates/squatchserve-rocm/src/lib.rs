@@ -137,6 +137,8 @@ struct PackedExperts {
     inter: usize,
     hidden: usize,
     block: [usize; 2],
+    /// (bits, group) for integer experts, (0, 0) for FP8
+    quant: (u32, usize),
 }
 
 /// Small per-call arrays (token ids, key lists, routes) go into a ring of
@@ -186,7 +188,7 @@ const FUNCS: &[&str] = &[
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "fp8_gemv", "moe_route", "moe_combine_fixed", "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8",
-    "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "quant_dequant", "f32_to_bf16", "gemm_t128", "gemm_t64",
+    "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "quant_dequant", "f32_to_bf16", "gemm_t128", "gemm_t64", "qgemv4_route",
 ];
 
 /// Largest batch the bf16 GEMV handles (more rows: rocBLAS).
@@ -503,6 +505,34 @@ impl RocmBackend {
     /// FP8 matrix-vector products, one per route (see `fp8_gemv` in kernels.hip);
     /// `rows`/`experts` are device u32 arrays, `wtab`/`stab` per-expert pointer tables.
     #[allow(clippy::too_many_arguments)]
+    /// One matrix-vector product per route with packed experts (FP8 or int4):
+    /// `which` 0 gate, 1 up, 2 down.
+    #[allow(clippy::too_many_arguments)]
+    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize) -> Result<()> {
+        let (wt, st, m, k) = match which {
+            0 => (&pe.gate_w, &pe.gate_s, pe.inter, pe.hidden),
+            1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
+            _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
+        };
+        if pe.quant.0 == 0 {
+            return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.ptr, st.ptr, m, k, pe.block);
+        }
+        if !x_cols.is_multiple_of(8) {
+            return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
+        }
+        if routes > 65535 {
+            return Err(Error::backend("expert_gemv: too many routes for one launch"));
+        }
+        let r = quant_rows_per_group(k / 32);
+        self.launch(
+            "qgemv4_route",
+            (m.div_ceil(r) as u32, routes as u32),
+            256,
+            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.ptr), Arg::P(st.ptr), Arg::I(m as i32), Arg::I(k as i32), Arg::I(pe.quant.1 as i32), Arg::I(x_cols as i32), Arg::I(r as i32)],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, b: [usize; 2]) -> Result<()> {
         if k.is_multiple_of(16) && b[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
             let r = fp8_rows_per_group(m);
@@ -685,23 +715,39 @@ impl Backend for RocmBackend {
         let _g = self.enter()?;
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
+        // every projection FP8, or every one int4 with the same group
+        let mut kind: Option<(u32, usize)> = None;
         let mut all_fp8 = true;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
-                match lw {
+                let (k, wt, sc) = match lw {
                     LinearWeight::Fp8Block { w, scale, block } => {
-                        cols[2 * i].push(self.ptr(w)?);
-                        cols[2 * i + 1].push(self.ptr(scale)?);
-                        if i == 0 {
+                        if i == 0 && meta.is_none() {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
+                        ((0, 0), w, scale)
                     }
-                    _ => all_fp8 = false,
+                    LinearWeight::Quant { w, scale, bits: 4, group, cols: c } if group % 32 == 0 && c % 32 == 0 => {
+                        if i == 0 && meta.is_none() {
+                            meta = Some((w.shape[0], *c, [1, 1]));
+                        }
+                        ((4, *group), w, scale)
+                    }
+                    _ => {
+                        all_fp8 = false;
+                        continue;
+                    }
+                };
+                if *kind.get_or_insert(k) != k {
+                    all_fp8 = false;
                 }
+                cols[2 * i].push(self.ptr(wt)?);
+                cols[2 * i + 1].push(self.ptr(sc)?);
             }
         }
+        let quant = kind.unwrap_or((0, 0));
         let packed = match (all_fp8, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 4 == 0 && inter % 4 == 0 && block[1] % 4 == 0 => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (quant.0 != 0 || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<RocmBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     self.upload_bytes(&bytes, false)
@@ -716,6 +762,7 @@ impl Backend for RocmBackend {
                     inter,
                     hidden,
                     block,
+                    quant,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -1059,7 +1106,7 @@ impl Backend for RocmBackend {
             .packed
             .as_ref()
             .and_then(|p| p.downcast_ref::<PackedExperts>())
-            .ok_or_else(|| Error::backend("the ROCm backend needs FP8 experts (Qwen's official FP8 checkpoint)"))?;
+            .ok_or_else(|| Error::backend("the ROCm backend needs FP8 or int4 experts (Qwen's official FP8 checkpoint)"))?;
         if pe.hidden != d {
             return Err(Error::backend("moe: hidden size doesn't match the experts"));
         }
@@ -1099,13 +1146,11 @@ impl Backend for RocmBackend {
             let g = self.alloc_raw(r * inter * 2, true)?;
             let u = self.alloc_raw(r * inter * 2, true)?;
             let a = self.alloc_raw(r * inter * 2, true)?;
-            let b = pe.block;
-            let gemv = |out: u64, xp: u64, rowp: u64, wp: &RocmBuf, sp: &RocmBuf, m: usize, k: usize| self.fp8_gemv(out, xp, k, rowp, expb.ptr, r, wp.ptr, sp.ptr, m, k, b);
-            gemv(g.ptr, self.ptr(x)?, rowb.ptr, &pe.gate_w, &pe.gate_s, inter, d)?;
-            gemv(u.ptr, self.ptr(x)?, rowb.ptr, &pe.up_w, &pe.up_s, inter, d)?;
+            self.expert_gemv(pe, 0, g.ptr, self.ptr(x)?, d, rowb.ptr, expb.ptr, r)?;
+            self.expert_gemv(pe, 1, u.ptr, self.ptr(x)?, d, rowb.ptr, expb.ptr, r)?;
             self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
-            gemv(y.ptr, a.ptr, identb.ptr, &pe.down_w, &pe.down_s, d, inter)?;
-        } else if d.is_multiple_of(16) && inter.is_multiple_of(16) && pe.block[1].is_multiple_of(16) {
+            self.expert_gemv(pe, 2, y.ptr, a.ptr, inter, identb.ptr, expb.ptr, r)?;
+        } else if d.is_multiple_of(16) && inter.is_multiple_of(16) && (pe.quant.0 != 0 || pe.block[1].is_multiple_of(16)) {
             // Prompt reading, grouped: sort the routes by expert; one tiled
             // GEMM launch per projection covers every used expert.
             let b = pe.block;
@@ -1137,11 +1182,14 @@ impl Backend for RocmBackend {
             let a = self.alloc_raw(r * inter * 2, true)?;
             let xp = self.ptr(x)?;
             // gate and up: rows in sorted order, read from the token rows of x
-            self.tile_gemm(g.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), true, (0, 0))?;
-            self.tile_gemm(u.ptr, xp, pe.up_w.ptr, pe.up_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), true, (0, 0))?;
+            let fp8 = pe.quant.0 == 0;
+            self.tile_gemm(g.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), fp8, pe.quant)?;
+            self.tile_gemm(u.ptr, xp, pe.up_w.ptr, pe.up_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), fp8, pe.quant)?;
             self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
             // down: sorted rows of a, written back to each route's own row of y
-            self.tile_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, r, d, inter, b, Some((tilesb.ptr, 0, orderb.ptr, nt)), true, (0, 0))?;
+            self.tile_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, r, d, inter, b, Some((tilesb.ptr, 0, orderb.ptr, nt)), fp8, pe.quant)?;
+        } else if pe.quant.0 != 0 {
+            return Err(Error::backend("moe: int4 experts need sizes that are multiples of 16"));
         } else {
             // Prompt reading: one expert at a time, expanded to bf16, rocBLAS.
             let mut by_expert: Vec<Vec<u32>> = vec![Vec::new(); ne];
@@ -1210,7 +1258,7 @@ impl Backend for RocmBackend {
         let rt = self.alloc_raw(r * 12, true)?;
         self.launch("moe_route", (n as u32, 1), 256, &[Arg::P(self.ptr(logits)?), Arg::P(rt.ptr), Arg::I(n as i32), Arg::I(ne as i32), Arg::I(top_k as i32), Arg::I(normalize as i32)])?;
         let (experts_p, weights_p, rows_p) = (rt.ptr, rt.ptr + (r * 4) as u64, rt.ptr + (r * 8) as u64);
-        let (inter, b) = (pe.inter, pe.block);
+        let inter = pe.inter;
         let g = self.alloc_raw(r * inter * 2, true)?;
         let u = self.alloc_raw(r * inter * 2, true)?;
         let a = self.alloc_raw(r * inter * 2, true)?;
@@ -1218,10 +1266,10 @@ impl Backend for RocmBackend {
         let ident: Vec<u32> = (0..r as u32).collect();
         let identb = self.upload_u32(&ident)?;
         let xp = self.ptr(x)?;
-        self.fp8_gemv(g.ptr, xp, d, rows_p, experts_p, r, pe.gate_w.ptr, pe.gate_s.ptr, inter, d, b)?;
-        self.fp8_gemv(u.ptr, xp, d, rows_p, experts_p, r, pe.up_w.ptr, pe.up_s.ptr, inter, d, b)?;
+        self.expert_gemv(pe, 0, g.ptr, xp, d, rows_p, experts_p, r)?;
+        self.expert_gemv(pe, 1, u.ptr, xp, d, rows_p, experts_p, r)?;
         self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
-        self.fp8_gemv(y.ptr, a.ptr, inter, identb.ptr, experts_p, r, pe.down_w.ptr, pe.down_s.ptr, d, inter, b)?;
+        self.expert_gemv(pe, 2, y.ptr, a.ptr, inter, identb.ptr, experts_p, r)?;
         let out = self.act(&[n, d])?;
         self.launch(
             "moe_combine_fixed",

@@ -48,6 +48,8 @@ struct PackedExperts {
     inter: usize,
     hidden: usize,
     block: [usize; 2],
+    /// (bits, group) for integer experts, (0, 0) for FP8
+    quant: (u32, usize),
 }
 
 fn dsize(d: DType) -> usize {
@@ -188,8 +190,30 @@ impl VulkanBackend {
         )
     }
 
-    /// The tiled GEMM kernel (see kernels.comp). `grouped`: (tiles, xrows, yrows, tile count).
+    /// One matrix-vector product per route with packed experts (FP8 or int4):
+    /// `which` 0 gate, 1 up, 2 down.
     #[allow(clippy::too_many_arguments)]
+    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize) -> Result<()> {
+        let (wt, st, m, k) = match which {
+            0 => (&pe.gate_w, &pe.gate_s, pe.inter, pe.hidden),
+            1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
+            _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
+        };
+        if pe.quant.0 == 0 {
+            return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block);
+        }
+        if !x_cols.is_multiple_of(8) {
+            return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
+        }
+        let r = quant_rows_per_group(k / 32);
+        self.launch(
+            "qgemv4_route",
+            (m.div_ceil(r) as u32, routes as u32, 1),
+            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::P(st.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(pe.quant.1 as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+        )
+    }
+
+    /// The tiled GEMM kernel (see kernels.comp). `grouped`: (tiles, xrows, yrows, tile count).
     /// `quant`: (bits, group) for integer weights, (0, 0) otherwise.
     #[allow(clippy::too_many_arguments)]
     fn gemm(&self, y: u64, x: u64, w: u64, s: u64, n: usize, m: usize, k: usize, block: [usize; 2], grouped: Option<(u64, u64, u64, usize)>, fp8: bool, quant: (u32, usize)) -> Result<()> {
@@ -342,23 +366,39 @@ impl Backend for VulkanBackend {
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
+        // every projection FP8, or every one int4 with the same group
+        let mut kind: Option<(u32, usize)> = None;
         let mut all_fp8 = true;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
-                match lw {
+                let (k, wt, sc) = match lw {
                     LinearWeight::Fp8Block { w, scale, block } => {
-                        cols[2 * i].push(self.ptr(w)?);
-                        cols[2 * i + 1].push(self.ptr(scale)?);
-                        if i == 0 {
+                        if i == 0 && meta.is_none() {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
+                        ((0, 0), w, scale)
                     }
-                    _ => all_fp8 = false,
+                    LinearWeight::Quant { w, scale, bits: 4, group, cols: c } if group % 32 == 0 && c % 32 == 0 => {
+                        if i == 0 && meta.is_none() {
+                            meta = Some((w.shape[0], *c, [1, 1]));
+                        }
+                        ((4, *group), w, scale)
+                    }
+                    _ => {
+                        all_fp8 = false;
+                        continue;
+                    }
+                };
+                if *kind.get_or_insert(k) != k {
+                    all_fp8 = false;
                 }
+                cols[2 * i].push(self.ptr(wt)?);
+                cols[2 * i + 1].push(self.ptr(sc)?);
             }
         }
+        let quant = kind.unwrap_or((0, 0));
         let packed = match (all_fp8, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 4 == 0 && inter % 4 == 0 && block[1] % 4 == 0 => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (quant.0 != 0 || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<VkBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     let b = self.gpu.alloc(bytes.len(), false)?;
@@ -375,6 +415,7 @@ impl Backend for VulkanBackend {
                     inter,
                     hidden,
                     block,
+                    quant,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -731,7 +772,7 @@ impl Backend for VulkanBackend {
             .packed
             .as_ref()
             .and_then(|p| p.downcast_ref::<PackedExperts>())
-            .ok_or_else(|| Error::backend("the Vulkan backend needs FP8 experts (Qwen's official FP8 checkpoint)"))?;
+            .ok_or_else(|| Error::backend("the Vulkan backend needs FP8 or int4 experts (Qwen's official FP8 checkpoint)"))?;
         if pe.hidden != d {
             return Err(Error::backend("moe: hidden size doesn't match the experts"));
         }
@@ -772,11 +813,10 @@ impl Backend for VulkanBackend {
             let expb = self.stage(&bytes_u32(&exps))?;
             let ident: Vec<u32> = (0..r as u32).collect();
             let identb = self.stage(&bytes_u32(&ident))?;
-            let gemv = |out: u64, xp: u64, rowp: u64, wp: &VkBuf, sp: &VkBuf, m: usize, k: usize| self.fp8_gemv(out, xp, k, rowp, expb, r, wp.addr(), sp.addr(), m, k, b);
-            gemv(g.addr(), self.ptr(x)?, rowb, &pe.gate_w, &pe.gate_s, inter, d)?;
-            gemv(u.addr(), self.ptr(x)?, rowb, &pe.up_w, &pe.up_s, inter, d)?;
+            self.expert_gemv(pe, 0, g.addr(), self.ptr(x)?, d, rowb, expb, r)?;
+            self.expert_gemv(pe, 1, u.addr(), self.ptr(x)?, d, rowb, expb, r)?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-            gemv(y.addr(), a.addr(), identb, &pe.down_w, &pe.down_s, d, inter)?;
+            self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, expb, r)?;
         } else {
             // Prompt reading, grouped: sort the routes by expert; one tiled
             // GEMM dispatch per projection covers every used expert.
@@ -805,11 +845,12 @@ impl Backend for VulkanBackend {
             let orderb = self.stage(&bytes_u32(&order))?;
             let xp = self.ptr(x)?;
             // gate and up: rows in sorted order, read from the token rows of x
-            self.gemm(g.addr(), xp, pe.gate_w.addr(), pe.gate_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), true, (0, 0))?;
-            self.gemm(u.addr(), xp, pe.up_w.addr(), pe.up_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), true, (0, 0))?;
+            let fp8 = pe.quant.0 == 0;
+            self.gemm(g.addr(), xp, pe.gate_w.addr(), pe.gate_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), fp8, pe.quant)?;
+            self.gemm(u.addr(), xp, pe.up_w.addr(), pe.up_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), fp8, pe.quant)?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
             // down: sorted rows of a, written back to each route's own row of y
-            self.gemm(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tilesb, 0, orderb, nt)), true, (0, 0))?;
+            self.gemm(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tilesb, 0, orderb, nt)), fp8, pe.quant)?;
         }
         let offb = self.stage(&bytes_u32(&tok_off))?;
         let trb = self.stage(&bytes_u32(&tok_routes))?;
@@ -855,7 +896,7 @@ impl Backend for VulkanBackend {
             return self.moe_experts(x, &routes, experts);
         }
         // Decoding: everything stays on the GPU, no read-back.
-        let (inter, b) = (pe.inter, pe.block);
+        let inter = pe.inter;
         let (experts_p, weights_p, rows_p) = (rt.addr(), rt.addr() + (r * 4) as u64, rt.addr() + (r * 8) as u64);
         let g = self.gpu.alloc(r * inter * 2, true)?;
         let u = self.gpu.alloc(r * inter * 2, true)?;
@@ -864,10 +905,10 @@ impl Backend for VulkanBackend {
         let ident: Vec<u32> = (0..r as u32).collect();
         let identb = self.stage(&bytes_u32(&ident))?;
         let xp = self.ptr(x)?;
-        self.fp8_gemv(g.addr(), xp, d, rows_p, experts_p, r, pe.gate_w.addr(), pe.gate_s.addr(), inter, d, b)?;
-        self.fp8_gemv(u.addr(), xp, d, rows_p, experts_p, r, pe.up_w.addr(), pe.up_s.addr(), inter, d, b)?;
+        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r)?;
+        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r)?;
         self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-        self.fp8_gemv(y.addr(), a.addr(), inter, identb, experts_p, r, pe.down_w.addr(), pe.down_s.addr(), d, inter, b)?;
+        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r)?;
         let out = self.act(&[n, d])?;
         self.launch(
             "moe_combine_fixed",

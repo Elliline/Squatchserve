@@ -122,7 +122,8 @@ pub enum WeightFormat {
     Fp8,
     /// int8, one float32 scale per 128 columns: 8.25 bits a weight.
     Q8,
-    /// int4, one float32 scale per 32 columns: 5 bits a weight.
+    /// int4, one float32 scale per 32 columns: 5 bits a weight; the routed
+    /// experts (FP8 in the checkpoint) are converted to int4 too.
     Q4,
 }
 
@@ -158,7 +159,27 @@ impl WeightFormat {
 /// `LinearWeight::Quant`): per group, scale = largest |w| / qmax and
 /// q = round(w / scale) (qmax 127 or 7). Returns (bytes, scales).
 pub fn quantize_int(bf16: &[u8], m: usize, k: usize, bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
-    let w = |i: usize| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]]));
+    quantize_int_with(|i| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]])), m, k, bits, group)
+}
+
+/// `quantize_int` of an FP8 block-scaled matrix: each weight is first its
+/// exact bf16 value rb(fp8 * scale), as the reference sees it.
+pub fn quantize_int_fp8(fp8: &[u8], scale: &[f32], m: usize, k: usize, block: [usize; 2], bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
+    let sk = k.div_ceil(block[1]);
+    quantize_int_with(
+        |i| {
+            let (r, c) = (i / k, i % k);
+            crate::numerics::round_bf16(crate::numerics::fp8_e4m3_to_f32(fp8[i]) * scale[(r / block[0]) * sk + c / block[1]])
+        },
+        m,
+        k,
+        bits,
+        group,
+    )
+}
+
+fn quantize_int_with(w: impl Fn(usize) -> f32 + Sync, m: usize, k: usize, bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
+    let w = &w;
     let qmax = if bits == 8 { 127.0f32 } else { 7.0 };
     let row_bytes = k * bits as usize / 8;
     let gpr = k / group;
@@ -333,6 +354,32 @@ impl Loader<'_> {
         self.linear_exact(prefix, out, inp)
     }
 
+    /// A routed expert's linear: as `linear`, and with `WeightFormat::Q4` the
+    /// checkpoint's FP8 experts become int4 too (8 -> 5 bits a weight).
+    fn expert_linear(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        if self.weights == WeightFormat::Q4 {
+            let (bits, group) = (4, 32);
+            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            if v.dtype == StDtype::F8E4M3 {
+                let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{prefix} is FP8 but config.json has no FP8 block size")))?;
+                let sv = self.ck.get(&format!("{prefix}.weight_scale_inv"))?;
+                let sshape = [out.div_ceil(block[0]), inp.div_ceil(block[1])];
+                if v.shape == [out, inp] && sv.dtype == StDtype::F32 && sv.shape == sshape && inp % group == 0 {
+                    let scale: Vec<f32> = sv.bytes().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                    let (q, sc) = quantize_int_fp8(v.bytes(), &scale, out, inp, block, bits, group);
+                    return Ok(LinearWeight::Quant {
+                        w: self.be.upload(HostData::U8(&q), &[out, inp / 2])?,
+                        scale: self.be.upload(HostData::F32(&sc), &[out, inp / group])?,
+                        bits,
+                        group,
+                        cols: inp,
+                    });
+                }
+            }
+        }
+        self.linear(prefix, out, inp)
+    }
+
     /// `linear`, never quantized.
     fn linear_exact(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
         let wname = format!("{prefix}.weight");
@@ -415,9 +462,9 @@ impl Loader<'_> {
         for e in 0..c.num_experts {
             let ep = format!("{p}.experts.{e}");
             experts.push(Expert {
-                gate: self.linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d)?,
-                up: self.linear(&format!("{ep}.up_proj"), c.moe_intermediate, d)?,
-                down: self.linear(&format!("{ep}.down_proj"), d, c.moe_intermediate)?,
+                gate: self.expert_linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d)?,
+                up: self.expert_linear(&format!("{ep}.up_proj"), c.moe_intermediate, d)?,
+                down: self.expert_linear(&format!("{ep}.down_proj"), d, c.moe_intermediate)?,
             });
         }
         Ok(MoeWeights {

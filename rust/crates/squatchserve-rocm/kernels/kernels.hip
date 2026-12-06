@@ -796,7 +796,7 @@ __device__ void gemm_tile_impl(bf16* __restrict__ y, const bf16* __restrict__ x,
         start = tiles[3 * t + 1];
         count = tiles[3 * t + 2];
         W = reinterpret_cast<const uint64_t*>(w)[e];
-        if (fp8) S = reinterpret_cast<const uint64_t*>(s)[e];
+        if (fp8 || qbits != 0) S = reinterpret_cast<const uint64_t*>(s)[e];
     }
     if (tid < BN) {
         int sr = start + min(tid, count - 1);
@@ -905,3 +905,52 @@ __global__ void __launch_bounds__(256) gemm_t64(bf16* y, const bf16* x, uint64_t
     gemm_tile_impl<64, 4>(y, x, w, s, n, m, k, b0, b1, tiles, xrows, yrows, fp8, qbits, qgroup);
 }
 }  // extern "C"
+
+// int4 experts, one matrix-vector product per route (blockIdx.y):
+// out[r, row] = rb(sum_c x[rows[r], c] * q * scale) with expert experts[r]
+// (w_tab / s_tab: per-expert int4 [m, k/2] and scales [m, k/group]). R output
+// rows per block of 256, 8/R waves split k; 32 weights per 16-byte load.
+// k % 32 == 0, group % 32 == 0, x_cols % 8 == 0.
+extern "C" __global__ void __launch_bounds__(256) qgemv4_route(bf16* out, const bf16* x, const uint32_t* rows, const uint32_t* experts,
+                                                               const uint64_t* w_tab, const uint64_t* s_tab, int m, int k, int group, int x_cols, int R) {
+    int S = 8 / R;
+    int r = blockIdx.y;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int rl = warp / S, part = warp % S;
+    int row = blockIdx.x * R + rl;
+    float acc = 0.0f;
+    if (row < m) {
+        uint32_t e = experts[r];
+        const uint4* w = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_tab[e]) + (size_t)row * (k / 2));
+        const float* s = reinterpret_cast<const float*>(s_tab[e]) + (size_t)row * (k / group);
+        const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)rows[r] * x_cols);
+        int nch = k / 32;
+        for (int c = part * 32 + lane; c < nch; c += 32 * S) {
+            uint4 q = w[c];
+            float sc = s[(c * 32) / group];
+            uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+            float p = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float xf[8];
+                unpack8(xr[c * 4 + i], xf);
+#pragma unroll
+                for (int j = 0; j < 8; j++) p = fmaf(xf[j], (float)((int32_t)(qw[i] << (28 - 4 * j)) >> 28), p);
+            }
+            acc = fmaf(p, sc, acc);
+        }
+    }
+    __shared__ float part_s[8];
+    acc = warp_sum(acc);
+    if (lane == 0) part_s[warp] = acc;
+    __syncthreads();
+    int t = threadIdx.x;
+    if (t < R) {
+        int orow = blockIdx.x * R + t;
+        if (orow < m) {
+            float sum = 0.0f;
+            for (int p = 0; p < S; p++) sum += part_s[t * S + p];
+            out[(size_t)r * m + orow] = f2b(sum);
+        }
+    }
+}

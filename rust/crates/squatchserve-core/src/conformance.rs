@@ -29,6 +29,8 @@ struct Ctx<'a> {
     a: &'a dyn Backend,
     b: &'a dyn Backend,
     rng: Rng,
+    /// calls of `quant` so far (each gets its own random stream)
+    quants: u64,
     out: Vec<OpResult>,
 }
 
@@ -69,7 +71,8 @@ impl Ctx<'_> {
     fn quant(&mut self, m: usize, k: usize, bits: u32, group: usize) -> Result<(LinearWeight, LinearWeight)> {
         // its own random stream, so adding these cases left every other
         // case's inputs as they were
-        let mut rng = Rng::new(0x5155_414e_5400 ^ ((m * 1_000_003 + k) as u64 * 31 + bits as u64));
+        self.quants += 1;
+        let mut rng = Rng::new(0x5155_414e_5400 ^ ((m * 1_000_003 + k) as u64 * 31 + bits as u64) ^ (self.quants << 40));
         let nbytes = m * k * bits as usize / 8;
         let bytes: Vec<u8> = (0..nbytes).map(|_| rng.next_u64() as u8).collect();
         let sc: Vec<f32> = (0..m * (k / group)).map(|_| (rng.next_f64() * 0.004 + 0.001) as f32).collect();
@@ -117,7 +120,7 @@ fn diff(op: &str, a: &[f32], b: &[f32], bf16: bool) -> OpResult {
 
 /// Compare `candidate` with `reference` (normally the CPU backend), op by op.
 pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<Vec<OpResult>> {
-    let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261205), out: Vec::new() };
+    let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261205), quants: 0, out: Vec::new() };
     let (n, d) = (5usize, 256usize);
 
     // memory ops
@@ -286,6 +289,30 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     let (pqa, pqb) = c.bf(&[n, 4 * 256], 1.0)?;
     let (pva, pvb) = c.bf(&[n, 256], 1.0)?;
     c.compare("ple_gate", c.a.ple_gate(&pka, &pqa, &pva, 4), c.b.ple_gate(&pkb, &pqb, &pvb, 4), true);
+
+    // MoE with int4 experts (WeightFormat::Q4; lossy, opt-in): a backend may
+    // refuse them (reported, not failed)
+    let mut qa = Vec::new();
+    let mut qb = Vec::new();
+    for _ in 0..6 {
+        let (g1, g2) = c.quant(inter, hid, 4, 32)?;
+        let (u1, u2) = c.quant(inter, hid, 4, 32)?;
+        let (d1, d2) = c.quant(hid, inter, 4, 32)?;
+        qa.push(Expert { gate: g1, up: u1, down: d1 });
+        qb.push(Expert { gate: g2, up: u2, down: d2 });
+    }
+    let (qsa, qsb) = (c.a.prepare_experts(qa)?, c.b.prepare_experts(qb)?);
+    for tokens in [1usize, 40] {
+        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+        let (la, lb) = c.bf(&[tokens, 6], 2.0)?;
+        let name = format!("moe_routed int4 experts {tokens} tokens");
+        match c.a.moe_routed(&mxa, &la, &qsa, 3, true) {
+            Err(e) if e.message.contains("needs FP8") || e.message.contains("not supported") => {
+                c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
+            }
+            ra => c.compare(&name, ra, c.b.moe_routed(&mxb, &lb, &qsb, 3, true), true),
+        }
+    }
     let _ = c.f32s(&[0.0], &[1]);
     Ok(c.out)
 }
