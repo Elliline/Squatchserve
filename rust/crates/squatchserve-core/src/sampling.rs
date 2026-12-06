@@ -140,8 +140,61 @@ impl Sampler {
 
     /// Pick the next token. `logits` is modified (penalties, temperature).
     pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
+        self.apply_penalties(logits);
+        if self.params.temperature == 0.0 {
+            return argmax(logits);
+        }
+        let Some((idx, probs)) = self.candidates(logits) else { return argmax(logits) };
+        let mass: f64 = probs.iter().sum();
+        let mut r = self.rng.next_f64() * mass;
+        for (j, &q) in probs.iter().enumerate() {
+            if r < q {
+                return idx[j];
+            }
+            r -= q;
+        }
+        idx[idx.len() - 1]
+    }
+
+    /// Speculative decoding: the token to emit where a draft model proposed
+    /// `draft`. Returns `draft` if it is accepted, otherwise the replacement.
+    /// Greedy: the highest logit (accepted when it is the draft). Sampling:
+    /// accept with the target probability p(draft); on rejection sample from
+    /// p with the draft removed. Since the draft is a single token chosen
+    /// without randomness, this gives exactly the distribution `sample` does.
+    pub fn verify_draft(&mut self, logits: &mut [f32], draft: u32) -> u32 {
+        self.apply_penalties(logits);
+        if self.params.temperature == 0.0 {
+            return argmax(logits);
+        }
+        let Some((idx, probs)) = self.candidates(logits) else { return argmax(logits) };
+        let mass: f64 = probs.iter().sum();
+        let pd = idx.iter().position(|&i| i == draft).map_or(0.0, |j| probs[j] / mass);
+        if self.rng.next_f64() < pd {
+            return draft;
+        }
+        let rest = mass - pd * mass;
+        if !(rest > 0.0) {
+            return draft;
+        }
+        let mut r = self.rng.next_f64() * rest;
+        let mut last = None;
+        for (j, &q) in probs.iter().enumerate() {
+            if idx[j] == draft {
+                continue;
+            }
+            last = Some(idx[j]);
+            if r < q {
+                return idx[j];
+            }
+            r -= q;
+        }
+        last.unwrap_or(draft)
+    }
+
+    /// Penalties apply to generated tokens only (like vLLM's defaults).
+    fn apply_penalties(&self, logits: &mut [f32]) {
         let p = &self.params;
-        // Penalties apply to generated tokens only (like vLLM's defaults).
         if p.repetition_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 {
             for (&id, &n) in &self.counts {
                 let Some(l) = logits.get_mut(id as usize) else { continue };
@@ -151,13 +204,16 @@ impl Sampler {
                 *l -= p.presence_penalty + p.frequency_penalty * n as f32;
             }
         }
-        if p.temperature == 0.0 {
-            return argmax(logits);
-        }
+    }
+
+    /// The tokens that may be sampled and their (unnormalized) probabilities,
+    /// highest first: top_k, temperature, min_p, top_p. None if no logit is finite.
+    fn candidates(&self, logits: &[f32]) -> Option<(Vec<u32>, Vec<f64>)> {
+        let p = &self.params;
         // Candidates: top_k (0 = all), sorted by logit, highest first (ties: lower id first)
         let mut idx: Vec<u32> = (0..logits.len() as u32).filter(|&i| logits[i as usize].is_finite()).collect();
         if idx.is_empty() {
-            return argmax(logits);
+            return None;
         }
         let k = if p.top_k == 0 { idx.len() } else { p.top_k.min(idx.len()) };
         let cmp = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
@@ -192,21 +248,44 @@ impl Sampler {
             }
             keep = n.max(1);
         }
-        let mass: f64 = probs[..keep].iter().sum();
-        let mut r = self.rng.next_f64() * mass;
-        for (j, &q) in probs[..keep].iter().enumerate() {
-            if r < q {
-                return idx[j];
-            }
-            r -= q;
-        }
-        idx[keep - 1]
+        idx.truncate(keep);
+        probs.truncate(keep);
+        Some((idx, probs))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speculative verification must give the same distribution as sampling,
+    /// whatever the draft is (a likely token, an unlikely one, or one outside top_k).
+    #[test]
+    fn verify_draft_keeps_the_distribution() {
+        let logits = [0.0f32, 1.0, 2.0, -1.0, 0.5];
+        let params = SamplingParams { temperature: 0.8, top_p: 0.95, top_k: 4, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: Some(7) };
+        let trials = 200_000;
+        let mut want = [0usize; 5];
+        let mut s = Sampler::new(params.clone());
+        for _ in 0..trials {
+            want[s.sample(&mut logits.clone()) as usize] += 1;
+        }
+        for draft in [2u32, 0, 3] {
+            let mut got = [0usize; 5];
+            let mut s = Sampler::new(SamplingParams { seed: Some(11 + draft as u64), ..params.clone() });
+            for _ in 0..trials {
+                got[s.verify_draft(&mut logits.clone(), draft) as usize] += 1;
+            }
+            for t in 0..5 {
+                let (a, b) = (want[t] as f64 / trials as f64, got[t] as f64 / trials as f64);
+                assert!((a - b).abs() < 0.006, "draft {draft}, token {t}: sampling {a:.4}, verified {b:.4}");
+            }
+        }
+        // greedy: the highest logit, whatever the draft
+        let mut g = Sampler::new(SamplingParams::greedy());
+        assert_eq!(g.verify_draft(&mut logits.clone(), 0), 2);
+        assert_eq!(g.verify_draft(&mut logits.clone(), 2), 2);
+    }
 
     #[test]
     fn greedy_lowest_index_on_ties() {

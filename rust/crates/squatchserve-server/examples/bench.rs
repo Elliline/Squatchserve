@@ -3,14 +3,20 @@
 //! prompt, memory, and where the time goes.
 //!
 //!   cargo run --release -p squatchserve-server --features vulkan --example bench -- \
-//!       <model_dir> --backend vulkan [--decode 256] [--no-8k] [--runs 3]
+//!       <model_dir> --backend vulkan [--decode 256] [--no-8k] [--runs 3] [--mtp 1,2,3]
 //!
-//! Each number is the middle of `--runs` runs. Greedy decoding, no MTP
-//! (MTP numbers come from `squatchserve_core::engine` once it drafts).
+//! Each number is the middle of `--runs` runs. Greedy decoding. With
+//! `--mtp`, writing speed is also measured with the MTP head drafting 1, 2,
+//! ... tokens per step (through the engine's `Generator`), with the share
+//! of drafts kept, and the text is checked against plain decoding.
 
 use squatchserve_core::chat::{self, ChatOptions, ReasoningEffort};
+use squatchserve_core::engine::{Engine, Generator};
+use squatchserve_core::sampling::{Sampler, SamplingParams};
 use squatchserve_core::json::Value;
 use squatchserve_core::model::{LoadOptions, Model, Timings};
+#[allow(unused_imports)]
+use squatchserve_core::backend::Backend;
 use squatchserve_core::sampling::argmax;
 use squatchserve_core::tokenizer::Tokenizer;
 use std::time::Instant;
@@ -104,6 +110,26 @@ fn once(model: &Model, ids: &[u32], decode: usize) -> Run {
     Run { ttft, decode_tps: if decode > 0 { decode as f64 / dt } else { 0.0 } }
 }
 
+/// Greedy decoding through the engine's Generator (plain or MTP): time to
+/// first token, writing speed, the tokens, drafted and kept drafts.
+fn once_gen(engine: &Engine, ids: &[u32], decode: usize) -> (f64, f64, Vec<u32>, usize, usize) {
+    let be = engine.model.backend.clone();
+    be.synchronize().unwrap();
+    let t0 = Instant::now();
+    let mut g = Generator::new(engine, ids.len() + decode + 16).unwrap();
+    g.prefill(ids, None).unwrap();
+    let mut sampler = Sampler::new(SamplingParams::greedy());
+    let mut out = vec![g.next(&mut sampler).unwrap()];
+    let ttft = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    while out.len() < decode + 1 {
+        out.push(g.next(&mut sampler).unwrap());
+    }
+    be.synchronize().unwrap();
+    let dt = t1.elapsed().as_secs_f64();
+    (ttft, decode as f64 / dt, out, g.drafted, g.accepted)
+}
+
 fn breakdown(name: &str, t: &Timings, total: f64, per: f64) {
     let parts = [
         ("MoE routing + experts (8/token)", t.moe_experts),
@@ -132,28 +158,30 @@ fn main() {
     let decode: usize = flag("--decode").and_then(|s| s.parse().ok()).unwrap_or(256);
     let runs: usize = flag("--runs").and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     let do_8k = !args.iter().any(|a| a == "--no-8k");
+    let mtp: Vec<usize> = flag("--mtp").map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).unwrap_or_default();
 
     let gpu0 = gpu_used();
     let be = squatchserve_server::backends::create(&backend).unwrap_or_else(|e| panic!("backend {backend}: {e}"));
     let t = Instant::now();
-    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false }).unwrap();
+    let mut engine = Engine::load(&dir, be.clone(), &LoadOptions { load_mtp: !mtp.is_empty() }).unwrap();
     let info = be.info();
     println!("backend {} on {}; model loaded in {:.1} s", info.name, info.device, t.elapsed().as_secs_f64());
     let tok = Tokenizer::from_dir(&dir).unwrap();
 
+    let model = &engine.model;
     // warm-up (shader compilation, allocator)
-    once(&model, &prompt_ids(&tok, "Hello"), 8);
+    once(model, &prompt_ids(&tok, "Hello"), 8);
 
     let short = prompt_ids(&tok, "Write a short paragraph about why the sky looks blue.");
     let long = long_prompt(&tok, 2048);
-    let rs: Vec<Run> = (0..runs).map(|_| once(&model, &short, decode)).collect();
+    let rs: Vec<Run> = (0..runs).map(|_| once(model, &short, decode)).collect();
     println!(
         "short prompt ({} tokens): time to first token {:.3} s; writing {:.1} tokens/s ({decode} tokens)",
         short.len(),
         median(rs.iter().map(|r| r.ttft).collect()),
         median(rs.iter().map(|r| r.decode_tps).collect())
     );
-    let rl: Vec<Run> = (0..runs).map(|_| once(&model, &long, decode)).collect();
+    let rl: Vec<Run> = (0..runs).map(|_| once(model, &long, decode)).collect();
     let t2k = median(rl.iter().map(|r| r.ttft).collect());
     println!(
         "2,048-token prompt: read in {:.2} s ({:.0} tokens/s); writing after it {:.1} tokens/s",
@@ -163,7 +191,7 @@ fn main() {
     );
     if do_8k {
         let l8 = long_prompt(&tok, 8192);
-        let r8: Vec<Run> = (0..runs.min(2)).map(|_| once(&model, &l8, 0)).collect();
+        let r8: Vec<Run> = (0..runs.min(2)).map(|_| once(model, &l8, 0)).collect();
         let t8 = median(r8.iter().map(|r| r.ttft).collect());
         println!("8,192-token prompt: read in {:.2} s ({:.0} tokens/s)", t8, 8192.0 / t8);
     }
@@ -172,7 +200,7 @@ fn main() {
     let mut st = model.new_state(long.len() + 64).unwrap();
     let mut tp = Timings::default();
     let t3 = Instant::now();
-    let mut logits = prefill(&model, &mut st, &long, Some(&mut tp));
+    let mut logits = prefill(model, &mut st, &long, Some(&mut tp));
     let pt = t3.elapsed().as_secs_f64();
     let mut td = Timings::default();
     let steps = 32;
@@ -184,6 +212,35 @@ fn main() {
     let dt = t4.elapsed().as_secs_f64();
     breakdown("writing (after 2,048 tokens)", &td, dt, steps as f64);
     breakdown("reading 2,048 tokens", &tp, pt, 1.0);
+
+    // MTP: writing speed with 1, 2, 3 ... drafts per step (greedy, so the
+    // text must equal plain decoding's)
+    if !mtp.is_empty() {
+        let pairs = [("short prompt", &short), ("2,048-token prompt", &long)];
+        let mut plain: Vec<Vec<u32>> = Vec::new();
+        engine.mtp_drafts = 0;
+        for (name, ids) in pairs {
+            let r: Vec<_> = (0..runs).map(|_| once_gen(&engine, ids, decode)).collect();
+            println!("MTP off, after the {name}: writing {:.1} tokens/s", median(r.iter().map(|x| x.1).collect()));
+            plain.push(r[0].2.clone());
+        }
+        for &d in &mtp {
+            engine.mtp_drafts = d;
+            for (pi, (name, ids)) in pairs.iter().enumerate() {
+                let r: Vec<_> = (0..runs).map(|_| once_gen(&engine, ids, decode)).collect();
+                let (drafted, kept) = (r[0].3, r[0].4);
+                let same = r[0].2 == plain[pi];
+                let first_diff = r[0].2.iter().zip(&plain[pi]).position(|(a, b)| a != b);
+                println!(
+                    "MTP {d} draft(s), after the {name}: writing {:.1} tokens/s; time to first token {:.3} s; {kept}/{drafted} drafts kept ({:.0}%); text {}",
+                    median(r.iter().map(|x| x.1).collect()),
+                    median(r.iter().map(|x| x.0).collect()),
+                    100.0 * kept as f64 / drafted.max(1) as f64,
+                    if same { "same as without MTP".to_string() } else { format!("differs from token {}", first_diff.unwrap_or(0)) }
+                );
+            }
+        }
+    }
 
     let gpu1 = gpu_used();
     if let (Some(a), Some(b)) = (gpu0, gpu1) {

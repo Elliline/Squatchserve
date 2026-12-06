@@ -11,7 +11,8 @@
 use crate::chat::{self, ChatOptions, ParsedResponse, ReasoningEffort};
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::Value;
-use crate::model::{LoadOptions, Model, Timings};
+use crate::model::{ForwardOpts, LoadOptions, Model, MtpState, SeqState, Timings};
+use std::collections::VecDeque;
 use crate::sampling::{Sampler, SamplingParams};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,10 @@ pub struct Engine {
     pub max_context: usize,
     /// Prompts longer than this are run through the model in pieces.
     pub prefill_chunk: usize,
+    /// Tokens the MTP head drafts ahead per step (0: off; needs the head
+    /// loaded). Output is the same either way: drafts are only kept where
+    /// the full model agrees (or, when sampling, with the matching probability).
+    pub mtp_drafts: usize,
     stop_ids: Vec<u32>,
 }
 
@@ -83,6 +88,9 @@ pub struct GenResult {
     pub ttft: f64,
     /// Seconds spent generating after the first token.
     pub decode_seconds: f64,
+    /// MTP: tokens drafted and drafts kept (0, 0 without MTP).
+    pub drafted: usize,
+    pub accepted: usize,
 }
 
 impl Engine {
@@ -105,6 +113,7 @@ impl Engine {
         Ok(Engine {
             max_context: 262_144,
             prefill_chunk: 2048,
+            mtp_drafts: 0,
             model,
             tokenizer,
             model_dir: dir.to_path_buf(),
@@ -172,15 +181,9 @@ impl Engine {
         on_event(Event::Started { prompt_tokens: ids.len(), effort });
         let t0 = Instant::now();
         // room for the prompt and a first stretch of output; the caches grow if needed
-        let mut st = self.model.new_state(ids.len() + req.max_tokens.min(4096))?;
-        // read the prompt in chunks, stopping early if the request is cancelled
-        let mut logits = Vec::new();
-        for chunk in ids.chunks(self.prefill_chunk.max(1)) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::cancelled("request cancelled while reading the prompt"));
-            }
-            logits = self.model.forward(&mut st, chunk, None)?;
-        }
+        let room = ids.len() + req.max_tokens.min(4096);
+        let mut producer = Generator::new(self, room)?;
+        producer.prefill(&ids, Some(cancel))?;
         let ttft = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
         let mut sampler = Sampler::new(params);
@@ -198,8 +201,7 @@ impl Engine {
                 finish = FinishReason::Cancelled;
                 break;
             }
-            let id = sampler.sample(&mut logits);
-            sampler.observe(id);
+            let id = producer.next(&mut sampler)?;
             out.push(id);
             if self.stop_ids.contains(&id) {
                 finish = FinishReason::Stop;
@@ -252,7 +254,6 @@ impl Engine {
             if out.len() >= req.max_tokens {
                 break;
             }
-            logits = self.model.forward(&mut st, &[id], None)?;
         }
         if !in_tools {
             held.push_str(&dec.finish());
@@ -284,8 +285,171 @@ impl Engine {
             effort,
             ttft,
             decode_seconds: t1.elapsed().as_secs_f64(),
+            drafted: producer.drafted,
+            accepted: producer.accepted,
         })
     }
+}
+
+/// Turns logits into tokens for one sequence: plain decoding (one forward
+/// pass per token) or, with `Engine::mtp_drafts > 0` and the MTP head
+/// loaded, speculative decoding: the head drafts a few tokens, one forward
+/// pass checks them all, and the state keeps only the accepted ones.
+pub struct Generator<'a> {
+    engine: &'a Engine,
+    pub st: SeqState,
+    /// logits for the next token (plain mode, or before the first token)
+    logits: Vec<f32>,
+    /// sampled but not yet run through the model
+    unfed: Option<u32>,
+    /// tokens decided but not yet returned
+    ready: VecDeque<u32>,
+    mtp: Option<MtpRun>,
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+struct MtpRun {
+    ms: MtpState,
+    drafts: usize,
+    /// main-model residual rows whose following token is known but which
+    /// the head hasn't seen yet, from position `p0`; `next` are those tokens
+    /// (the last one may still be missing: the token not sampled yet).
+    rows: Option<crate::backend::Tensor>,
+    p0: usize,
+    next: Vec<u32>,
+}
+
+impl<'a> Generator<'a> {
+    pub fn new(engine: &'a Engine, room: usize) -> Result<Generator<'a>> {
+        let st = engine.model.new_state(room)?;
+        let mtp = if engine.mtp_drafts > 0 {
+            engine.model.new_mtp_state(room)?.map(|ms| MtpRun { ms, drafts: engine.mtp_drafts.min(8), rows: None, p0: 0, next: Vec::new() })
+        } else {
+            None
+        };
+        Ok(Generator { engine, st, logits: Vec::new(), unfed: None, ready: VecDeque::new(), mtp, drafted: 0, accepted: 0 })
+    }
+
+    /// Is the MTP head drafting?
+    pub fn drafting(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Read the prompt (in chunks of `Engine::prefill_chunk`).
+    pub fn prefill(&mut self, ids: &[u32], cancel: Option<&AtomicBool>) -> Result<()> {
+        let model = &self.engine.model;
+        let chunk = self.engine.prefill_chunk.max(1);
+        let mut start = 0;
+        while start < ids.len() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(Error::cancelled("request cancelled while reading the prompt"));
+            }
+            let end = (start + chunk).min(ids.len());
+            let p0 = self.st.pos();
+            let out = model.forward_ex(&mut self.st, &ids[start..end], ForwardOpts { residuals: self.mtp.is_some(), ..Default::default() }, None)?;
+            self.logits = out.logits;
+            if let (Some(m), Some(res)) = (self.mtp.as_mut(), out.residuals) {
+                // the head sees (residual q, token q+1): every row whose next
+                // token is in the prompt now; the last waits for the first sample
+                let rows_known = if end < ids.len() { end - start } else { end - start - 1 };
+                if rows_known > 0 {
+                    let h = if rows_known == res.rows() { res.clone() } else { rows_of(model, &res, 0, rows_known)? };
+                    model.mtp_forward(&mut m.ms, &h, &ids[start + 1..start + 1 + rows_known], p0)?;
+                }
+                if end == ids.len() {
+                    m.rows = Some(rows_of(model, &res, res.rows() - 1, 1)?);
+                    m.p0 = p0 + res.rows() - 1;
+                    m.next.clear();
+                }
+            }
+            start = end;
+        }
+        if self.logits.is_empty() {
+            return Err(Error::invalid("empty prompt"));
+        }
+        Ok(())
+    }
+
+    /// The next token.
+    pub fn next(&mut self, sampler: &mut Sampler) -> Result<u32> {
+        if let Some(t) = self.ready.pop_front() {
+            return Ok(t);
+        }
+        let model = &self.engine.model;
+        let Some(x) = self.unfed else {
+            // the first token comes from the prompt's logits
+            let id = sampler.sample(&mut self.logits);
+            sampler.observe(id);
+            self.unfed = Some(id);
+            if let Some(m) = self.mtp.as_mut() {
+                m.next.push(id);
+            }
+            return Ok(id);
+        };
+        let Some(m) = self.mtp.as_mut() else {
+            self.logits = model.forward(&mut self.st, &[x], None)?;
+            let id = sampler.sample(&mut self.logits);
+            sampler.observe(id);
+            self.unfed = Some(id);
+            return Ok(id);
+        };
+        // Draft: the head catches up on the rows it hasn't seen (the last
+        // pairs the newest main residual with x), then runs on its own.
+        let rows = m.rows.take().ok_or_else(|| Error::backend("MTP: no residual rows"))?;
+        let (mut dl, mut h) = model.mtp_forward(&mut m.ms, &rows, &m.next, m.p0)?;
+        let x_pos = self.st.pos();
+        let mut drafts = Vec::with_capacity(m.drafts);
+        for j in 0..m.drafts {
+            let d = crate::sampling::argmax(&dl);
+            drafts.push(d);
+            if j + 1 < m.drafts {
+                (dl, h) = model.mtp_forward(&mut m.ms, &h, &[d], x_pos + j)?;
+            }
+        }
+        self.drafted += drafts.len();
+        // Verify all drafts in one pass.
+        let mut feed = vec![x];
+        feed.extend_from_slice(&drafts);
+        let out = model.forward_ex(&mut self.st, &feed, ForwardOpts { all_logits: true, residuals: true, undo: true }, None)?;
+        let vocab = model.cfg.vocab_size;
+        let mut emitted = Vec::with_capacity(feed.len());
+        for (i, &d) in drafts.iter().enumerate() {
+            let t = sampler.verify_draft(&mut out.logits[i * vocab..(i + 1) * vocab].to_vec(), d);
+            sampler.observe(t);
+            emitted.push(t);
+            if t != d {
+                break;
+            }
+        }
+        let a = emitted.iter().zip(&drafts).take_while(|(t, d)| t == d).count();
+        if a == drafts.len() {
+            let mut last = out.logits[drafts.len() * vocab..(drafts.len() + 1) * vocab].to_vec();
+            let t = sampler.sample(&mut last);
+            sampler.observe(t);
+            emitted.push(t);
+        }
+        self.accepted += a;
+        // keep x and the accepted drafts; the last emitted token is the new x
+        let undo = out.undo.ok_or_else(|| Error::backend("MTP: no undo record"))?;
+        model.commit(&mut self.st, undo, a + 1)?;
+        let res = out.residuals.ok_or_else(|| Error::backend("MTP: no residuals"))?;
+        m.rows = Some(if a + 1 == res.rows() { res } else { rows_of(model, &res, 0, a + 1)? });
+        m.p0 = x_pos;
+        m.next = emitted.clone();
+        self.unfed = emitted.last().copied();
+        let first = emitted[0];
+        self.ready.extend(emitted.into_iter().skip(1));
+        Ok(first)
+    }
+}
+
+/// Rows `start .. start+count` of a 2-D tensor, as a new tensor.
+fn rows_of(model: &Model, t: &crate::backend::Tensor, start: usize, count: usize) -> Result<crate::backend::Tensor> {
+    let be = model.backend.as_ref();
+    let out = be.zeros(t.dtype, &[count, t.cols()])?;
+    be.copy_rows(&out, 0, t, start, count)?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- scheduler

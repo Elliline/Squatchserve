@@ -25,6 +25,8 @@ use std::sync::Arc;
 pub struct EngineLoader {
     pub backend_setting: String,
     pub load_mtp: bool,
+    /// MTP drafts per step (0 = off).
+    pub mtp_drafts: usize,
     pub max_context: usize,
     pub max_queue: usize,
 }
@@ -47,6 +49,7 @@ impl LoadedModel for LoadedEngine {
             ("backend", Value::str(info.name)),
             ("device", Value::str(info.device)),
             ("max_context", Value::int(self.engine.max_context as i64)),
+            ("mtp_drafts", Value::int(self.engine.mtp_drafts as i64)),
             ("waiting", Value::int(self.scheduler.waiting() as i64)),
             ("load_seconds", Value::float((self.engine.model.load_seconds * 10.0).round() / 10.0)),
         ])
@@ -58,6 +61,7 @@ impl Loader for EngineLoader {
         let backend = backends::create(&self.backend_setting)?;
         let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp }).map_err(|e| e.message)?;
         engine.max_context = self.max_context;
+        engine.mtp_drafts = if self.load_mtp { self.mtp_drafts } else { 0 };
         let engine = Arc::new(engine);
         let scheduler = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: self.max_queue });
         Ok(Arc::new(LoadedEngine { engine, scheduler }))

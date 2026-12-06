@@ -621,10 +621,13 @@ impl Backend for VulkanBackend {
         let kb = self.stage(&bytes_u32(&keys))?;
         let ob = self.stage(&bytes_u32(&off))?;
         let out = self.act(&[n, qc])?;
-        // Few queries (decoding): split each query's keys over several
-        // workgroups so the whole GPU works, then merge the slices.
-        let most = off.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0);
-        let nchunk = if n * heads >= 256 { 1 } else { (256 / (n * heads)).clamp(1, most.div_ceil(64).max(1)) };
+        // Few queries (decoding, MTP verification): split each query's keys
+        // into a fixed number of slices so the whole GPU works, then merge
+        // them in a fixed order. The count depends only on `heads`, and each
+        // query's slices only on its own keys, so a query gets exactly the
+        // same result alone or in a batch of up to 16 (MTP's output then
+        // equals plain decoding's).
+        let nchunk = if n <= 16 { (256 / heads.max(1)).max(1) } else { 1 };
         let partial = if nchunk > 1 { Some(self.gpu.alloc(n * heads * nchunk * (head_dim + 2) * 4, true)?) } else { None };
         self.launch(
             "attention",

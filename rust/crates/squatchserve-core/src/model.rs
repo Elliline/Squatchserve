@@ -315,6 +315,61 @@ impl SeqState {
     }
 }
 
+/// What a forward pass keeps besides the cache updates (MTP drafting and
+/// verification need more than the last token's logits).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ForwardOpts {
+    /// Logits for every new token, not only the last.
+    pub all_logits: bool,
+    /// The hc-wide residual stream `[n, hc·hidden]` after the last layer
+    /// (before the final mixer): what the MTP head reads.
+    pub residuals: bool,
+    /// Keep what `Model::commit` needs to roll the recurrent state back to
+    /// fewer of the new tokens.
+    pub undo: bool,
+}
+
+pub struct ForwardOut {
+    /// float32 copies of the bf16 logits: `[vocab]` for the last token, or
+    /// `[n · vocab]` (row by row) with `all_logits`.
+    pub logits: Vec<f32>,
+    pub residuals: Option<Tensor>,
+    pub undo: Option<Undo>,
+}
+
+/// The state a speculative forward pass changed, to keep only some of its
+/// tokens (see `Model::commit`). Attention caches need nothing: their rows
+/// are indexed by position, so the next pass simply overwrites the rejected
+/// ones. Recurrent state (DeltaNet, convolutions) is rebuilt from a copy
+/// taken before the pass plus the inputs of the kept tokens.
+pub struct Undo {
+    p0: usize,
+    n: usize,
+    layers: Vec<UndoLayer>,
+}
+
+#[derive(Default)]
+struct UndoLayer {
+    /// DeltaNet: conv state before, conv inputs, recurrent state before,
+    /// and the delta rule's inputs (qkv after the convolution, g, beta).
+    conv_old: Option<Tensor>,
+    conv_in: Option<Tensor>,
+    rec_old: Option<Tensor>,
+    qkv: Option<Tensor>,
+    g: Option<Tensor>,
+    beta: Option<Tensor>,
+    /// n-gram (PLE) convolution: state before and its inputs.
+    ple_old: Option<Tensor>,
+    ple_in: Option<Tensor>,
+}
+
+/// The MTP head's own attention caches (one full-attention layer). Row `q`
+/// holds the head's keys for (main residual at position q, token q+1).
+pub struct MtpState {
+    capacity: usize,
+    layers: Vec<(Tensor, Tensor, Tensor, Tensor)>,
+}
+
 /// Wall time spent in each part of a forward pass (for the speed report).
 #[derive(Debug, Default, Clone)]
 pub struct Timings {
@@ -498,6 +553,11 @@ impl Model {
     /// Run new tokens through the model, updating the caches, and return the
     /// logits (float32 copies of the bf16 logits) for the last new token.
     pub fn forward(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<Vec<f32>> {
+        Ok(self.forward_ex(st, ids, ForwardOpts::default(), timings)?.logits)
+    }
+
+    /// `forward` keeping more (see `ForwardOpts`).
+    pub fn forward_ex(&self, st: &mut SeqState, ids: &[u32], opts: ForwardOpts, timings: Option<&mut Timings>) -> Result<ForwardOut> {
         if ids.is_empty() {
             return Err(Error::invalid("forward needs at least one token"));
         }
@@ -524,9 +584,11 @@ impl Model {
         self.dump("embed", &h);
         let mut hs = be.tile_cols(&h, c.hc_count)?;
         clock(&mut tm.embed, t);
+        let mut undo: Option<Undo> = opts.undo.then(|| Undo { p0, n, layers: Vec::with_capacity(self.layers.len()) });
 
         for (li, layer) in self.layers.iter().enumerate() {
             let ls = &mut st.layers[li];
+            let mut ul = UndoLayer::default();
             if li > 0 {
                 if let Some(h) = self.debug_feed(&format!("layer{}.out", li - 1))? {
                     hs = h;
@@ -534,7 +596,14 @@ impl Model {
             }
             if let Some(ple) = &layer.ple {
                 let t = Instant::now();
-                let add = self.ple_forward(ple, &hs, ls.ple_conv.as_ref().expect("ple state"), &st.tokens, ids)?;
+                let pc = ls.ple_conv.as_ref().expect("ple state");
+                if undo.is_some() {
+                    ul.ple_old = Some(self.copy_tensor(pc)?);
+                }
+                let (add, conv_in) = self.ple_forward(ple, &hs, pc, &st.tokens, ids)?;
+                if undo.is_some() {
+                    ul.ple_in = Some(conv_in);
+                }
                 self.dump(&format!("layer{li}.ple"), &add);
                 hs = be.binary(&hs, &add, Binary::Add, Broadcast::Same)?;
                 clock(&mut tm.ple, t);
@@ -546,7 +615,15 @@ impl Model {
             let t = Instant::now();
             let y = match (&layer.mixer, &ls.cache) {
                 (Mixer::DeltaNet(w), LayerCache::Linear { conv, rec }) => {
-                    let y = self.deltanet(w, &x, conv, rec, li)?;
+                    if undo.is_some() {
+                        ul.conv_old = Some(self.copy_tensor(conv)?);
+                        ul.rec_old = Some(self.copy_tensor(rec)?);
+                    }
+                    let (y, saved) = self.deltanet(w, &x, conv, rec, li)?;
+                    if undo.is_some() {
+                        let (conv_in, qkv, g, beta) = saved;
+                        (ul.conv_in, ul.qkv, ul.g, ul.beta) = (Some(conv_in), Some(qkv), Some(g), Some(beta));
+                    }
                     clock(&mut tm.deltanet, t);
                     y
                 }
@@ -569,12 +646,16 @@ impl Model {
             hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
             self.dump(&format!("layer{li}.out"), &hs);
             clock(&mut tm.hyper, t);
+            if let Some(u) = undo.as_mut() {
+                u.layers.push(ul);
+            }
         }
         st.tokens.extend_from_slice(ids);
+        let residuals = opts.residuals.then(|| hs.clone());
 
-        // Only the last token's logits are needed.
+        // Only the last token's logits are needed (unless all were asked for).
         let t = Instant::now();
-        let last = if n == 1 {
+        let last = if n == 1 || opts.all_logits {
             hs
         } else {
             let row = be.zeros(DType::BF16, &[1, c.hc_hidden()])?;
@@ -596,7 +677,155 @@ impl Model {
         if let Some(acc) = timings {
             acc.add(&tm);
         }
+        Ok(ForwardOut { logits: out, residuals, undo })
+    }
+
+    fn copy_tensor(&self, t: &Tensor) -> Result<Tensor> {
+        self.rows_of(t, 0, t.rows())
+    }
+
+    /// Rows `start .. start+count` of `t` as a new tensor.
+    fn rows_of(&self, t: &Tensor, start: usize, count: usize) -> Result<Tensor> {
+        let be = self.backend.as_ref();
+        // a whole copy keeps the shape (3-D states); a slice is [count, cols]
+        let shape = if start == 0 && count == t.rows() { t.shape.clone() } else { vec![count, t.cols()] };
+        let out = be.zeros(t.dtype, &shape)?;
+        if count > 0 {
+            be.copy_rows(&out, 0, t, start, count)?;
+        }
         Ok(out)
+    }
+
+    /// The state of a causal convolution after `keep` more inputs: the last
+    /// `hist` rows of (state before, inputs[0..keep]), written into `live`.
+    fn restore_conv(&self, live: &Tensor, old: &Tensor, inputs: &Tensor, keep: usize) -> Result<()> {
+        let be = self.backend.as_ref();
+        let hist = old.rows();
+        if hist == 0 {
+            return Ok(());
+        }
+        let fresh = be.zeros(old.dtype, &old.shape)?;
+        if keep >= hist {
+            be.copy_rows(&fresh, 0, inputs, keep - hist, hist)?;
+        } else {
+            be.copy_rows(&fresh, 0, old, keep, hist - keep)?;
+            if keep > 0 {
+                be.copy_rows(&fresh, hist - keep, inputs, 0, keep)?;
+            }
+        }
+        be.copy_rows(live, 0, &fresh, 0, hist)
+    }
+
+    /// Keep only the first `keep` tokens of the pass `undo` came from (MTP
+    /// verification rejected the rest): the sequence continues as if only
+    /// those had been run. `keep` must be at least 1.
+    pub fn commit(&self, st: &mut SeqState, undo: Undo, keep: usize) -> Result<()> {
+        if keep == 0 || st.pos() != undo.p0 + undo.n || undo.layers.len() != self.layers.len() {
+            return Err(Error::invalid("commit: this undo record doesn't belong to the last forward pass"));
+        }
+        if keep >= undo.n {
+            return Ok(());
+        }
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        st.tokens.truncate(undo.p0 + keep);
+        for (ls, ul) in st.layers.iter_mut().zip(&undo.layers) {
+            if let (Some(old), Some(inp), Some(pc)) = (&ul.ple_old, &ul.ple_in, ls.ple_conv.as_ref()) {
+                self.restore_conv(pc, old, inp, keep)?;
+            }
+            if let LayerCache::Linear { conv, rec } = &ls.cache {
+                let (Some(conv_old), Some(conv_in), Some(rec_old), Some(qkv), Some(g), Some(beta)) = (&ul.conv_old, &ul.conv_in, &ul.rec_old, &ul.qkv, &ul.g, &ul.beta) else {
+                    return Err(Error::backend("commit: missing DeltaNet undo data"));
+                };
+                self.restore_conv(conv, conv_old, conv_in, keep)?;
+                be.copy_rows(rec, 0, rec_old, 0, rec.rows())?;
+                // replay the kept tokens through the delta rule (output not needed)
+                let q = self.rows_of(qkv, 0, keep)?;
+                let gg = self.rows_of(g, 0, keep)?;
+                let bb = self.rows_of(beta, 0, keep)?;
+                be.delta_rule(&q, &gg, &bb, rec, c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The MTP head's caches, or None if the head isn't loaded.
+    pub fn new_mtp_state(&self, capacity: usize) -> Result<Option<MtpState>> {
+        let Some(mtp) = &self.mtp else { return Ok(None) };
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        let capacity = capacity.max(1).next_multiple_of(c.indexer_group);
+        let mut layers = Vec::new();
+        for _ in &mtp.layers {
+            layers.push((
+                be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
+                be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
+                be.zeros(DType::BF16, &[capacity, c.indexer_head_dim])?,
+                be.zeros(DType::BF16, &[capacity / c.indexer_group, c.indexer_head_dim])?,
+            ));
+        }
+        Ok(Some(MtpState { capacity, layers }))
+    }
+
+    /// The MTP head on `m` rows: row i pairs the residual `h[i]` (main model
+    /// or the head's own previous output) at position `p0 + i` with the
+    /// following token `next[i]`, and fills the head's cache row `p0 + i`.
+    /// Returns the logits for the token after `next[m-1]` (a draft) and the
+    /// head's residual for that last row (input to the next draft step).
+    pub fn mtp_forward(&self, ms: &mut MtpState, h: &Tensor, next: &[u32], p0: usize) -> Result<(Vec<f32>, Tensor)> {
+        let mtp = self.mtp.as_ref().ok_or_else(|| Error::invalid("the MTP head isn't loaded"))?;
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        let (m, d, hc, eps) = (next.len(), c.hidden_size, c.hc_count, c.rms_norm_eps);
+        if m == 0 || h.rows() != m || h.cols() != c.hc_hidden() {
+            return Err(Error::invalid("mtp_forward: residual rows don't match the tokens"));
+        }
+        if let Some(&bad) = next.iter().find(|&&t| t as usize >= c.vocab_size) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
+        }
+        // grow the head's caches if needed
+        if p0 + m > ms.capacity {
+            let g = c.indexer_group;
+            let new_cap = (p0 + m).max(ms.capacity * 2).next_multiple_of(g);
+            for (k, v, ir, ic) in ms.layers.iter_mut() {
+                let grow = |t: &Tensor, rows: usize, used: usize| -> Result<Tensor> {
+                    let n = be.zeros(t.dtype, &[rows, t.cols()])?;
+                    if used > 0 {
+                        be.copy_rows(&n, 0, t, 0, used)?;
+                    }
+                    Ok(n)
+                };
+                let used = p0.min(ms.capacity);
+                *k = grow(k, new_cap, used)?;
+                *v = grow(v, new_cap, used)?;
+                *ir = grow(ir, new_cap, used)?;
+                *ic = grow(ic, new_cap / g, used / g)?;
+            }
+            ms.capacity = new_cap;
+        }
+        // input: per stream s, fc_embedding(norm(emb(next))) + fc_hidden(norm(h)_s)
+        let e = be.rms_norm(&be.embedding(&self.embed, next)?, &mtp.pre_fc_norm_embedding, d, eps, true)?;
+        let fe = be.tile_cols(&be.linear(&e, &mtp.fc_embedding)?, hc)?;
+        let hn = be.rms_norm(h, &mtp.pre_fc_norm_hidden, c.hc_hidden(), eps, true)?;
+        let streams = Tensor::new(hn.dtype, vec![m * hc, d], hn.buf.clone());
+        let fh = be.linear(&streams, &mtp.fc_hidden)?;
+        let fh = Tensor::new(fh.dtype, vec![m, hc * d], fh.buf.clone());
+        let mut hs = be.binary(&fh, &fe, Binary::Add, Broadcast::Same)?;
+        let positions: Vec<u32> = (p0..p0 + m).map(|p| p as u32).collect();
+        let mut tm = Timings::default();
+        let li = self.layers.len();
+        for ((attn_hc, attn, mlp_hc, moe), (k, v, ir, ic)) in mtp.layers.iter().zip(ms.layers.iter()) {
+            let (x, iw) = self.hc_read(attn_hc, &hs)?;
+            let y = self.attention(attn, &x, &positions, p0, k, v, ir, ic, li)?;
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+            let (x, iw) = self.hc_read(mlp_hc, &hs)?;
+            let y = self.moe(moe, &x, &mut tm, false, li)?;
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+        }
+        let last = if m == 1 { hs } else { self.rows_of(&hs, m - 1, 1)? };
+        let (x, _) = self.hc_read(&mtp.mixer, &last)?;
+        let logits = be.to_host_f32(&be.linear(&x, &self.lm_head)?)?;
+        Ok((logits, last))
     }
 
     /// Debug helper: run one layer's MoE on a given input; returns
@@ -643,20 +872,22 @@ impl Model {
         Ok((x, iw))
     }
 
-    fn deltanet(&self, w: &DeltaNetWeights, x: &Tensor, conv_state: &Tensor, rec: &Tensor, li: usize) -> Result<Tensor> {
+    /// Returns the output and (conv input, delta-rule qkv, g, beta) for `Undo`.
+    #[allow(clippy::type_complexity)]
+    fn deltanet(&self, w: &DeltaNetWeights, x: &Tensor, conv_state: &Tensor, rec: &Tensor, li: usize) -> Result<(Tensor, (Tensor, Tensor, Tensor, Tensor))> {
         let be = self.backend.as_ref();
         let c = &self.cfg;
-        let qkv = be.linear(x, &w.in_qkv)?;
-        self.dump(&format!("layer{li}.dn.qkv"), &qkv);
+        let qkv_in = be.linear(x, &w.in_qkv)?;
+        self.dump(&format!("layer{li}.dn.qkv"), &qkv_in);
         let z = be.linear(x, &w.in_z)?;
         let b = be.linear(x, &w.in_b)?;
         let a = be.linear(x, &w.in_a)?;
-        let qkv = be.conv1d_causal(&qkv, &w.conv, conv_state, 1, true)?;
+        let qkv = be.conv1d_causal(&qkv_in, &w.conv, conv_state, 1, true)?;
         let (g, beta) = be.deltanet_gates(&a, &b, &w.a_log, &w.dt_bias)?;
         let o = be.delta_rule(&qkv, &g, &beta, rec, c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim)?;
         let o = be.gated_rms_norm(&o, &z, &w.norm, c.lin_v_dim, c.rms_norm_eps)?;
         self.dump(&format!("layer{li}.dn.normed"), &o);
-        be.linear(&o, &w.out)
+        Ok((be.linear(&o, &w.out)?, (qkv_in, qkv, g, beta)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -773,7 +1004,8 @@ impl Model {
         Ok(y)
     }
 
-    fn ple_forward(&self, w: &PleWeights, hs: &Tensor, conv_state: &Tensor, history: &[u32], ids: &[u32]) -> Result<Tensor> {
+    /// Returns the n-gram addition and the convolution's input (for `Undo`).
+    fn ple_forward(&self, w: &PleWeights, hs: &Tensor, conv_state: &Tensor, history: &[u32], ids: &[u32]) -> Result<(Tensor, Tensor)> {
         let be = self.backend.as_ref();
         let c = &self.cfg;
         let eps = c.rms_norm_eps;
@@ -786,7 +1018,7 @@ impl Model {
         let gv = be.ple_gate(&kn, &qn, &val, c.hc_count)?;
         let gvn = be.rms_norm(&gv, &w.norm_conv, c.hidden_size, eps, true)?;
         let conv = be.conv1d_causal(&gvn, &w.conv, conv_state, c.ngram_size, true)?;
-        be.binary(&gv, &conv, Binary::Add, Broadcast::Same)
+        Ok((be.binary(&gv, &conv, Binary::Add, Broadcast::Same)?, gvn))
     }
 }
 
