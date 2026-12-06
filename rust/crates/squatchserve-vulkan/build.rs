@@ -1,0 +1,50 @@
+//! Compiles shaders/kernels.comp to one SPIR-V module per kernel with glslc
+//! (from the Vulkan SDK / shaderc). Without glslc the checked-in modules in
+//! shaders/prebuilt/ are used, so the Rust build doesn't need the SDK.
+//! After changing kernels.comp, refresh them: `shaders/refresh-prebuilt.sh`.
+//!
+//! Settings: GLSLC (glslc to use; default `glslc` on PATH).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Every kernel in kernels.comp (compiled with -DKERNEL_<name>).
+pub const KERNELS: &[&str] = &[
+    "embedding", "strided_cols", "tile_cols", "gather_rows", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
+    "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention",
+    "index_scores", "gemv_bf16", "fp8_route_gemv", "gemm", "moe_combine", "ple_gate",
+];
+
+fn main() {
+    println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-env-changed=GLSLC");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".into());
+    let have_glslc = Command::new(&glslc).arg("--version").output().is_ok_and(|o| o.status.success());
+    let prebuilt = Path::new("shaders/prebuilt");
+    let mut table = String::from("pub static SHADERS: &[(&str, &[u8])] = &[\n");
+    for k in KERNELS {
+        let spv = out.join(format!("{k}.spv"));
+        if have_glslc {
+            let o = Command::new(&glslc)
+                .args(["-fshader-stage=compute", "--target-env=vulkan1.3", "-O", &format!("-DKERNEL_{k}"), "-o"])
+                .arg(&spv)
+                .arg("shaders/kernels.comp")
+                .output()
+                .unwrap_or_else(|e| panic!("can't run {glslc}: {e}"));
+            if !o.status.success() {
+                panic!("glslc failed on kernel {k}:\n{}", String::from_utf8_lossy(&o.stderr));
+            }
+            let fresh = std::fs::read(&spv).unwrap();
+            if std::fs::read(prebuilt.join(format!("{k}.spv"))).ok().as_deref() != Some(&fresh[..]) {
+                println!("cargo:warning=shaders/prebuilt/{k}.spv is out of date; run shaders/refresh-prebuilt.sh");
+            }
+        } else {
+            let src = prebuilt.join(format!("{k}.spv"));
+            std::fs::copy(&src, &spv).unwrap_or_else(|e| panic!("no glslc and no {}: {e}", src.display()));
+        }
+        table += &format!("    (\"{k}\", include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{k}.spv\"))),\n");
+    }
+    table += "];\n";
+    std::fs::write(out.join("shaders.rs"), table).unwrap();
+}

@@ -9,13 +9,14 @@ Every crate the workspace uses directly is pinned with `=x.y.z` in
 re-check this list: `cargo metadata --format-version 1` (the list below was
 made from it on 2026-12-05).
 
-## Rust crates (18 in total, all "MIT OR Apache-2.0", we use them under MIT)
+## Rust crates (19 in total, all "MIT OR Apache-2.0", we use them under MIT)
 
 | Crate | Version | License | Used by | Why |
 |---|---|---|---|---|
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 | core | Unicode letter/mark/number/space tables for the tokenizer's pre-split (the same tables Qwen's tiktoken regex engine uses) |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | core | memory-map the safetensors files (the 20 GB n-gram table stays on disk) |
-| libc | 0.2.191 | MIT OR Apache-2.0 | (via memmap2) | system calls |
+| libc | 0.2.191 | MIT OR Apache-2.0 | vulkan (and via memmap2) | system calls; `dlopen` of the Vulkan loader |
+| ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 | vulkan | Vulkan types and function tables. Used with `default-features = false` (only `std`): its `loaded` feature would pull in `libloading` (ISC), so the backend opens `libvulkan.so.1` itself with `libc::dlopen`. No other dependencies. |
 | tiny_http | 0.12.0 | MIT OR Apache-2.0 | server | the HTTP server |
 | ascii | 1.1.0 | Apache-2.0 OR MIT | (via tiny_http) | |
 | chunked_transfer | 1.5.0 | MIT OR Apache-2.0 | (via tiny_http) | streaming responses |
@@ -46,6 +47,9 @@ Deliberately not used, and why:
 - **cudarc and other CUDA binding crates**: cudarc needs `libloading` (ISC).
   The ~25 CUDA driver and cuBLAS functions used are declared by hand in
   `cuda/src/ffi.rs`.
+- **vulkano, wgpu, gpu-allocator**: large dependency trees (and wgpu has no
+  bf16/8-bit storage or 64-bit device addresses in its shading language);
+  `ash` plus a small chunk allocator in `vulkan/src/device.rs` is enough.
 - **rayon, tokio**: the CPU backend uses `std::thread::scope`, the server one
   thread per connection.
 
@@ -58,10 +62,13 @@ Deliberately not used, and why:
 | CUDA toolkit: nvcc, cuBLAS | 13.0 | NVIDIA CUDA EULA (proprietary; installed separately) | cuda crate only: nvcc builds the kernels, cuBLAS does the bf16 matrix products |
 | NVIDIA driver (libcuda) | 580.173 | NVIDIA driver license (proprietary; installed separately) | cuda crate only |
 
+| Vulkan loader (libvulkan.so.1) and driver (Mesa RADV on Halo) | Fedora packages on Halo: vulkan-loader 1.4.341, mesa-vulkan-drivers 26.2.5 | Apache-2.0 (loader) / MIT (Mesa) | vulkan crate only, opened at run time |
+| glslc (shaderc) | Fedora package glslc 2026.1 on Halo | Apache-2.0 | vulkan crate build only; without it the checked-in SPIR-V in `vulkan/shaders/prebuilt/` is used |
+
 The CUDA pieces are linked from the machine's own installation at build
-and run time and are not part of the SquatchServe repository. The ROCm,
-Vulkan and Metal stubs have no dependencies yet; their READMEs say which
-(MIT/Apache) libraries they are expected to use.
+and run time and are not part of the SquatchServe repository. The Vulkan
+loader and driver are opened at run time (`dlopen`), so building the
+Vulkan crate needs neither. The Metal stub has no dependencies yet.
 
 ## Model and test data
 

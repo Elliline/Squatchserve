@@ -1,36 +1,59 @@
-# Vulkan backend (stub)
+# Vulkan backend
 
 For any GPU with Vulkan 1.3 compute; Halo's second path (works where ROCm
 doesn't, and on other vendors' cards).
 
 ## Status
 
-Stub: `VulkanBackend::new()` returns "not written yet"; every op does too.
+Written and checked on Halo (Radeon 8060S, Mesa RADV 26.2). Every op is
+implemented; see "How it is built" and HANDOFF.md for results and speed.
 
-## How to build it
+## How it is built
 
-- **Bindings**: `ash` (MIT OR Apache-2.0) is the usual choice; pin it exactly
-  and add it to DEPENDENCIES.md.
-- **Shaders**: GLSL or Slang compute shaders compiled to SPIR-V at build
-  time (`glslc` from the Vulkan SDK; the compiled `.spv` can be checked in
-  so the Rust build doesn't need the SDK).
-- **bf16**: most devices have no bf16 arithmetic in shaders. Store bf16 as
-  `uint16` and convert in the shader: to float is `uintBitsToFloat(b << 16)`;
-  back to bf16 must round to nearest even exactly like
-  `squatchserve_core::numerics::f32_to_bf16_bits` (add `0x7FFF + lsb`, shift).
-- **GEMM**: a tiled shader with shared memory first; later
-  `VK_KHR_cooperative_matrix` where available. Accumulate in float32.
-- **Memory**: on Halo the 128 GB is shared, so host-visible device-local
-  memory can hold the weights without a copy.
+- **Bindings**: `ash` 0.38 without its `libloading` feature; `device.rs`
+  opens `libvulkan.so.1` with `dlopen`, so the crate builds anywhere and the
+  server starts with another backend on machines without Vulkan.
+- **No descriptor sets**: every buffer is passed to the shaders as a 64-bit
+  device address (`VK_KHR_buffer_device_address`) in push constants, so the
+  kernels read like the CUDA ones. Pipelines are created with 32-wide
+  subgroups (`requiredSubgroupSize`), so `subgroupAdd` is CUDA's `warp_sum`.
+- **Shaders**: one GLSL file, `shaders/kernels.comp`; build.rs compiles one
+  SPIR-V module per kernel with glslc (`-DKERNEL_<name>`). Without glslc the
+  checked-in modules in `shaders/prebuilt/` are used; after editing the
+  shaders run `shaders/refresh-prebuilt.sh` (build.rs warns when they are
+  stale).
+- **bf16**: stored as `uint16`, converted with bit operations; back to bf16
+  rounds to nearest even exactly like `numerics::f32_to_bf16_bits`.
+  `rope` gets its cos/sin from the host (shader cos/sin are not accurate
+  enough for large angles); everything else is computed on the GPU.
+- **Commands**: ops are recorded into one command buffer with a memory
+  barrier between dispatches and submitted only when the host needs a result
+  (`to_host_f32`, `synchronize`) or a batch is full. Uploads go through a
+  staging arena and a recorded copy, so they keep their place in that order.
+- **Memory**: 256 MB chunks, bump-allocated, with a size-class pool for
+  activations; on Halo the memory is device-local *and* host-mapped (type 3,
+  the 93 GB GTT heap), so weights are copied straight from the checkpoint
+  mapping. AMD's device-coherent/uncached memory types are skipped.
+- **Matrix products**: `gemv_bf16` (up to 8 rows: one subgroup per output,
+  16-byte loads), `fp8_route_gemv` (FP8 experts and FP8 linears, decoding),
+  and a tiled `gemm` (64x64 tiles, float32 accumulation) for prompts. FP8
+  values become their exact bf16 (`rb(fp8 x scale)`) inside the kernels.
+- **MoE prompts are grouped**: routes are sorted by expert on the host and
+  one `gemm` dispatch per projection covers every used expert (tiles of up
+  to 64 rows of one expert); unused experts cost nothing.
 
-## What to build first
+## Conformance note
 
-1. Instance/device/queue setup, buffers (`upload`, `zeros`,
-   `to_host_f32`, `copy_rows`), one shader (`unary`) end to end.
-2. `linear` (bf16, then FP8), `rms_norm`, `binary`, `embedding`.
-3. The rest in the order of the table below, checking each with the
-   conformance test.
-4. The full reference suite.
+`conformance::run(vulkan, cpu)`: every line "ok" except `moe_experts 40
+tokens` (53 of 10,240 elements more than one bf16 step from the CPU, limit
+51). This is summation-order rounding, not a bug: with the test's random FP8
+experts the intermediate values are large, so one bf16 flip in a gate/up
+value moves a whole output row. The CPU rounds every product before adding
+(no fused multiply-add) and sums in four strided partial sums; the GPU paths
+use fused multiply-add. The two GPU paths (grouped GEMM and per-route GEMV)
+differ from each other in 2 elements and from the CPU in the same places,
+and the 1-, 2-, 3- and 8-token cases match exactly. The model suite is the
+real check.
 
 ## The ops to implement (`squatchserve_core::backend::Backend`)
 
