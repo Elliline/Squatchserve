@@ -13,7 +13,7 @@ fn main() {
     let steps: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(32);
     let plen: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap());
-    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: std::env::var("MTP").is_ok() }).unwrap();
+    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: std::env::var("MTP").is_ok(), ..Default::default() }).unwrap();
     let ids: Vec<u32> = (0..plen as u32).map(|i| 1000 + (i * 37) % 5000).collect();
     let mut st = model.new_state(plen + steps + 8).unwrap();
     if std::env::var("PREFILL").is_ok() {

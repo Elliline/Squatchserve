@@ -241,7 +241,7 @@ pub fn run_suite(backend: Arc<dyn Backend>, model_dir: &Path, out_dir: Option<&P
     let reference = Reference::load(&reference_dir())?;
     let name = backend.name().to_string();
     let _ = writeln!(log, "loading the model on {name} ...");
-    let mut engine = Engine::load(model_dir, backend, &LoadOptions { load_mtp: false })?;
+    let mut engine = Engine::load(model_dir, backend, &LoadOptions { load_mtp: false, ..Default::default() })?;
     // Read prompts in 1,000-token pieces (edges don't line up with the
     // indexer's 4-token groups), so chunked prompt reading is checked too.
     engine.prefill_chunk = 1000;

@@ -14,7 +14,7 @@ use crate::backend::*;
 use crate::numerics::{bf16_to_f32, quantize_fp8_block};
 use crate::config::{LayerKind, Qwen4Config};
 use crate::error::{Error, Result};
-use crate::ple::NgramTable;
+use crate::ple::{mem_available, plenty_of_memory, NgramTable, PlePrefetch, PREFETCH_HEADROOM};
 use crate::safetensors::{Checkpoint, StDtype};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,11 +103,14 @@ pub struct MtpWeights {
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
     pub load_mtp: bool,
+    /// Reading the n-gram table into memory after loading; the default
+    /// comes from SQUATCHSERVE_PLE_PREFETCH, else `Auto`.
+    pub ple_prefetch: PlePrefetch,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { load_mtp: true }
+        LoadOptions { load_mtp: true, ple_prefetch: PlePrefetch::from_env() }
     }
 }
 
@@ -415,7 +418,18 @@ pub struct SeqState {
     /// Tokens processed so far (the n-gram table needs the last few).
     pub tokens: Vec<u32>,
     capacity: usize,
+    /// The caches never grow past this many tokens (unless a single call
+    /// needs more): set it to the prompt plus max_tokens so doubling can't
+    /// reserve far more GPU memory than the request can use.
+    limit: usize,
     layers: Vec<LayerState>,
+}
+
+impl SeqState {
+    /// Cap how far the caches may grow (see `limit`).
+    pub fn set_limit(&mut self, tokens: usize) {
+        self.limit = tokens;
+    }
 }
 
 enum LayerCache {
@@ -524,12 +538,37 @@ impl Model {
             None
         };
         let inv_freq = cfg.inv_freq();
-        // Warm the n-gram tables into the page cache in the background
-        // (SQUATCHSERVE_PLE_PREFETCH=0 turns it off).
-        if std::env::var("SQUATCHSERVE_PLE_PREFETCH").map_or(true, |v| v != "0") {
-            let tables: Vec<NgramTable> = layers.iter().filter_map(|l| l.ple.as_ref().map(|p| p.table.clone())).collect();
-            if !tables.is_empty() {
-                let _ = std::thread::Builder::new().name("ple-prefetch".into()).spawn(move || tables.iter().for_each(NgramTable::prefetch_all));
+        // Warm the n-gram tables into the page cache in the background, if
+        // the setting and free memory allow (see PlePrefetch). Checked after
+        // the weights are placed: on unified-memory GPUs they come out of the
+        // same RAM.
+        let mode = opts.ple_prefetch;
+        let tables: Vec<NgramTable> = layers.iter().filter_map(|l| l.ple.as_ref().map(|p| p.table.clone())).collect();
+        if !tables.is_empty() && mode != PlePrefetch::Never {
+            let total: u64 = tables.iter().map(NgramTable::bytes).sum();
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            if mode == PlePrefetch::Auto && !plenty_of_memory(mem_available(), total) {
+                eprintln!(
+                    "ple-prefetch: skipped (auto): {:.1} GB free, needs {:.1} GB table + {:.0} GB spare; rows read from disk on demand",
+                    gb(mem_available().unwrap_or(0)),
+                    gb(total),
+                    gb(PREFETCH_HEADROOM)
+                );
+            } else {
+                let _ = std::thread::Builder::new().name("ple-prefetch".into()).spawn(move || {
+                    let mut done = 0u64;
+                    for t in &tables {
+                        let later = total - done - t.bytes();
+                        let read = t.prefetch(|left| mode == PlePrefetch::Always || plenty_of_memory(mem_available(), left + later));
+                        done += read;
+                        if read < t.bytes() {
+                            break;
+                        }
+                    }
+                    if done < total {
+                        eprintln!("ple-prefetch: stopped after {:.1} of {:.1} GB: free memory fell below what was left + {:.0} GB spare", gb(done), gb(total), gb(PREFETCH_HEADROOM));
+                    }
+                });
             }
         }
         backend.synchronize()?;
@@ -595,17 +634,23 @@ impl Model {
             };
             layers.push(LayerState { cache, ple_conv });
         }
-        Ok(SeqState { tokens: Vec::new(), capacity, layers })
+        Ok(SeqState { tokens: Vec::new(), capacity, limit: usize::MAX, layers })
     }
 
     /// Grow the attention caches so `needed` tokens fit.
+    /// Grow `st` now so `needed` tokens fit (the scheduler does this before
+    /// a batched step, so one sequence's failure doesn't fail the batch).
+    pub fn reserve(&self, st: &mut SeqState, needed: usize) -> Result<()> {
+        self.ensure_capacity(st, needed)
+    }
+
     fn ensure_capacity(&self, st: &mut SeqState, needed: usize) -> Result<()> {
         if needed <= st.capacity {
             return Ok(());
         }
         let be = self.backend.as_ref();
         let g = self.cfg.indexer_group;
-        let new_cap = needed.max(st.capacity * 2).next_multiple_of(g);
+        let new_cap = needed.max((st.capacity * 2).min(st.limit)).next_multiple_of(g);
         let used = st.pos();
         for ls in st.layers.iter_mut() {
             if let LayerCache::Attn { k, v, idx_raw, idx_comp } = &mut ls.cache {
@@ -630,6 +675,103 @@ impl Model {
     /// logits (float32 copies of the bf16 logits) for the last new token.
     pub fn forward(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<Vec<f32>> {
         Ok(self.forward_hidden(st, ids, timings)?.0)
+    }
+
+    /// One decode step for several sequences together: `ids[i]` is the
+    /// next token of `states[i]`. Returns each sequence's logits. The weight
+    /// reads are shared; each sequence keeps its own caches and states. On a
+    /// batch-invariant backend (`Backend::batch_invariant`) row i is exactly
+    /// what `forward(states[i], &[ids[i]])` gives.
+    pub fn forward_batch(&self, states: &mut [&mut SeqState], ids: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let n = ids.len();
+        if n == 0 || states.len() != n {
+            return Err(Error::invalid("forward_batch needs one token per sequence"));
+        }
+        if let Some(&bad) = ids.iter().find(|&&t| t as usize >= self.cfg.vocab_size) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
+        }
+        if self.dump.is_some() {
+            return Err(Error::invalid("forward_batch doesn't support dumps"));
+        }
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        for st in states.iter_mut() {
+            let need = st.pos() + 1;
+            self.ensure_capacity(st, need)?;
+        }
+        let positions: Vec<u32> = states.iter().map(|s| s.pos() as u32).collect();
+        let h = be.embedding(&self.embed, ids)?;
+        let mut hs = be.tile_cols(&h, c.hc_count)?;
+        for (li, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                let mut rows = Vec::new();
+                for (st, &id) in states.iter().zip(ids) {
+                    rows.extend(ple.table.row_ids(&st.tokens, &[id]));
+                }
+                let emb = ple.table.gather(&rows)?;
+                let emb = be.upload(HostData::Bf16(&emb), &[n, c.ple_embed_dim])?;
+                let eps = c.rms_norm_eps;
+                let kn = be.rms_norm(&be.linear(&emb, &ple.key)?, &ple.norm_key, c.hidden_size, eps, true)?;
+                let val = be.linear(&emb, &ple.value)?;
+                let qn = be.rms_norm(&hs, &ple.norm_query, c.hidden_size, eps, true)?;
+                let gv = be.ple_gate(&kn, &qn, &val, c.hc_count)?;
+                let gvn = be.rms_norm(&gv, &ple.norm_conv, c.hidden_size, eps, true)?;
+                let pst: Vec<&Tensor> = states.iter().map(|s| s.layers[li].ple_conv.as_ref().expect("ple state")).collect();
+                let conv = crate::fused::per_row(be, &gvn, n, &mut |i, r| be.conv1d_causal(r, &ple.conv, pst[i], c.ngram_size, true))?;
+                let add = be.binary(&gv, &conv, Binary::Add, Broadcast::Same)?;
+                hs = be.binary(&hs, &add, Binary::Add, Broadcast::Same)?;
+            }
+            let (x, iw) = self.hc_read(&layer.attn_hc, &hs)?;
+            let y = match &layer.mixer {
+                Mixer::DeltaNet(w) => {
+                    let mut sts = Vec::with_capacity(n);
+                    for s in states.iter() {
+                        match &s.layers[li].cache {
+                            LayerCache::Linear { conv, rec } => sts.push((conv, rec)),
+                            _ => return Err(Error::backend("layer cache doesn't match the layer type")),
+                        }
+                    }
+                    be.deltanet_rows(&x, &self.deltanet_params(w), &sts)?
+                }
+                Mixer::Attention(w) => {
+                    let mut cs = Vec::with_capacity(n);
+                    for s in states.iter() {
+                        match &s.layers[li].cache {
+                            LayerCache::Attn { k, v, idx_raw, idx_comp } => cs.push((k, v, idx_raw, idx_comp)),
+                            _ => return Err(Error::backend("layer cache doesn't match the layer type")),
+                        }
+                    }
+                    let caches: Vec<(&Tensor, &Tensor, &Tensor)> = cs.iter().map(|c| (c.0, c.1, c.2)).collect();
+                    let (q, gate, iq) = be.attn_project_rows(&x, &self.attn_params(w), &positions, &caches)?;
+                    let row = |t: &Tensor, i: usize| -> Result<Tensor> {
+                        let r = be.empty(t.dtype, &[1, t.cols()])?;
+                        be.copy_rows(&r, 0, t, i, 1)?;
+                        Ok(r)
+                    };
+                    let mut atts = Vec::with_capacity(n);
+                    for (i, cc) in cs.iter().enumerate() {
+                        let p = positions[i];
+                        atts.push(self.attn_core(w, &row(&q, i)?, &row(&gate, i)?, &row(&iq, i)?, &[p], p as usize, cc.0, cc.1, cc.2, cc.3)?);
+                    }
+                    let att = crate::fused::stack_rows(be, &atts.iter().collect::<Vec<_>>())?;
+                    be.linear(&att, &w.o)?
+                }
+            };
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+            let (x, iw) = self.hc_read(&layer.mlp_hc, &hs)?;
+            let y = be.moe(&x, &self.moe_params(&layer.moe))?;
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+        }
+        for (st, &id) in states.iter_mut().zip(ids) {
+            st.tokens.push(id);
+        }
+        let (x, _) = self.hc_read(&self.final_hc, &hs)?;
+        let logits = be.to_host_f32(&be.linear(&x, &self.lm_head)?)?;
+        let v = c.vocab_size;
+        if logits.len() != n * v {
+            return Err(Error::backend("forward_batch: unexpected logits size"));
+        }
+        Ok(logits.chunks_exact(v).map(<[f32]>::to_vec).collect())
     }
 
     /// `forward`, also returning the pre-mixer streams `[n, S·D]` of the
@@ -1039,12 +1181,23 @@ impl Model {
         li: usize,
     ) -> Result<Tensor> {
         let be = self.backend.as_ref();
+        let (q, gate, iq) = be.attn_project(x, &self.attn_params(w), positions, p0, kc, vc, idx_raw)?;
+        let att = self.attn_core(w, &q, &gate, &iq, positions, p0, kc, vc, idx_raw, idx_comp)?;
+        self.dump(&format!("layer{li}.attn.gated"), &att);
+        be.linear(&att, &w.o)
+    }
+
+    /// Attention after the projections (the caches already hold this
+    /// step's keys): indexer keys for finished groups, key selection, gated
+    /// attention. Returns the input of the output projection.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_core(&self, w: &AttnWeights, q: &Tensor, gate: &Tensor, iq: &Tensor, positions: &[u32], p0: usize, kc: &Tensor, vc: &Tensor, idx_raw: &Tensor, idx_comp: &Tensor) -> Result<Tensor> {
+        let be = self.backend.as_ref();
         let c = &self.cfg;
         let (h, hkv, hd, rot) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim);
         let n = positions.len();
         let eps = c.rms_norm_eps;
-
-        let (q, gate, iq) = be.attn_project(x, &self.attn_params(w), positions, p0, kc, vc, idx_raw)?;
+        let (q, gate, iq) = (q.clone(), gate.clone(), iq.clone());
 
         // Indexer: compressed keys for each finished group of `gs` tokens.
         let (hi, di, gs) = (c.indexer_heads, c.indexer_head_dim, c.indexer_group);
@@ -1073,8 +1226,7 @@ impl Model {
             let queries: Vec<AttnQuery> = positions.iter().map(|&p| AttnQuery { pos: p as usize, keys: KeySelection::Causal }).collect();
             be.attention_gated(&q, &gate, kc, vc, &queries, h, hkv, hd, gs, scale)?
         };
-        self.dump(&format!("layer{li}.attn.gated"), &att);
-        be.linear(&att, &w.o)
+        Ok(att)
     }
 
     fn moe(&self, w: &MoeWeights, x: &Tensor, tm: &mut Timings, timed: bool, li: usize) -> Result<Tensor> {

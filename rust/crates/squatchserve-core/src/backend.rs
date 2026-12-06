@@ -468,6 +468,39 @@ pub trait Backend: Send + Sync {
         crate::fused::attention_gated(self, q, gate, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)
     }
 
+    /// `deltanet` for several sequences at one token each: row i of `x`
+    /// uses and updates `states[i]` (conv state, recurrent state). Row i of
+    /// the result is what `deltanet` gives for that row alone.
+    fn deltanet_rows(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, states: &[(&Tensor, &Tensor)]) -> Result<Tensor> {
+        crate::fused::per_row(self, x, states.len(), &mut |i, r| self.deltanet(r, p, states[i].0, states[i].1))
+    }
+
+    /// `attn_project` for several sequences at one token each: row i is at
+    /// `positions[i]` and writes into `caches[i]` (k, v, raw indexer keys).
+    /// Row i of each result is what `attn_project` gives for that row alone.
+    #[allow(clippy::type_complexity)]
+    fn attn_project_rows(&self, x: &Tensor, p: &crate::fused::AttnParams, positions: &[u32], caches: &[(&Tensor, &Tensor, &Tensor)]) -> Result<(Tensor, Tensor, Tensor)> {
+        self.attn_project_rows_default(x, p, positions, caches)
+    }
+
+    /// The default `attn_project_rows`: each row through `attn_project`.
+    #[allow(clippy::type_complexity)]
+    fn attn_project_rows_default(&self, x: &Tensor, p: &crate::fused::AttnParams, positions: &[u32], caches: &[(&Tensor, &Tensor, &Tensor)]) -> Result<(Tensor, Tensor, Tensor)> {
+        if positions.len() != x.rows() || caches.len() != x.rows() {
+            return Err(crate::error::Error::backend("attn_project_rows: one position and cache per row"));
+        }
+        let mut parts = Vec::with_capacity(x.rows());
+        for (i, c) in caches.iter().enumerate() {
+            let r = self.empty(x.dtype, &[1, x.cols()])?;
+            self.copy_rows(&r, 0, x, i, 1)?;
+            parts.push(self.attn_project(&r, p, &positions[i..i + 1], positions[i] as usize, c.0, c.1, c.2)?);
+        }
+        let q = crate::fused::stack_rows(self, &parts.iter().map(|t| &t.0).collect::<Vec<_>>())?;
+        let g = crate::fused::stack_rows(self, &parts.iter().map(|t| &t.1).collect::<Vec<_>>())?;
+        let iq = crate::fused::stack_rows(self, &parts.iter().map(|t| &t.2).collect::<Vec<_>>())?;
+        Ok((q, g, iq))
+    }
+
     /// Sparse gated attention: query i (at `positions[i]`) keeps the
     /// `budget_groups` finished groups with the highest `scores[i]` (from
     /// `index_scores`, `[n, ldm]`; equal scores: lower group first, by

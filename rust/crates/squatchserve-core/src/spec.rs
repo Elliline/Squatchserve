@@ -157,6 +157,14 @@ impl<'a> MtpDecoder<'a> {
         Ok(())
     }
 
+    /// Stop drafting and hand over the main model's state, to continue
+    /// with plain decoding: it holds every token returned so far except the
+    /// last one (that one is the next input). Valid after `start`, between
+    /// steps.
+    pub fn into_state(self) -> SeqState {
+        self.st
+    }
+
     /// One draft + verify step: the next tokens (at least one).
     pub fn step(&mut self) -> Result<Vec<u32>> {
         let (model, k) = (self.model, self.k);

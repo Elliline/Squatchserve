@@ -101,7 +101,7 @@ fn main() {
     let decode: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(128);
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap());
     let t = Instant::now();
-    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false }).unwrap();
+    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
     println!("model loaded in {:.1} s ({:.1} min)", t.elapsed().as_secs_f64(), t.elapsed().as_secs_f64() / 60.0);
     let info = squatchserve_core::backend::Backend::info(be.as_ref());
     println!("device: {} ({:.1} GB free of {:.1} GB after loading)", info.device, info.memory_free.unwrap_or(0) as f64 / 1e9, info.memory_total.unwrap_or(0) as f64 / 1e9);

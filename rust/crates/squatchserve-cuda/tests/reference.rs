@@ -1,12 +1,25 @@
 //! The shared correctness suite on the CUDA backend.
-//!   SQUATCHSERVE_MODEL_DIR=<Qwen4-35B-A3B-FP8 folder> cargo test -p squatchserve-cuda --release -- --ignored --nocapture
+//!   SQUATCHSERVE_MODEL_DIR=<Qwen4-35B-A3B-FP8 folder> cargo test -p squatchserve-cuda --release -- --ignored --nocapture --test-threads=1
+//!
+//! Every test here takes `one_at_a_time()` first, so they run one after
+//! another even without --test-threads=1: each of the model tests places
+//! 26-40 GB on the GPU, and on Sparky (unified memory) that is pinned system
+//! RAM the kernel can't reclaim. Run in parallel on 2026-12-05 they asked for
+//! about 146 GB of a 128 GB machine, and it had to be power-cycled.
 
 use squatchserve_core::reference::run_suite;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static GPU: Mutex<()> = Mutex::new(());
+    // a failed test poisons the lock; the next one still runs
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[test]
 #[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
 fn reference_suite_cuda() {
+    let _gpu = one_at_a_time();
     let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
     let out = std::env::var_os("SQUATCHSERVE_SUITE_OUT").map(std::path::PathBuf::from);
     let backend = squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU");
@@ -18,6 +31,7 @@ fn reference_suite_cuda() {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn ops_match_the_cpu_backend() {
+    let _gpu = one_at_a_time();
     let gpu = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
     let cpu = Arc::new(squatchserve_cpu::CpuBackend::new());
     let results = squatchserve_core::conformance::run(gpu, cpu).unwrap();
@@ -28,6 +42,7 @@ fn ops_match_the_cpu_backend() {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn small_batches_are_batch_invariant() {
+    let _gpu = one_at_a_time();
     let gpu: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
     for rows in [2usize, 3, 4, 8] {
         let results = squatchserve_core::conformance::batch_invariance(gpu.clone(), rows).unwrap();
@@ -48,12 +63,13 @@ fn reference_prompts() -> Vec<(String, Vec<u32>, Vec<u32>)> {
 #[test]
 #[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
 fn mtp_matches_greedy() {
+    let _gpu = one_at_a_time();
     use squatchserve_core::backend::Backend;
     use squatchserve_core::model::{LoadOptions, Model, VerifyCkpt};
     use squatchserve_core::spec::{greedy, greedy_mtp};
     let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
-    let model = Model::load(dir.as_ref(), be.clone(), &LoadOptions { load_mtp: true }).unwrap();
+    let model = Model::load(dir.as_ref(), be.clone(), &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
     let prompts = reference_prompts();
     // 1. a batch of 2..=8 tokens vs the same tokens one at a time: the
     //    streams before the final mixer, every bit
@@ -95,6 +111,7 @@ fn mtp_matches_greedy() {
 #[test]
 #[ignore = "needs an NVIDIA GPU and the NVFP4 model (SQUATCHSERVE_NVFP4_DIR)"]
 fn nvfp4_within_4bit_tolerance() {
+    let _gpu = one_at_a_time();
     let dir = std::env::var_os("SQUATCHSERVE_NVFP4_DIR").expect("set SQUATCHSERVE_NVFP4_DIR to the NVFP4 snapshot folder");
     let backend = squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU");
     let report = run_suite(Arc::new(backend), dir.as_ref(), None, &mut std::io::stderr()).unwrap();
@@ -106,4 +123,130 @@ fn nvfp4_within_4bit_tolerance() {
         assert!(p.max_logit_diff <= 8.0, "{}: logits off by {}", p.id, p.max_logit_diff);
     }
     eprintln!("NVFP4 4-bit tolerance: PASS (no clear-choice token differs, logits within 8)");
+}
+
+/// Several conversations decoded together (Model::forward_batch) must give
+/// each one bit for bit the logits it gets decoded alone, for 2, 3, 4 and 8
+/// sequences at different positions (one past the indexer's 2,048-token
+/// budget, so its key selection runs in the batch too).
+#[test]
+#[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn batched_decoding_matches_alone() {
+    let _gpu = one_at_a_time();
+    use squatchserve_core::model::{LoadOptions, Model, SeqState};
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let model = Model::load(dir.as_ref(), be, &LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
+    let mut prompts: Vec<Vec<u32>> = reference_prompts().into_iter().map(|p| p.1).collect();
+    let longest = prompts.iter().max_by_key(|p| p.len()).unwrap().clone();
+    prompts.insert(1, longest.iter().cycle().take(2100).cloned().collect());
+    let argmax = |v: &[f32]| (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b }) as u32;
+    let steps = 12;
+    let start = |i: usize| -> (SeqState, u32) {
+        let ids = &prompts[i];
+        let mut st = model.new_state(ids.len() + steps + 4).unwrap();
+        let lg = model.forward(&mut st, ids, None).unwrap();
+        (st, argmax(&lg))
+    };
+    assert!(prompts.len() >= 8, "the batch of 8 needs 8 prompts");
+    for b in [2usize, 3, 4, 8] {
+        let mut alone = Vec::new();
+        for i in 0..b {
+            let (mut st, mut next) = start(i);
+            let mut seq = Vec::new();
+            for _ in 0..steps {
+                let lg = model.forward(&mut st, &[next], None).unwrap();
+                next = argmax(&lg);
+                seq.push(lg);
+            }
+            alone.push(seq);
+        }
+        let mut sts: Vec<(SeqState, u32)> = (0..b).map(start).collect();
+        for s in 0..steps {
+            let ids: Vec<u32> = sts.iter().map(|x| x.1).collect();
+            let mut refs: Vec<&mut SeqState> = sts.iter_mut().map(|x| &mut x.0).collect();
+            let lgs = model.forward_batch(&mut refs, &ids).unwrap();
+            for (i, lg) in lgs.iter().enumerate() {
+                let d = lg.iter().zip(&alone[i][s]).filter(|(a, c)| a.to_bits() != c.to_bits()).count();
+                assert_eq!(d, 0, "batch of {b}: sequence {i} step {s}: {d} logits differ");
+                sts[i].1 = argmax(lg);
+            }
+        }
+        eprintln!("batch of {b}: identical to decoding alone ({steps} steps)");
+    }
+}
+
+/// Requests that arrive while another one is drafting alone (MTP) must not
+/// disturb it: B arrives right after A's first token (A has just started
+/// drafting; its first token isn't through the model yet), C after A's
+/// tenth. Each output must equal the same request run alone. (Found by
+/// review on 12/06: B used to fail both A and B.)
+#[test]
+#[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn scheduler_late_arrivals_match_alone() {
+    let _gpu = one_at_a_time();
+    use squatchserve_core::chat::ChatOptions;
+    use squatchserve_core::engine::{Engine, Event, GenRequest, Scheduler, SchedulerConfig};
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::Reference;
+    use squatchserve_core::sampling::SamplingParams;
+    use std::sync::atomic::AtomicBool;
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let engine = Arc::new(Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap());
+    let refdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference");
+    let reference = Reference::load(&refdir).unwrap();
+    let reqs: Vec<GenRequest> = reference
+        .prompts
+        .iter()
+        .take(3)
+        .map(|p| GenRequest {
+            messages: p.messages.clone(),
+            tools: p.tools.clone(),
+            chat: ChatOptions { reasoning_effort: Some(p.effort), ..Default::default() },
+            sampling: Some(SamplingParams::greedy()),
+            max_tokens: 48,
+            stop: vec![],
+        })
+        .collect();
+    let never = AtomicBool::new(false);
+    let alone: Vec<Vec<u32>> = reqs.iter().map(|r| engine.generate(r, &never, &mut |_| {}).unwrap().output_ids).collect();
+
+    let sched = Arc::new(Scheduler::start(engine.clone(), SchedulerConfig::default()));
+    let (note_tx, note_rx) = std::sync::mpsc::channel::<usize>();
+    let collect = |s: squatchserve_core::engine::Submission, note: Option<std::sync::mpsc::Sender<usize>>| {
+        std::thread::spawn(move || {
+            let mut texts = 0usize;
+            for e in s.events.iter() {
+                match e {
+                    Event::Text { .. } => {
+                        texts += 1;
+                        if let Some(n) = &note {
+                            let _ = n.send(texts);
+                        }
+                    }
+                    Event::Done(r) => return r.output_ids,
+                    Event::Error(e) => panic!("request failed: {e}"),
+                    _ => {}
+                }
+            }
+            panic!("no result")
+        })
+    };
+    let a = collect(sched.submit(reqs[0].clone()).unwrap(), Some(note_tx));
+    let mut others = Vec::new();
+    for (k, after) in [(1usize, 1usize), (2, 10)] {
+        // wait for A's `after`-th piece of text (or A finishing early)
+        while let Ok(n) = note_rx.recv() {
+            if n >= after {
+                break;
+            }
+        }
+        others.push((k, collect(sched.submit(reqs[k].clone()).unwrap(), None)));
+    }
+    assert_eq!(a.join().unwrap(), alone[0], "A's output changed when others arrived");
+    for (k, h) in others {
+        assert_eq!(h.join().unwrap(), alone[k], "request {k}'s output differs from running alone");
+    }
+    eprintln!("late arrivals: all three outputs identical to running alone");
 }

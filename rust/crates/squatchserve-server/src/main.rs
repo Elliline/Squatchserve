@@ -11,6 +11,7 @@ use squatchserve_server::api::{App, Limits, Request};
 use squatchserve_server::hub::CurlHub;
 use squatchserve_server::log::Log;
 use squatchserve_server::safety::Paths;
+use squatchserve_core::ple::PlePrefetch;
 use squatchserve_server::{backends, http, EngineLoader};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ pub struct Args {
     pub config_dir: PathBuf,
     pub max_context: usize,
     pub load_mtp: bool,
+    pub ple_prefetch: PlePrefetch,
     pub load: Option<String>,
 }
 
@@ -47,6 +49,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         config_dir: env_nonempty("SQUATCHSERVE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".config/squatchserve")),
         max_context: 262_144,
         load_mtp: true,
+        ple_prefetch: PlePrefetch::from_env(),
         load: None,
     };
     let mut i = 0;
@@ -77,6 +80,10 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--config-dir" => a.config_dir = PathBuf::from(value()?),
             "--max-context" => a.max_context = value()?.parse().map_err(|_| "--max-context must be a number".to_string())?,
             "--no-mtp" => a.load_mtp = false,
+            "--ple-prefetch" => {
+                let v = value()?;
+                a.ple_prefetch = PlePrefetch::parse(&v).ok_or_else(|| format!("--ple-prefetch must be auto, on or off (not {v:?})"))?;
+            }
             "--load" => a.load = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other:?}")),
@@ -93,7 +100,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 const USAGE: &str = "usage: squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal] \
-[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--load NAME]";
+[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--ple-prefetch auto|on|off] [--load NAME]";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -120,7 +127,7 @@ fn main() {
             paths.approved_orgs_file.display()
         ));
     }
-    let loader = Arc::new(EngineLoader { backend_setting: args.backend.clone(), load_mtp: args.load_mtp, max_context: args.max_context, max_queue: 32 });
+    let loader = Arc::new(EngineLoader { backend_setting: args.backend.clone(), load_mtp: args.load_mtp, ple_prefetch: args.ple_prefetch, max_context: args.max_context, max_queue: 32 });
     let app = Arc::new(App::new(paths, log.clone(), Arc::new(CurlHub::default()), loader, Limits::default()));
     if let Some(w) = app.hosts.add_configured_host(&args.host) {
         log.warn(&w);
@@ -173,6 +180,12 @@ mod tests {
         unsafe { std::env::remove_var("SQUATCHSERVE_HOST") };
         assert!(args(&["--backend", "tpu"]).is_err());
         assert_eq!(args(&["--backend", "cpu"]).unwrap().backend, "cpu");
+        // n-gram prefetch: safe "auto" unless set
+        unsafe { std::env::remove_var("SQUATCHSERVE_PLE_PREFETCH") };
+        assert_eq!(args(&[]).unwrap().ple_prefetch, PlePrefetch::Auto);
+        assert_eq!(args(&["--ple-prefetch", "off"]).unwrap().ple_prefetch, PlePrefetch::Never);
+        assert_eq!(args(&["--ple-prefetch=on"]).unwrap().ple_prefetch, PlePrefetch::Always);
+        assert!(args(&["--ple-prefetch", "lots"]).is_err());
     }
 
     #[test]

@@ -252,8 +252,34 @@ pub fn attn_project<B: Backend + ?Sized>(
     Ok((q, gate, iq))
 }
 
-/// `rb(attention(..) · rb(sigmoid(gate)))`.
-#[allow(clippy::too_many_arguments)]
+/// Apply `f` to each row of `x` alone (as a `[1, cols]` tensor) and stack
+/// the results. `n` must be `x.rows()`.
+pub fn per_row<B: Backend + ?Sized>(be: &B, x: &Tensor, n: usize, f: &mut dyn FnMut(usize, &Tensor) -> Result<Tensor>) -> Result<Tensor> {
+    if n != x.rows() || n == 0 {
+        return Err(Error::backend("one state per row"));
+    }
+    let mut outs = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = be.empty(x.dtype, &[1, x.cols()])?;
+        be.copy_rows(&r, 0, x, i, 1)?;
+        outs.push(f(i, &r)?);
+    }
+    stack_rows(be, &outs.iter().collect::<Vec<_>>())
+}
+
+/// Rows of several tensors (same columns), one after another.
+pub fn stack_rows<B: Backend + ?Sized>(be: &B, parts: &[&Tensor]) -> Result<Tensor> {
+    let first = parts.first().ok_or_else(|| Error::backend("nothing to stack"))?;
+    let rows: usize = parts.iter().map(|t| t.rows()).sum();
+    let out = be.empty(first.dtype, &[rows, first.cols()])?;
+    let mut at = 0;
+    for t in parts {
+        be.copy_rows(&out, at, t, 0, t.rows())?;
+        at += t.rows();
+    }
+    Ok(out)
+}
+
 /// The indexer's choice of keys (see `Backend::attention_indexed`):
 /// `scores` is `[n, ldm]` on the host.
 pub fn select_groups(scores: &[f32], ldm: usize, positions: &[u32], budget_groups: usize, group_size: usize) -> Result<Vec<AttnQuery>> {
@@ -279,6 +305,8 @@ pub fn select_groups(scores: &[f32], ldm: usize, positions: &[u32], budget_group
         .collect())
 }
 
+/// `rb(attention(..) · rb(sigmoid(gate)))`.
+#[allow(clippy::too_many_arguments)]
 pub fn attention_gated<B: Backend + ?Sized>(
     be: &B,
     q: &Tensor,

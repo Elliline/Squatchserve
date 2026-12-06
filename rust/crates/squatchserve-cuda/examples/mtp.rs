@@ -23,7 +23,7 @@ fn main() {
         None => MtpOptions { max_drafts: d.parse().unwrap(), adaptive: false },
     };
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap());
-    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: true }).unwrap();
+    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
     let mut prompts: Vec<(String, Vec<u32>)> = Vec::new();
     for p in refj.get("prompts").and_then(|v| v.as_array()).unwrap() {
         let id = p.get("id").and_then(|v| v.as_str()).unwrap().to_string();

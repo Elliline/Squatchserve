@@ -82,8 +82,8 @@ const POOL_LIMIT: usize = 8 << 30;
 
 impl Pool {
     fn take(&self, bytes: usize) -> Option<CUdeviceptr> {
-        let mut f = self.free.lock().ok()?;
-        let p = f.get_mut(&bytes)?.pop()?;
+        // never hold both locks at once (give() takes them the other way round)
+        let p = self.free.lock().ok()?.get_mut(&bytes)?.pop()?;
         if let Ok(mut c) = self.cached.lock() {
             *c -= bytes;
         }
@@ -316,12 +316,12 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 51] = [
+const FUNCS: [&str; 50] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
-    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
+    "attn_split", "attn_merge", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
 ];
 
 impl CudaBackend {
@@ -635,6 +635,21 @@ impl CudaBackend {
     /// conv_step kernel: causal depthwise conv over `n` rows of x (row stride
     /// `ldx`), state updated in place, optional per-token state checkpoints.
     #[allow(clippy::too_many_arguments)]
+    /// copy_rows for callers that already hold the backend lock.
+    fn copy_rows_locked(&self, dst: &Tensor, dst_row: usize, src: &Tensor, src_row: usize, n: usize) -> Result<()> {
+        if dst.cols() != src.cols() || dst.dtype != src.dtype || dst_row + n > dst.rows() || src_row + n > src.rows() {
+            return Err(Error::backend("copy_rows: rows out of range or shapes differ"));
+        }
+        let rb = dst.cols() * dsize(dst.dtype);
+        if n == 0 {
+            return Ok(());
+        }
+        check(
+            unsafe { cuMemcpyDtoDAsync_v2(self.ptr(dst)? + (dst_row * rb) as u64, self.ptr(src)? + (src_row * rb) as u64, n * rb, self.h.stream) },
+            "copy rows",
+        )
+    }
+
     fn conv_step(&self, out: u64, x: u64, ldx: usize, w: u64, state: u64, ckpt: u64, n: usize, c: usize, k: usize, dil: usize, silu: bool) -> Result<()> {
         self.launch(
             "conv_step",
@@ -1005,17 +1020,7 @@ impl Backend for CudaBackend {
 
     fn copy_rows(&self, dst: &Tensor, dst_row: usize, src: &Tensor, src_row: usize, n: usize) -> Result<()> {
         let _g = self.enter()?;
-        if dst.cols() != src.cols() || dst.dtype != src.dtype || dst_row + n > dst.rows() || src_row + n > src.rows() {
-            return Err(Error::backend("copy_rows: rows out of range or shapes differ"));
-        }
-        let rb = dst.cols() * dsize(dst.dtype);
-        if n == 0 {
-            return Ok(());
-        }
-        check(
-            unsafe { cuMemcpyDtoDAsync_v2(self.ptr(dst)? + (dst_row * rb) as u64, self.ptr(src)? + (src_row * rb) as u64, n * rb, self.h.stream) },
-            "copy rows",
-        )
+        self.copy_rows_locked(dst, dst_row, src, src_row, n)
     }
 
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
@@ -1494,6 +1499,78 @@ impl Backend for CudaBackend {
         self.deltanet_impl(x, p, conv_state, rec, None)
     }
 
+    /// One token per sequence: projections and the output projection over
+    /// all rows at once (each weight read once), the conv and recurrence per
+    /// row with that sequence's states. The kernels are the ones a single
+    /// row takes, so each row's result is the same as decoding it alone.
+    fn deltanet_rows(&self, x: &Tensor, p: &fused::DeltaNetParams, states: &[(&Tensor, &Tensor)]) -> Result<Tensor> {
+        let (n, d) = shape2(x);
+        let cdim = 2 * p.hk * p.dk + p.hv * p.dv;
+        let vd = p.hv * p.dv;
+        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(bf16_ptr);
+        let ok = states.len() == n
+            && n <= SMALL_N
+            && d % 256 == 0
+            && vd % 256 == 0
+            && ws.iter().all(Option::is_some)
+            && bf16_ptr(p.out).is_some()
+            && p.dk == 128
+            && p.dv == 128
+            && p.hv % p.hk == 0
+            && p.conv.shape == [cdim, p.conv.shape[1]]
+            && p.norm.numel() == p.dv
+            && states.iter().all(|(c, r)| c.rows() == p.conv.shape[1] - 1 && c.cols() == cdim && r.numel() == p.hv * p.dk * p.dv && r.dtype == DType::F32);
+        if !ok {
+            return fused::per_row(self, x, states.len(), &mut |i, r| self.deltanet(r, p, states[i].0, states[i].1));
+        }
+        let _g = self.enter()?;
+        let qkv = self.act(&[n, cdim])?;
+        let z = self.act(&[n, vd])?;
+        let b = self.act(&[n, p.hv])?;
+        let a = self.act(&[n, p.hv])?;
+        let segs = [
+            Seg { w: self.ptr(ws[0].unwrap())?, rows: cdim, y: self.ptr(&qkv)?, ldy: cdim, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(ws[1].unwrap())?, rows: vd, y: self.ptr(&z)?, ldy: vd, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(ws[2].unwrap())?, rows: p.hv, y: self.ptr(&b)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(ws[3].unwrap())?, rows: p.hv, y: self.ptr(&a)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+        ];
+        self.gemv(self.ptr(x)?, d, n, d, &segs)?;
+        let qc = self.act(&[n, cdim])?;
+        let o = self.act(&[n, vd])?;
+        let row = |t: &Tensor, i: usize, cols: usize| -> Result<u64> { Ok(self.ptr(t)? + (i * cols * 2) as u64) };
+        for (i, (conv_state, rec)) in states.iter().enumerate() {
+            self.conv_step(row(&qc, i, cdim)?, row(&qkv, i, cdim)?, cdim, self.ptr(p.conv)?, self.ptr(conv_state)?, 0, 1, cdim, p.conv.shape[1], 1, true)?;
+            self.launch(
+                "dn_fused_128",
+                (p.hv as u32, 1),
+                128,
+                &[
+                    Arg::P(row(&o, i, vd)?),
+                    Arg::P(row(&qc, i, cdim)?),
+                    Arg::I(cdim as i32),
+                    Arg::P(row(&z, i, vd)?),
+                    Arg::I(vd as i32),
+                    Arg::P(row(&a, i, p.hv)?),
+                    Arg::P(row(&b, i, p.hv)?),
+                    Arg::I(p.hv as i32),
+                    Arg::P(self.ptr(p.a_log)?),
+                    Arg::P(self.ptr(p.dt_bias)?),
+                    Arg::P(self.ptr(p.norm)?),
+                    Arg::P(self.ptr(rec)?),
+                    Arg::P(0),
+                    Arg::I(1),
+                    Arg::I(p.hk as i32),
+                    Arg::I(p.hv as i32),
+                    Arg::F(p.eps),
+                ],
+            )?;
+        }
+        let t = bf16_ptr(p.out).unwrap();
+        let out = self.act(&[n, t.shape[0]])?;
+        self.gemv(self.ptr(&o)?, vd, n, vd, &[Seg { w: self.ptr(t)?, rows: t.shape[0], y: self.ptr(&out)?, ldy: t.shape[0], epi: EPI_NONE, c: 0.0 }])?;
+        Ok(out)
+    }
+
     fn deltanet_ckpt(&self, x: &Tensor, p: &fused::DeltaNetParams, conv_state: &Tensor, rec: &Tensor, conv_ck: &Tensor, rec_ck: &Tensor) -> Result<Tensor> {
         let (n, hist) = (x.rows(), conv_state.rows());
         if n < 2 || conv_ck.shape != [(n - 1) * hist, conv_state.cols()] || rec_ck.dtype != DType::F32 || rec_ck.numel() != (n - 1) * rec.numel() || conv_ck.dtype != conv_state.dtype {
@@ -1617,6 +1694,89 @@ impl Backend for CudaBackend {
             .collect();
         self.launch(dn_name, ((n * d * 32).div_ceil(256) as u32, 1), 256, &dn_args)?;
         Ok(y)
+    }
+
+    /// One token per sequence: the projections over all rows at once, then
+    /// per row (its own caches) the v-cache write and attn_prep, as a
+    /// single row would run them.
+    fn attn_project_rows(&self, x: &Tensor, p: &fused::AttnParams, positions: &[u32], caches: &[(&Tensor, &Tensor, &Tensor)]) -> Result<(Tensor, Tensor, Tensor)> {
+        let (n, d) = shape2(x);
+        let (h, hkv, hd, hi, di) = (p.heads, p.kv_heads, p.head_dim, p.idx_heads, p.idx_dim);
+        let ws = [p.q, p.k, p.v, p.idx_qk].map(bf16_ptr);
+        let ok = positions.len() == n
+            && caches.len() == n
+            && n <= SMALL_N
+            && d % 256 == 0
+            && ws.iter().all(Option::is_some)
+            && hd <= 512
+            && di <= 512
+            && p.rot_dim <= hd.min(di)
+            && p.inv_freq.len() * 2 == p.rot_dim
+            && p.q.out_features() == 2 * h * hd
+            && p.k.out_features() == hkv * hd
+            && p.v.out_features() == hkv * hd
+            && p.idx_qk.out_features() == (hi + 1) * di
+            && caches.iter().zip(positions).all(|((kc, vc, ir), &pos)| {
+                kc.cols() == hkv * hd && vc.cols() == hkv * hd && ir.cols() == di && (pos as usize) < kc.rows().min(vc.rows()).min(ir.rows())
+            });
+        if !ok {
+            return Backend::attn_project_rows_default(self, x, p, positions, caches);
+        }
+        let _g = self.enter()?;
+        let (qw, kw, iw) = (2 * h * hd, hkv * hd, (hi + 1) * di);
+        let qg = self.act(&[n, qw])?;
+        let kraw = self.act(&[n, kw])?;
+        let vraw = self.act(&[n, kw])?;
+        let qk = self.act(&[n, iw])?;
+        let segs = [
+            Seg { w: self.ptr(ws[0].unwrap())?, rows: qw, y: self.ptr(&qg)?, ldy: qw, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(ws[1].unwrap())?, rows: kw, y: self.ptr(&kraw)?, ldy: kw, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(ws[2].unwrap())?, rows: kw, y: self.ptr(&vraw)?, ldy: kw, epi: EPI_NONE, c: 0.0 },
+            Seg { w: self.ptr(ws[3].unwrap())?, rows: iw, y: self.ptr(&qk)?, ldy: iw, epi: EPI_NONE, c: 0.0 },
+        ];
+        self.gemv(self.ptr(x)?, d, n, d, &segs)?;
+        let q = self.act(&[n, h * hd])?;
+        let gate = self.act(&[n, h * hd])?;
+        let iq = self.act(&[n, hi * di])?;
+        let fb = self.const_f32(p.inv_freq)?;
+        let pb = self.upload_u32(positions)?;
+        let row = |t: &Tensor, i: usize, cols: usize| -> Result<u64> { Ok(self.ptr(t)? + (i * cols * 2) as u64) };
+        for (i, (kc, vc, ir)) in caches.iter().enumerate() {
+            let pos = positions[i] as usize;
+            self.copy_rows_locked(vc, pos, &vraw, i, 1)?;
+            self.launch(
+                "attn_prep",
+                ((h + hkv + hi + 1) as u32, 1),
+                128,
+                &[
+                    Arg::P(row(&q, i, h * hd)?),
+                    Arg::P(row(&gate, i, h * hd)?),
+                    Arg::P(row(&iq, i, hi * di)?),
+                    Arg::P(row(&qg, i, qw)?),
+                    Arg::I(qw as i32),
+                    Arg::P(row(&kraw, i, kw)?),
+                    Arg::I(kw as i32),
+                    Arg::P(row(&qk, i, iw)?),
+                    Arg::I(iw as i32),
+                    Arg::P(self.ptr(kc)?),
+                    Arg::P(self.ptr(ir)?),
+                    Arg::P(self.ptr(p.q_norm)?),
+                    Arg::P(self.ptr(p.k_norm)?),
+                    Arg::P(self.ptr(p.idx_q_norm)?),
+                    Arg::P(pb.ptr + (i * 4) as u64),
+                    Arg::P(fb.ptr),
+                    Arg::I(pos as i32),
+                    Arg::I(h as i32),
+                    Arg::I(hkv as i32),
+                    Arg::I(hd as i32),
+                    Arg::I(hi as i32),
+                    Arg::I(di as i32),
+                    Arg::I(p.rot_dim as i32),
+                    Arg::F(p.eps),
+                ],
+            )?;
+        }
+        Ok((q, gate, iq))
     }
 
     fn attn_project(&self, x: &Tensor, p: &fused::AttnParams, positions: &[u32], p0: usize, kc: &Tensor, vc: &Tensor, idx_raw: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {

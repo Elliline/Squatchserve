@@ -207,6 +207,19 @@ __global__ void moe_topk(int* expert, float* weight, const bf16* logits, int ldl
             int oe = __shfl_xor_sync(0xffffffff, be, o);
             if (op > bp || (op == bp && oe < be)) { bp = op; be = oe; }
         }
+        if (be >= E) {
+            // nothing beat -1: the probabilities are NaN (a NaN/Inf router
+            // logit from a bad checkpoint). Take the lowest expert not yet
+            // chosen, with weight 0, so no index can run past E.
+            int fe = 0x7fffffff;
+            for (int j = 0; j < per; j++) {
+                int e = j * 32 + lane;
+                if (e < E && !(taken >> j & 1u)) { fe = e; break; }
+            }
+            for (int o = 16; o > 0; o >>= 1) fe = min(fe, __shfl_xor_sync(0xffffffff, fe, o));
+            be = fe < E ? fe : 0;
+            bp = 0.0f;
+        }
         if ((be & 31) == lane) taken |= 1u << (be >> 5);
         chosen_p[r] = bp;
         chosen_e[r] = be;
@@ -453,11 +466,6 @@ __global__ void attn_prep(bf16* q_out, bf16* gate_out, bf16* iq_out, const bf16*
     }
 }
 
-// Split attention, part 1. grid (kv_heads, splits, n); one warp per query head sharing the
-// kv head (blockDim = 32 * heads/kv_heads). Query i's keys: keys[off[i]..off[i+1]) or, if
-// keys is null, positions 0..pos[i]. Split s takes keys [s*chunk, (s+1)*chunk) of that list;
-// how many splits a query uses depends only on its own key count (batch invariant).
-// part[((i*heads + h)*splits + s) * (hd+2)]: acc[hd], m, l (online softmax, float32).
 // ---- indexer key selection (Backend::attention_indexed) ----
 // One block of 256 per query. Group g's sort key is (score in total order,
 // then lower g first) packed into 64 bits, so keys are distinct; the
@@ -516,6 +524,11 @@ __global__ void idx_select(uint32_t* keys, const uint32_t* off, const float* sco
     for (uint32_t k = cg * gs + tid; k <= p; k += 256) keys[base + (size_t)budget * gs + (k - cg * gs)] = k;
 }
 
+// Split attention, part 1. grid (kv_heads, splits, n); one warp per query head sharing the
+// kv head (blockDim = 32 * heads/kv_heads). Query i's keys: keys[off[i]..off[i+1]) or, if
+// keys is null, positions 0..pos[i]. Split s takes keys [s*chunk, (s+1)*chunk) of that list;
+// how many splits a query uses depends only on its own key count (batch invariant).
+// part[((i*heads + h)*splits + s) * (hd+2)]: acc[hd], m, l (online softmax, float32).
 __global__ void attn_split(float* part, const bf16* q, const bf16* kc, const bf16* vc, const uint32_t* keys, const uint32_t* off, const uint32_t* pos,
                            int heads, int kv_heads, int hd, float scale, int chunk, int splits) {
     int kh = blockIdx.x, s = blockIdx.y, i = blockIdx.z;
@@ -1064,30 +1077,6 @@ __global__ void argmax_final(int* out, const float* pv, const int* pi, int parts
         if (v > best || (v == best && i < bi)) { best = v; bi = i; }
     }
     out[r] = bi == 0x7fffffff ? 0 : bi;
-}
-
-__global__ void argmax_rows(int* out, const bf16* x, int n, int cols) {
-    int r = blockIdx.x;
-    float best = -INFINITY;
-    int bi = 0;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
-        float v = b2f(x[(size_t)r * cols + i]);
-        if (v > best) { best = v; bi = i; }
-    }
-    __shared__ float sv[1024];
-    __shared__ int si[1024];
-    sv[threadIdx.x] = best;
-    si[threadIdx.x] = bi;
-    __syncthreads();
-    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
-        if (threadIdx.x < o) {
-            float ov = sv[threadIdx.x + o];
-            int oi = si[threadIdx.x + o];
-            if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) { sv[threadIdx.x] = ov; si[threadIdx.x] = oi; }
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) out[r] = si[0];
 }
 
 }  // extern "C"

@@ -1,12 +1,13 @@
 //! Generation and scheduling.
 //!
 //! `Engine` owns a loaded model and its tokenizer and turns a chat request
-//! into tokens. `Scheduler` puts requests in a queue and runs them one at a
-//! time on a worker thread, streaming events back.
-//!
-//! One at a time is deliberate for this first version: it keeps the cache
-//! handling simple and correct. The queue has a fixed length so a flood of
-//! requests is refused instead of piling up (see `SchedulerConfig`).
+//! into tokens. `Scheduler` puts requests in a queue and runs them on a
+//! worker thread, streaming events back: up to `max_batch` (8) running
+//! requests are decoded together, each with its own caches, on backends
+//! where that gives each row exactly what it gets alone (CUDA); elsewhere
+//! one at a time. A request running alone drafts with the MTP head.
+//! The queue has a fixed length so a flood of requests is refused instead of
+//! piling up (see `SchedulerConfig`).
 
 use crate::spec::{self, MtpDecoder, MtpOptions};
 use crate::chat::{self, ChatOptions, ParsedResponse, ReasoningEffort};
@@ -136,7 +137,6 @@ impl Engine {
         Ok(logits)
     }
 
-    /// Generate, calling `on_event` as text arrives. `cancel` stops early.
     /// Check a request before it is queued: the chat renders, the prompt
     /// fits, the sampling settings are valid. Returns the prompt ids.
     pub fn check(&self, req: &GenRequest) -> Result<(Vec<u32>, ReasoningEffort)> {
@@ -168,170 +168,270 @@ impl Engine {
     /// parsed tool calls come with the result); text that might be the start
     /// of a stop string is held back until it is known not to be.
     pub fn generate(&self, req: &GenRequest, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Result<GenResult> {
+        let mut s = self.begin(req, on_event)?;
+        let mut a = self.read_prompt(s, req, true, cancel, &AtomicBool::new(false))?;
+        while a.s.wants_more() {
+            if cancel.load(Ordering::Relaxed) {
+                a.s.finish = FinishReason::Cancelled;
+                break;
+            }
+            let id = self.next_token(&mut a)?;
+            if !self.accept(&mut a.s, id, on_event) {
+                break;
+            }
+            match &mut a.run {
+                Run::Plain(st) => a.logits = Some(self.model.forward(st, &[id], None)?),
+                Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
+                Run::Mtp(d) => {
+                    if a.logits.take().is_some() {
+                        d.start(id)?; // the first token came from the prompt's logits
+                    }
+                }
+            }
+        }
+        s = a.s;
+        Ok(self.end(s, on_event))
+    }
+
+    /// Start a request: check it and send `Started`.
+    fn begin(&self, req: &GenRequest, on_event: &mut dyn FnMut(Event)) -> Result<Session> {
         let (ids, effort) = self.check(req)?;
         let params = req.sampling.clone().unwrap_or_else(|| SamplingParams::for_thinking(effort.thinking()));
         on_event(Event::Started { prompt_tokens: ids.len(), effort });
-        let t0 = Instant::now();
+        Ok(Session {
+            mtp_ok: spec::plain_greedy(&params) && self.model.mtp.is_some() && self.model.backend.batch_invariant(),
+            sampler: Sampler::new(params),
+            reasoning: effort.thinking(),
+            ids,
+            effort,
+            in_tools: false,
+            out: Vec::new(),
+            dec: StreamDecoder::default(),
+            held: String::new(),
+            finish: FinishReason::Length,
+            done: false,
+            max_tokens: req.max_tokens,
+            stop: req.stop.clone(),
+            t0: Instant::now(),
+            ttft: 0.0,
+            t1: Instant::now(),
+        })
+    }
+
+    /// Read the prompt, in chunks, stopping early if the request is
+    /// cancelled. With `mtp`, for a request where drafting can't change the
+    /// output (see spec.rs; SQUATCHSERVE_MTP=0 turns it off), the MTP head
+    /// reads along so the request can draft.
+    /// `closing` (the scheduler unloading the model) stops it as `cancel` does.
+    fn read_prompt(&self, s: Session, req: &GenRequest, mtp: bool, cancel: &AtomicBool, closing: &AtomicBool) -> Result<Active<'_>> {
         // room for the prompt and a first stretch of output; the caches grow if needed
-        let cap = ids.len() + req.max_tokens.min(4096);
-        // Plain greedy requests draft with the MTP head where that can't
-        // change the output (see spec.rs); SQUATCHSERVE_MTP=0 turns it off.
-        let mtp = match MtpOptions::from_env() {
-            Some(o) if spec::plain_greedy(&params) && self.model.mtp.is_some() && self.model.backend.batch_invariant() => Some(o),
+        let cap = s.ids.len() + req.max_tokens.min(4096);
+        let opts = match MtpOptions::from_env() {
+            Some(o) if mtp && s.mtp_ok => Some(o),
             _ => None,
         };
-        let mut mtp_dec = match &mtp {
-            Some(o) => Some(MtpDecoder::new(&self.model, cap + o.max_drafts + 2, o)?),
-            None => None,
+        let mut run = match &opts {
+            Some(o) => Run::Mtp(Box::new(MtpDecoder::new(&self.model, cap + o.max_drafts + 2, o)?)),
+            None => {
+                let mut st = self.model.new_state(cap)?;
+                st.set_limit(s.ids.len() + s.max_tokens + 8);
+                Run::Plain(st)
+            }
         };
-        let mut st = match mtp_dec {
-            Some(_) => None,
-            None => Some(self.model.new_state(cap)?),
-        };
-        // read the prompt in chunks, stopping early if the request is cancelled
         let mut logits = Vec::new();
-        for chunk in ids.chunks(self.prefill_chunk.max(1)) {
-            if cancel.load(Ordering::Relaxed) {
+        for chunk in s.ids.chunks(self.prefill_chunk.max(1)) {
+            if cancel.load(Ordering::Relaxed) || closing.load(Ordering::SeqCst) {
                 return Err(Error::cancelled("request cancelled while reading the prompt"));
             }
-            logits = match (&mut mtp_dec, &mut st) {
-                (Some(d), _) => d.read(chunk)?,
-                (None, Some(st)) => self.model.forward(st, chunk, None)?,
-                (None, None) => unreachable!(),
+            logits = match &mut run {
+                Run::Mtp(d) => d.read(chunk)?,
+                Run::Plain(st) => self.model.forward(st, chunk, None)?,
+                Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
             };
         }
-        let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
-        let ttft = t0.elapsed().as_secs_f64();
-        let t1 = Instant::now();
-        let mut sampler = Sampler::new(params);
+        let mut a = Active { s, run, logits: Some(logits), queue: std::collections::VecDeque::new(), input: None };
+        a.s.decoding();
+        Ok(a)
+    }
+
+    /// The next token of a request that has its logits or is drafting.
+    fn next_token(&self, a: &mut Active) -> Result<u32> {
+        if let Some(lg) = a.logits.as_mut() {
+            return Ok(a.s.sampler.sample(lg));
+        }
+        if a.queue.is_empty() {
+            match &mut a.run {
+                Run::Mtp(d) => a.queue.extend(d.step()?),
+                Run::Plain(_) => return Err(Error::backend("a request has no logits to sample")),
+                Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
+            }
+        }
+        a.queue.pop_front().ok_or_else(|| Error::backend("a drafting step returned no tokens"))
+    }
+
+    /// Take one generated token: record it, stream its text. False once the
+    /// request is finished (a stop token or string, or max_tokens).
+    fn accept(&self, s: &mut Session, id: u32, on_event: &mut dyn FnMut(Event)) -> bool {
         let think_c = self.tokenizer.special_id(chat::THINK_C);
         let tool_o = self.tokenizer.special_id(chat::TOOL_CALL_O);
-        let mut reasoning = effort.thinking();
-        let mut in_tools = false;
-        let mut out: Vec<u32> = Vec::new();
-        let mut dec = StreamDecoder::default();
-        // content decoded but not yet sent (may be the start of a stop string)
-        let mut held = String::new();
-        let mut finish = FinishReason::Length;
-        while out.len() < req.max_tokens {
-            if cancel.load(Ordering::Relaxed) {
-                finish = FinishReason::Cancelled;
-                break;
-            }
-            let id = match (&mut mtp_dec, out.last()) {
-                (Some(d), Some(&prev)) => {
-                    if queue.is_empty() {
-                        if out.len() == 1 {
-                            d.start(prev)?;
-                        }
-                        queue.extend(d.step()?);
-                    }
-                    queue.pop_front().expect("a step returns at least one token")
+        s.sampler.observe(id);
+        s.out.push(id);
+        if self.stop_ids.contains(&id) {
+            s.finish = FinishReason::Stop;
+            s.done = true;
+            return false;
+        }
+        if s.reasoning {
+            if Some(id) == think_c {
+                let rest = s.dec.finish();
+                if !rest.is_empty() {
+                    on_event(Event::Text { text: rest, reasoning: true });
                 }
-                _ => sampler.sample(&mut logits),
-            };
-            sampler.observe(id);
-            out.push(id);
-            if self.stop_ids.contains(&id) {
-                finish = FinishReason::Stop;
-                break;
-            }
-            if reasoning {
-                if Some(id) == think_c {
-                    let rest = dec.finish();
-                    if !rest.is_empty() {
-                        on_event(Event::Text { text: rest, reasoning: true });
-                    }
-                    reasoning = false;
-                } else if !self.tokenizer.is_special(id) {
-                    let piece = dec.push(&self.tokenizer, id);
-                    if !piece.is_empty() {
-                        on_event(Event::Text { text: piece, reasoning: true });
-                    }
-                }
-            } else if !in_tools {
-                if Some(id) == tool_o {
-                    in_tools = true;
-                } else {
-                    held.push_str(&dec.push(&self.tokenizer, id));
-                    if let Some(cut) = req.stop.iter().filter_map(|s| held.find(s.as_str())).min() {
-                        held.truncate(cut);
-                        if !held.is_empty() {
-                            on_event(Event::Text { text: std::mem::take(&mut held), reasoning: false });
-                        }
-                        dec = StreamDecoder::default(); // drop bytes after the stop string
-                        finish = FinishReason::Stop;
-                        break;
-                    }
-                    // send all but a tail that could still begin a stop string
-                    let mut keep = 0;
-                    for s in &req.stop {
-                        for k in (1..s.len().min(held.len() + 1)).rev() {
-                            if held.is_char_boundary(held.len() - k) && s.starts_with(&held[held.len() - k..]) {
-                                keep = keep.max(k);
-                                break;
-                            }
-                        }
-                    }
-                    let send_to = held.len() - keep;
-                    if send_to > 0 {
-                        let tail = held.split_off(send_to);
-                        on_event(Event::Text { text: std::mem::replace(&mut held, tail), reasoning: false });
-                    }
+                s.reasoning = false;
+            } else if !self.tokenizer.is_special(id) {
+                let piece = s.dec.push(&self.tokenizer, id);
+                if !piece.is_empty() {
+                    on_event(Event::Text { text: piece, reasoning: true });
                 }
             }
-            if out.len() >= req.max_tokens {
-                break;
-            }
-            if let Some(st) = st.as_mut() {
-                logits = self.model.forward(st, &[id], None)?;
+        } else if !s.in_tools {
+            if Some(id) == tool_o {
+                s.in_tools = true;
+            } else {
+                s.held.push_str(&s.dec.push(&self.tokenizer, id));
+                if let Some(cut) = s.stop.iter().filter_map(|x| s.held.find(x.as_str())).min() {
+                    s.held.truncate(cut);
+                    if !s.held.is_empty() {
+                        on_event(Event::Text { text: std::mem::take(&mut s.held), reasoning: false });
+                    }
+                    s.dec = StreamDecoder::default(); // drop bytes after the stop string
+                    s.finish = FinishReason::Stop;
+                    s.done = true;
+                    return false;
+                }
+                // send all but a tail that could still begin a stop string
+                let mut keep = 0;
+                for x in &s.stop {
+                    for k in (1..x.len().min(s.held.len() + 1)).rev() {
+                        if s.held.is_char_boundary(s.held.len() - k) && x.starts_with(&s.held[s.held.len() - k..]) {
+                            keep = keep.max(k);
+                            break;
+                        }
+                    }
+                }
+                let send_to = s.held.len() - keep;
+                if send_to > 0 {
+                    let tail = s.held.split_off(send_to);
+                    on_event(Event::Text { text: std::mem::replace(&mut s.held, tail), reasoning: false });
+                }
             }
         }
-        if !in_tools {
-            held.push_str(&dec.finish());
-            if !held.is_empty() {
-                on_event(Event::Text { text: held, reasoning });
+        s.wants_more()
+    }
+
+    /// Finish a request: flush held text, parse the output.
+    fn end(&self, mut s: Session, on_event: &mut dyn FnMut(Event)) -> GenResult {
+        if !s.in_tools {
+            s.held.push_str(&s.dec.finish());
+            if !s.held.is_empty() {
+                on_event(Event::Text { text: std::mem::take(&mut s.held), reasoning: s.reasoning });
             }
         }
         // Parse: a thinking prompt pre-fills "<think>", so put it back in front.
-        let mut body = Vec::with_capacity(out.len() + 1);
-        if effort.thinking() {
+        let mut body = Vec::with_capacity(s.out.len() + 1);
+        if s.effort.thinking() {
             if let Some(t) = self.tokenizer.special_id(chat::THINK_O) {
                 body.push(t);
             }
         }
-        body.extend_from_slice(&out);
+        body.extend_from_slice(&s.out);
         let mut parsed = chat::parse_response(&self.tokenizer, &body);
-        if !req.stop.is_empty() {
+        if !s.stop.is_empty() {
             if let Some(content) = parsed.content.as_mut() {
-                if let Some(cut) = req.stop.iter().filter_map(|s| content.find(s.as_str())).min() {
+                if let Some(cut) = s.stop.iter().filter_map(|x| content.find(x.as_str())).min() {
                     content.truncate(cut);
                 }
             }
         }
-        Ok(GenResult {
-            prompt_tokens: ids.len(),
-            output_ids: out,
+        GenResult {
+            prompt_tokens: s.ids.len(),
+            output_ids: s.out,
             parsed,
-            finish,
-            effort,
-            ttft,
-            decode_seconds: t1.elapsed().as_secs_f64(),
-        })
+            finish: s.finish,
+            effort: s.effort,
+            ttft: s.ttft,
+            decode_seconds: s.t1.elapsed().as_secs_f64(),
+        }
     }
+}
+
+/// One request's generation state (see `Engine::generate`).
+struct Session {
+    ids: Vec<u32>,
+    effort: ReasoningEffort,
+    /// Greedy with no penalties: drafting can't change the output.
+    mtp_ok: bool,
+    sampler: Sampler,
+    reasoning: bool,
+    in_tools: bool,
+    out: Vec<u32>,
+    dec: StreamDecoder,
+    /// content decoded but not yet sent (may be the start of a stop string)
+    held: String,
+    finish: FinishReason,
+    done: bool,
+    max_tokens: usize,
+    stop: Vec<String>,
+    t0: Instant,
+    ttft: f64,
+    t1: Instant,
+}
+
+impl Session {
+    fn wants_more(&self) -> bool {
+        !self.done && self.out.len() < self.max_tokens
+    }
+    /// The prompt is read: start the decode clock.
+    fn decoding(&mut self) {
+        self.ttft = self.t0.elapsed().as_secs_f64();
+        self.t1 = Instant::now();
+    }
+}
+
+/// How a request's tokens are made.
+enum Run<'a> {
+    Plain(crate::model::SeqState),
+    Mtp(Box<MtpDecoder<'a>>),
+    /// Only for a moment, while a drafting request hands over its state.
+    Switching,
+}
+
+/// A request being generated: the next token comes from `logits` when
+/// set, else (drafting) from `queue` or a new MTP step. `input` is a token
+/// already sent but not yet run through the model (batched decoding).
+struct Active<'a> {
+    s: Session,
+    run: Run<'a>,
+    logits: Option<Vec<f32>>,
+    queue: std::collections::VecDeque<u32>,
+    input: Option<u32>,
 }
 
 // ---------------------------------------------------------------- scheduler
 
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
-    /// Requests allowed to wait (not counting the one running).
+    /// Requests allowed to wait (not counting the ones running).
     pub max_queue: usize,
+    /// Requests decoded together (1 = one at a time). At most 8: the GPU
+    /// kernels give each row the same result as alone only up to 8 rows.
+    pub max_batch: usize,
 }
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        SchedulerConfig { max_queue: 32 }
+        let max_batch = std::env::var("SQUATCHSERVE_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 8);
+        SchedulerConfig { max_queue: 32, max_batch }
     }
 }
 
@@ -353,21 +453,41 @@ pub struct Submission {
 /// everyone else).
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Runs requests one at a time on its own thread.
+/// Runs requests on its own thread: up to `max_batch` of them are decoded
+/// together (one model step for all, each with its own caches); a request
+/// running alone drafts with the MTP head where it can.
 pub struct Scheduler {
     tx: Mutex<Option<SyncSender<Job>>>,
     waiting: Arc<AtomicUsize>,
     cfg: SchedulerConfig,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Set when shutting down: queued jobs are dropped, the running one stops.
+    /// Set when shutting down: queued jobs are dropped, running ones stop.
     closing: Arc<AtomicBool>,
-    current: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     engine: Arc<Engine>,
 }
 
+/// The wait when other requests share the engine: a client that stops
+/// reading is cancelled after this, rather than stalling everyone.
+const SHARED_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Send an event, waiting at most SEND_TIMEOUT for room. False = give up.
-fn send_bounded(tx: &SyncSender<Event>, mut e: Event) -> bool {
-    let deadline = Instant::now() + SEND_TIMEOUT;
+fn send_bounded(tx: &SyncSender<Event>, e: Event) -> bool {
+    send_within(tx, e, SEND_TIMEOUT)
+}
+
+/// Stream an event to a running request. Nothing is sent once it is
+/// cancelled; a client that doesn't take it in time is cancelled.
+fn send_or_cancel(tx: &SyncSender<Event>, cancel: &AtomicBool, e: Event, shared: bool) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    if !send_within(tx, e, if shared { SHARED_SEND_TIMEOUT } else { SEND_TIMEOUT }) {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn send_within(tx: &SyncSender<Event>, mut e: Event, timeout: std::time::Duration) -> bool {
+    let deadline = Instant::now() + timeout;
     loop {
         match tx.try_send(e) {
             Ok(()) => return true,
@@ -388,45 +508,15 @@ impl Scheduler {
         let (tx, rx) = mpsc::sync_channel::<Job>(cfg.max_queue.max(1));
         let waiting = Arc::new(AtomicUsize::new(0));
         let closing = Arc::new(AtomicBool::new(false));
-        let current: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
-        let (w, cl, cur) = (waiting.clone(), closing.clone(), current.clone());
+        let (w, cl) = (waiting.clone(), closing.clone());
         let engine_ref = engine.clone();
+        // batched rows match decoding alone only on a batch-invariant backend
+        let max_batch = if engine.model.backend.batch_invariant() { cfg.max_batch.clamp(1, 8) } else { 1 };
         let worker = std::thread::Builder::new()
             .name("squatchserve-engine".into())
-            .spawn(move || {
-                for job in rx {
-                    w.fetch_sub(1, Ordering::SeqCst);
-                    if cl.load(Ordering::SeqCst) {
-                        let _ = job.tx.try_send(Event::Error(Error::cancelled("the model was unloaded")));
-                        continue;
-                    }
-                    if job.cancel.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    if let Ok(mut c) = cur.lock() {
-                        *c = Some(job.cancel.clone());
-                    }
-                    let tx = job.tx.clone();
-                    let mut send = |e: Event| {
-                        // A client that left, or stopped reading: stop work.
-                        if !send_bounded(&tx, e) {
-                            job.cancel.store(true, Ordering::Relaxed);
-                        }
-                    };
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.generate(&job.req, &job.cancel, &mut send)));
-                    let ev = match result {
-                        Ok(Ok(r)) => Event::Done(r),
-                        Ok(Err(e)) => Event::Error(e),
-                        Err(_) => Event::Error(Error::backend("the engine failed while generating (internal error)")),
-                    };
-                    let _ = send_bounded(&job.tx, ev);
-                    if let Ok(mut c) = cur.lock() {
-                        *c = None;
-                    }
-                }
-            })
+            .spawn(move || worker_loop(&engine, &rx, &w, &cl, max_batch))
             .expect("spawn engine thread");
-        Scheduler { tx: Mutex::new(Some(tx)), waiting, cfg, worker: Mutex::new(Some(worker)), closing, current, engine: engine_ref }
+        Scheduler { tx: Mutex::new(Some(tx)), waiting, cfg, worker: Mutex::new(Some(worker)), closing, engine: engine_ref }
     }
 
     /// Check a request (chat renders, fits the context) and queue it.
@@ -459,11 +549,6 @@ impl Scheduler {
     /// and wait for the worker to finish.
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        if let Ok(c) = self.current.lock() {
-            if let Some(flag) = c.as_ref() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        }
         if let Ok(mut g) = self.tx.lock() {
             g.take();
         }
@@ -479,4 +564,226 @@ impl Drop for Scheduler {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// A running request in the worker.
+struct Live<'a> {
+    job: Job,
+    a: Active<'a>,
+    /// This request alone failed (e.g. its caches couldn't grow): it ends
+    /// with this error while the others carry on.
+    failed: Option<Error>,
+}
+
+impl Live<'_> {
+    /// Send an event; a client that left or stopped reading cancels it.
+    fn send(&self, e: Event) {
+        send_or_cancel(&self.job.tx, &self.job.cancel, e, false);
+    }
+}
+
+/// The engine thread: take requests, read their prompts, decode the running
+/// ones together, finish them as they end.
+fn worker_loop(engine: &Engine, rx: &Receiver<Job>, waiting: &AtomicUsize, closing: &AtomicBool, max_batch: usize) {
+    let mut live: Vec<Live> = Vec::new();
+    loop {
+        // take new requests while there is room (wait for one when idle)
+        while live.len() < max_batch {
+            let job = if live.is_empty() {
+                match rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => return, // shut down, nothing running
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(j) => j,
+                    Err(_) => break,
+                }
+            };
+            waiting.fetch_sub(1, Ordering::SeqCst);
+            if closing.load(Ordering::SeqCst) {
+                let _ = job.tx.try_send(Event::Error(Error::cancelled("the model was unloaded")));
+                continue;
+            }
+            if job.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            // drafting only for a request that starts alone
+            let alone = live.is_empty() && waiting.load(Ordering::SeqCst) == 0;
+            let tx = job.tx.clone();
+            let cancel = job.cancel.clone();
+            let shared = !live.is_empty();
+            let mut send = |e: Event| send_or_cancel(&tx, &cancel, e, shared);
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Active> {
+                let s = engine.begin(&job.req, &mut send)?;
+                engine.read_prompt(s, &job.req, alone, &job.cancel, closing)
+            }));
+            match started {
+                Ok(Ok(a)) => live.push(Live { job, a, failed: None }),
+                Ok(Err(e)) => {
+                    let _ = send_bounded(&job.tx, Event::Error(e));
+                }
+                Err(_) => {
+                    let _ = send_bounded(&job.tx, Event::Error(Error::backend("the engine failed while reading the prompt (internal error)")));
+                }
+            }
+        }
+        if live.is_empty() {
+            continue;
+        }
+        if closing.load(Ordering::SeqCst) {
+            for l in &live {
+                l.job.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_round(engine, &mut live, waiting)));
+        let shared = live.len() > 1;
+        match step {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                for l in live.drain(..) {
+                    l.send(Event::Error(e.clone()));
+                }
+            }
+            Err(_) => {
+                for l in live.drain(..) {
+                    l.send(Event::Error(Error::backend("the engine failed while generating (internal error)")));
+                }
+            }
+        }
+        // finished requests leave
+        let mut i = 0;
+        while i < live.len() {
+            if !live[i].a.s.wants_more() {
+                let l = live.swap_remove(i);
+                if let Some(e) = l.failed {
+                    let _ = send_within(&l.job.tx, Event::Error(e), SHARED_SEND_TIMEOUT);
+                    continue;
+                }
+                let r = {
+                    let (tx, cancel) = (l.job.tx.clone(), l.job.cancel.clone());
+                    engine.end(l.a.s, &mut |e| send_or_cancel(&tx, &cancel, e, shared))
+                };
+                let _ = send_within(&l.job.tx, Event::Done(r), if shared { SHARED_SEND_TIMEOUT } else { SEND_TIMEOUT });
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// One round of decoding. A request alone (nothing waiting) that drafts
+/// takes one MTP step. Otherwise drafting requests switch to plain decoding
+/// and every request gets one token, the model running for all of them at
+/// once (on a batch-invariant backend each gets exactly what it would
+/// alone).
+fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize) -> Result<()> {
+    for l in live.iter_mut() {
+        if l.job.cancel.load(Ordering::Relaxed) && l.a.s.wants_more() {
+            l.a.s.finish = FinishReason::Cancelled;
+            l.a.s.done = true;
+        }
+    }
+    let solo = live.len() == 1 && waiting.load(Ordering::SeqCst) == 0;
+    let shared = live.len() > 1;
+    if solo && matches!(live[0].a.run, Run::Mtp(_)) {
+        let l = &mut live[0];
+        if !l.a.s.wants_more() {
+            return Ok(());
+        }
+        // the first token, or every token of one draft-and-verify step
+        loop {
+            let id = engine.next_token(&mut l.a)?;
+            let (tx, cancel) = (l.job.tx.clone(), l.job.cancel.clone());
+            let more = engine.accept(&mut l.a.s, id, &mut |e| send_or_cancel(&tx, &cancel, e, false));
+            if let Run::Mtp(d) = &mut l.a.run {
+                if more && l.a.logits.take().is_some() {
+                    d.start(id)?;
+                    // not run through the main model yet (the next step
+                    // does it): if others arrive first, it is the input of
+                    // the batched step
+                    l.a.input = Some(id);
+                    return Ok(());
+                }
+            }
+            l.a.input = Some(id);
+            if !more || l.a.queue.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    // switch drafting requests to plain decoding (between steps, so their
+    // queues are empty: `input` is the last token sent, not yet run)
+    for l in live.iter_mut() {
+        if matches!(l.a.run, Run::Mtp(_)) && l.a.queue.is_empty() {
+            let run = std::mem::replace(&mut l.a.run, Run::Switching);
+            if let Run::Mtp(d) = run {
+                let mut st = d.into_state();
+                st.set_limit(l.a.s.ids.len() + l.a.s.max_tokens + 8);
+                l.a.run = Run::Plain(st);
+            }
+            if l.a.logits.is_none() && l.a.input.is_none() {
+                return Err(Error::backend("a drafting request has neither logits nor a next input"));
+            }
+        }
+    }
+    // each request's next input: a token sampled now, or one already sent
+    let mut idx = Vec::new();
+    let mut ids = Vec::new();
+    for (i, l) in live.iter_mut().enumerate() {
+        if !l.a.s.wants_more() {
+            continue;
+        }
+        let id = match l.a.input.take() {
+            Some(id) => id,
+            None => {
+                let id = engine.next_token(&mut l.a)?;
+                let (tx, cancel) = (l.job.tx.clone(), l.job.cancel.clone());
+                let more = engine.accept(&mut l.a.s, id, &mut |e| send_or_cancel(&tx, &cancel, e, shared));
+                if !more {
+                    continue;
+                }
+                id
+            }
+        };
+        l.a.logits = None;
+        // grow this request's caches now: if that fails, only it ends
+        if let Run::Plain(st) = &mut l.a.run {
+            let need = st.pos() + 1;
+            if let Err(e) = engine.model.reserve(st, need) {
+                l.a.s.done = true;
+                l.failed = Some(e);
+                continue;
+            }
+        }
+        idx.push(i);
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if ids.len() == 1 {
+        let l = &mut live[idx[0]];
+        if let Run::Plain(st) = &mut l.a.run {
+            l.a.logits = Some(engine.model.forward(st, &ids, None)?);
+        }
+        return Ok(());
+    }
+    let mut states: Vec<&mut crate::model::SeqState> = Vec::with_capacity(ids.len());
+    let mut k = 0;
+    for (i, l) in live.iter_mut().enumerate() {
+        if k < idx.len() && idx[k] == i {
+            match &mut l.a.run {
+                Run::Plain(st) => states.push(st),
+                Run::Mtp(_) => return Err(Error::backend("a drafting request in a batch")),
+                Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
+            }
+            k += 1;
+        }
+    }
+    let lgs = engine.model.forward_batch(&mut states, &ids)?;
+    for (i, lg) in idx.into_iter().zip(lgs) {
+        live[i].a.logits = Some(lg);
+    }
+    Ok(())
 }
