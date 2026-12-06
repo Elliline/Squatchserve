@@ -12,6 +12,20 @@
 //! Reported per prompt and overall: top-1 agreement, KL(FP8 ‖ 4-bit) in nats,
 //! and the perplexity of the reference text under each model.
 
+// The Metal backend exists only on macOS; elsewhere this example is a stub
+// (so `cargo build --workspace --all-targets` works on every machine).
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("this example needs macOS (the Metal backend)");
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    mac::main()
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
 use squatchserve_core::engine::Engine;
 use squatchserve_core::model::LoadOptions;
 use squatchserve_core::reference::{reference_dir, Reference};
@@ -26,7 +40,7 @@ fn log_softmax(l: &[f32]) -> Vec<f64> {
     l.iter().map(|&x| x as f64 - lse).collect()
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::PathBuf::from(&args[1]);
     let path = std::path::PathBuf::from(&args[2]);
@@ -102,4 +116,5 @@ fn main() {
     } else {
         println!("saved {steps_all} steps of logits to {}", path.display());
     }
+}
 }

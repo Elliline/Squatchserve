@@ -1,9 +1,24 @@
 //! Kernel speed for the decode-time matrix-vector shapes of Qwen4-35B-A3B
 //! (one token): time per call and effective weight bandwidth.
+
+// The Metal backend exists only on macOS; elsewhere this example is a stub
+// (so `cargo build --workspace --all-targets` works on every machine).
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("this example needs macOS (the Metal backend)");
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    mac::main()
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
 use squatchserve_core::backend::*;
 use std::time::Instant;
 
-fn main() {
+pub fn main() {
     let be = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
     let mut seed = 1u64;
     let mut bytes = |n: usize| -> Vec<u8> {
@@ -90,4 +105,5 @@ fn main() {
         let gpu = be.take_gpu_seconds() / n as f64;
         println!("{name:<20} {m:>6}x{k:<5} {:>8.1} µs GPU ({:>8.1} µs wall)  {:>6.0} GB/s", gpu * 1e6, wall * 1e6, wbytes as f64 / gpu / 1e9);
     }
+}
 }

@@ -4,6 +4,9 @@
 //!   SQUATCHSERVE_MODEL_DIR=<Qwen4-35B-A3B-FP8 folder> \
 //!     cargo test -p squatchserve-metal --release -- --ignored --nocapture
 
+// Every test here needs the Metal backend (macOS only).
+#![cfg(target_os = "macos")]
+
 use squatchserve_core::reference::run_suite;
 use std::sync::Arc;
 

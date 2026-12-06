@@ -110,13 +110,17 @@ fn once(model: &Model, ids: &[u32], decode: usize) -> Run {
     Run { ttft, decode_tps: if decode > 0 { decode as f64 / dt } else { 0.0 } }
 }
 
-/// Greedy decoding through the engine's Generator (plain or MTP): time to
-/// first token, writing speed, the tokens, drafted and kept drafts.
-fn once_gen(engine: &Engine, ids: &[u32], decode: usize) -> (f64, f64, Vec<u32>, usize, usize) {
+/// Greedy decoding through the engine's Generator with `drafts` MTP drafts
+/// per step (0: plain): time to first token, writing speed, the tokens,
+/// drafted and kept drafts. The draft count is used as given, even above
+/// what the server allows (`Backend::invariant_rows() - 1`): the text check
+/// below shows whether more drafts would still keep greedy text identical.
+fn once_gen(engine: &Engine, ids: &[u32], decode: usize, drafts: usize) -> (f64, f64, Vec<u32>, usize, usize) {
     let be = engine.model.backend.clone();
     be.synchronize().unwrap();
     let t0 = Instant::now();
-    let mut g = Generator::new(engine, ids.len() + decode + 16, &SamplingParams::greedy()).unwrap();
+    let mtp = (drafts > 0).then(|| squatchserve_core::spec::MtpOptions { max_drafts: drafts, adaptive: false, sampled: false });
+    let mut g = Generator::with_drafting(engine, ids.len() + decode + 16, mtp).unwrap();
     g.prefill(ids, None).unwrap();
     let mut sampler = Sampler::new(SamplingParams::greedy());
     let mut out = vec![g.next(&mut sampler).unwrap()];
@@ -233,16 +237,18 @@ fn main() {
     if !mtp.is_empty() {
         let pairs = [("short prompt", &short), ("2,048-token prompt", &long)];
         let mut plain: Vec<Vec<u32>> = Vec::new();
-        engine.mtp_drafts = 0;
         for (name, ids) in pairs {
-            let r: Vec<_> = (0..runs).map(|_| once_gen(&engine, ids, decode)).collect();
+            let r: Vec<_> = (0..runs).map(|_| once_gen(&engine, ids, decode, 0)).collect();
             println!("MTP off, after the {name}: writing {:.1} tokens/s", median(r.iter().map(|x| x.1).collect()));
             plain.push(r[0].2.clone());
         }
+        let cap = engine.model.backend.invariant_rows().saturating_sub(1);
         for &d in &mtp {
-            engine.mtp_drafts = d;
+            if d > cap {
+                println!("(MTP {d}: above this backend's limit of {cap}; the server would draft {cap}; measured as asked)");
+            }
             for (pi, (name, ids)) in pairs.iter().enumerate() {
-                let r: Vec<_> = (0..runs).map(|_| once_gen(&engine, ids, decode)).collect();
+                let r: Vec<_> = (0..runs).map(|_| once_gen(&engine, ids, decode, d)).collect();
                 let (drafted, kept) = (r[0].3, r[0].4);
                 let same = r[0].2 == plain[pi];
                 let first_diff = r[0].2.iter().zip(&plain[pi]).position(|(a, b)| a != b);

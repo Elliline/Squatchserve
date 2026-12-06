@@ -11,6 +11,20 @@
 //!                                  SQUATCHSERVE_MTP_DIR to the FP8 checkpoint)
 //!   breakdown [prompt tokens]      where the time goes (synchronized timings)
 
+// The Metal backend exists only on macOS; elsewhere this example is a stub
+// (so `cargo build --workspace --all-targets` works on every machine).
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("this example needs macOS (the Metal backend)");
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    mac::main()
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
 use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
 use squatchserve_core::engine::{Engine, GenRequest};
 use squatchserve_core::json::Value;
@@ -45,7 +59,7 @@ fn prompt_ids(engine: &Engine, n: usize) -> Vec<u32> {
     ids
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: bench <model dir> chat|speed|breakdown ...");
@@ -308,4 +322,5 @@ fn print_timings(t: &Timings, per: usize) {
     for (name, v) in parts {
         println!("  {name:<20} {:>8.2} ms  {:>5.1}%", v * 1e3 / per as f64, 100.0 * v / total.max(1e-12));
     }
+}
 }
