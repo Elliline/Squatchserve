@@ -55,52 +55,6 @@ __device__ float block_sum(float v) {
     return r;
 }
 
-// One block per value head; thread j owns column j of the state (DK values in registers).
-// qkv row: q[hk*DK] | k[hk*DK] | v[hv*dv]
-template <int DK>
-__device__ void delta_rule_impl(bf16* out, const bf16* qkv, const float* g, const bf16* beta, float* state, int n, int hk, int hv, int dv) {
-    int h = blockIdx.x, j = threadIdx.x;
-    int ratio = hv / hk, kh = h / ratio;
-    int cols = 2 * hk * DK + hv * dv;
-    __shared__ float qs[DK], ks[DK];
-    float s[DK];
-    float* st = state + (size_t)h * DK * dv;
-#pragma unroll
-    for (int i = 0; i < DK; i++) s[i] = (j < dv) ? st[(size_t)i * dv + j] : 0.0f;
-    float scale = rsqrtf((float)DK);
-    for (int t = 0; t < n; t++) {
-        const bf16* row = qkv + (size_t)t * cols;
-        // l2 norms of q and k (blockDim >= DK)
-        float qv = 0.0f, kv = 0.0f;
-        if (j < DK) { qv = b2f(row[kh * DK + j]); kv = b2f(row[hk * DK + kh * DK + j]); }
-        float qn = block_sum(qv * qv), kn = block_sum(kv * kv);
-        if (j < DK) {
-            qs[j] = qv * rsqrtf(qn + 1e-6f) * scale;
-            ks[j] = kv * rsqrtf(kn + 1e-6f);
-        }
-        __syncthreads();
-        if (j < dv) {
-            float decay = expf(g[(size_t)t * hv + h]);
-            float b = b2f(beta[(size_t)t * hv + h]);
-            float v = b2f(row[2 * hk * DK + h * dv + j]);
-            float m = 0.0f;
-#pragma unroll
-            for (int i = 0; i < DK; i++) { s[i] *= decay; m += s[i] * ks[i]; }
-            float delta = (v - m) * b;
-            float o = 0.0f;
-#pragma unroll
-            for (int i = 0; i < DK; i++) { s[i] += ks[i] * delta; o += s[i] * qs[i]; }
-            out[(size_t)t * hv * dv + (size_t)h * dv + j] = f2b(o);
-        }
-        __syncthreads();
-    }
-    if (j < dv) {
-#pragma unroll
-        for (int i = 0; i < DK; i++) st[(size_t)i * dv + j] = s[i];
-    }
-}
-
-
 extern "C" {
 
 // ---------------------------------------------------------------- copies
@@ -281,9 +235,6 @@ __global__ void deltanet_gates(float* g, bf16* beta, const bf16* a, const bf16* 
     }
 }
 
-__global__ void __launch_bounds__(128) delta_rule_128(bf16* out, const bf16* qkv, const float* g, const bf16* beta, float* state, int n, int hk, int hv, int dv) {
-    delta_rule_impl<128>(out, qkv, g, beta, state, n, hk, hv, dv);
-}
 
 // ---------------------------------------------------------------- rotary
 
@@ -1409,4 +1360,105 @@ extern "C" __global__ void __launch_bounds__(128) flash_attn(bf16* out, const bf
 #else
     __builtin_trap();
 #endif
+}
+
+// ---------------------------------------------------------------- the delta rule, more parallel
+//
+// The gated delta rule (Backend::delta_rule), split two ways. dn_qk_norm normalizes q and
+// k of every token at once (float32 [n, hk, 128]: q·rsqrt(Σq² + 1e-6)/sqrt(128),
+// k·rsqrt(Σk² + 1e-6)). dn_scan then runs the token loop: the columns of a
+// head's state never mix, so one wave takes 32 / DN_LANES columns, DN_LANES
+// lanes per column (each holding 128 / DN_LANES rows in registers; 2 measured
+// fastest on gfx1151), 256 waves instead of 32 blocks. The next token's q, k,
+// gate and value are fetched while the current one is computed, and the
+// dot products use 4 partial sums per lane, then a shuffle across the lanes.
+#ifndef DN_LANES
+#define DN_LANES 2
+#endif
+extern "C" __global__ void __launch_bounds__(256) dn_qk_norm(float* qn, float* kn, const bf16* qkv, int n, int hk, int cols) {
+    int wid = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (wid >= n * hk * 2) return;
+    int which = wid & 1, th = wid >> 1, t = th / hk, kh = th % hk;
+    const bf16* src = qkv + (size_t)t * cols + (size_t)which * hk * 128 + kh * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int e = 0; e < 4; e++) v[e] = b2f(src[e]);
+    float ss = warp_sum(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+    float r = rsqrtf(ss + 1e-6f), scale = rsqrtf(128.0f);
+    float* dst = (which ? kn : qn) + ((size_t)t * hk + kh) * 128 + lane * 4;
+#pragma unroll
+    for (int e = 0; e < 4; e++) dst[e] = which ? v[e] * r : v[e] * r * scale;
+}
+
+template <int L>
+__device__ void dn_scan_impl(bf16* out, const float* qn, const float* kn, const bf16* qkv, const float* g, const bf16* beta,
+                             float* state, int n, int hk, int hv, int dv, int cols) {
+    // L lanes share a column: lane L*j + p holds rows p*R .. p*R+R-1 of column j
+    constexpr int R = 128 / L;
+    const int h = blockIdx.x, lane = threadIdx.x, half = lane % L, c = blockIdx.y * (32 / L) + lane / L;
+    const bool ok = c < dv;
+    const int kh = h / (hv / hk), r0 = half * R;
+    __shared__ __attribute__((aligned(16))) float kq[2][256];
+    float s[R];
+    float* st = state + (size_t)h * 128 * dv;
+#pragma unroll
+    for (int i = 0; i < R; i++) s[i] = ok ? st[(size_t)(r0 + i) * dv + c] : 0.0f;
+    float4 kr, qr;
+    float gn = 0.0f, bn = 0.0f, vn = 0.0f;
+    auto fetch = [&](int t) {
+        kr = reinterpret_cast<const float4*>(kn + ((size_t)t * hk + kh) * 128)[lane];
+        qr = reinterpret_cast<const float4*>(qn + ((size_t)t * hk + kh) * 128)[lane];
+        gn = g[(size_t)t * hv + h];
+        bn = b2f(beta[(size_t)t * hv + h]);
+        vn = ok ? b2f(qkv[(size_t)t * cols + 2 * hk * 128 + h * dv + c]) : 0.0f;
+    };
+    if (n > 0) {
+        fetch(0);
+        reinterpret_cast<float4*>(kq[0])[lane] = kr;
+        reinterpret_cast<float4*>(kq[0] + 128)[lane] = qr;
+    }
+    __syncthreads();
+    for (int t = 0; t < n; t++) {
+        const int buf = t & 1;
+        const float decay = expf(gn), b = bn, v = vn;
+        if (t + 1 < n) fetch(t + 1);
+        const float* ks = kq[buf] + r0;
+        const float* qs = kq[buf] + 128 + r0;
+        float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < R; i += 4) {
+            float4 k4 = *reinterpret_cast<const float4*>(ks + i);
+            s[i] *= decay; s[i + 1] *= decay; s[i + 2] *= decay; s[i + 3] *= decay;
+            m0 = fmaf(s[i], k4.x, m0); m1 = fmaf(s[i + 1], k4.y, m1); m2 = fmaf(s[i + 2], k4.z, m2); m3 = fmaf(s[i + 3], k4.w, m3);
+        }
+        float m = (m0 + m1) + (m2 + m3);
+#pragma unroll
+        for (int o = 1; o < L; o <<= 1) m = m + __shfl_xor(m, o, 32);
+        const float delta = (v - m) * b;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < R; i += 4) {
+            float4 k4 = *reinterpret_cast<const float4*>(ks + i);
+            float4 q4 = *reinterpret_cast<const float4*>(qs + i);
+            s[i] = fmaf(k4.x, delta, s[i]); s[i + 1] = fmaf(k4.y, delta, s[i + 1]); s[i + 2] = fmaf(k4.z, delta, s[i + 2]); s[i + 3] = fmaf(k4.w, delta, s[i + 3]);
+            o0 = fmaf(s[i], q4.x, o0); o1 = fmaf(s[i + 1], q4.y, o1); o2 = fmaf(s[i + 2], q4.z, o2); o3 = fmaf(s[i + 3], q4.w, o3);
+        }
+        float o = (o0 + o1) + (o2 + o3);
+#pragma unroll
+        for (int x = 1; x < L; x <<= 1) o = o + __shfl_xor(o, x, 32);
+        if (ok && half == 0) out[(size_t)t * hv * dv + (size_t)h * dv + c] = f2b(o);
+        if (t + 1 < n) {
+            reinterpret_cast<float4*>(kq[buf ^ 1])[lane] = kr;
+            reinterpret_cast<float4*>(kq[buf ^ 1] + 128)[lane] = qr;
+        }
+        __syncthreads();
+    }
+    if (ok) {
+#pragma unroll
+        for (int i = 0; i < R; i++) st[(size_t)(r0 + i) * dv + c] = s[i];
+    }
+}
+extern "C" __global__ void __launch_bounds__(32) dn_scan(bf16* out, const float* qn, const float* kn, const bf16* qkv, const float* g, const bf16* beta,
+                                                        float* state, int n, int hk, int hv, int dv, int cols) {
+    dn_scan_impl<DN_LANES>(out, qn, kn, qkv, g, beta, state, n, hk, hv, dv, cols);
 }

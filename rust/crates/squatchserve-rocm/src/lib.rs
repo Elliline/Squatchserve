@@ -201,12 +201,12 @@ fn dsize(d: DType) -> usize {
 
 const FUNCS: &[&str] = &[
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
-    "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
+    "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "fp8_gemv", "moe_route", "moe_combine_fixed", "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8",
     "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "gemm_t128", "gemm_t64", "qgemv4_route",
     "wmma_bf16", "wmma_fp8", "wmma_q8", "wmma_q4", "wmma_fp8_dual", "wmma_q4_dual",
-    "moe_count", "moe_plan", "moe_scatter", "flash_attn",
+    "moe_count", "moe_plan", "moe_scatter", "flash_attn", "dn_qk_norm", "dn_scan",
 ];
 
 /// The matrix-core (WMMA) kernels exist for RDNA3 targets (gfx11xx; Halo is
@@ -218,6 +218,8 @@ fn use_wmma() -> bool {
 
 /// Largest batch the bf16 GEMV handles (more rows: rocBLAS).
 const GEMV_MAX_ROWS: usize = 8;
+/// Lanes per state column in `dn_scan` (DN_LANES in kernels.hip).
+const DN_LANES: usize = 2;
 /// Attention with more query rows than this runs on the matrix cores
 /// (`flash_attn`); fewer (decoding, MTP verification) use the decoding kernel.
 const FLASH_MIN_ROWS: usize = 16;
@@ -1201,11 +1203,33 @@ impl Backend for RocmBackend {
             return Err(Error::backend("delta_rule: shapes don't fit"));
         }
         let out = self.act(&[n, hv * dv])?;
+        if n == 0 {
+            return Ok(out);
+        }
+        // q and k normalized for every token at once, then the token loop
+        // with one wave per (value head, 32 / DN_LANES state columns)
+        let qn = self.alloc_raw(n * hk * dk * 4, true)?;
+        let kn = self.alloc_raw(n * hk * dk * 4, true)?;
+        let waves = n * hk * 2;
+        self.launch("dn_qk_norm", (waves.div_ceil(8) as u32, 1), 256, &[Arg::P(qn.ptr), Arg::P(kn.ptr), Arg::P(self.ptr(qkv)?), Arg::I(n as i32), Arg::I(hk as i32), Arg::I(c as i32)])?;
         self.launch(
-            "delta_rule_128",
-            (hv as u32, 1),
-            128,
-            &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(qkv)?), Arg::P(self.ptr(g)?), Arg::P(self.ptr(beta)?), Arg::P(self.ptr(state)?), Arg::I(n as i32), Arg::I(hk as i32), Arg::I(hv as i32), Arg::I(dv as i32)],
+            "dn_scan",
+            (hv as u32, dv.div_ceil(32 / DN_LANES) as u32),
+            32,
+            &[
+                Arg::P(self.ptr(&out)?),
+                Arg::P(qn.ptr),
+                Arg::P(kn.ptr),
+                Arg::P(self.ptr(qkv)?),
+                Arg::P(self.ptr(g)?),
+                Arg::P(self.ptr(beta)?),
+                Arg::P(self.ptr(state)?),
+                Arg::I(n as i32),
+                Arg::I(hk as i32),
+                Arg::I(hv as i32),
+                Arg::I(dv as i32),
+                Arg::I(c as i32),
+            ],
         )?;
         Ok(out)
     }
