@@ -14,6 +14,15 @@ use squatchserve_core::sampling::argmax;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// CPU time of this process so far (user + system), from /proc (Linux).
+fn cpu_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let tail = stat.rsplit(')').next().unwrap_or("");
+    let f: Vec<&str> = tail.split_whitespace().collect();
+    let tick = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    (tick(11) + tick(12)) / 100.0
+}
+
 fn show(title: &str, lines: &[ProfileLine], per: f64, top: usize) {
     let total: f64 = lines.iter().map(|l| l.2).sum();
     println!("{title}: {:.1} ms of op time{}", 1e3 * total / per, if per > 1.0 { " per token" } else { "" });
@@ -69,8 +78,21 @@ fn main() {
         let mut st = model.new_state(64).unwrap();
         model.forward(&mut st, &ids[..32.min(plen)], None).unwrap();
     }
-    let (wall, _) = read(false);
-    println!("prompt of {plen} tokens: {:.3} s wall ({:.0} tokens/s)", wall, plen as f64 / wall);
+    // The GPU's clock ramps up over a few seconds of load (and the first
+    // full-size read also grows the memory pools): report the best of four.
+    let (w1, _) = read(false);
+    let mut wall = w1;
+    let c0 = cpu_seconds();
+    for _ in 0..3 {
+        wall = wall.min(read(false).0);
+    }
+    println!(
+        "prompt of {plen} tokens: {:.3} s wall, best of 4 ({:.0} tokens/s; first read {:.3} s; {:.2} s of CPU time per read)",
+        wall,
+        plen as f64 / wall,
+        w1,
+        (cpu_seconds() - c0) / 3.0
+    );
     let mut st = model.new_state(plen + 8).unwrap();
     prof.enable(true);
     let t = Instant::now();

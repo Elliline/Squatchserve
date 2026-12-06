@@ -23,7 +23,8 @@ use squatchserve_core::backend::*;
 use squatchserve_core::error::{Error, Result};
 use squatchserve_core::numerics::bf16_to_f32;
 use squatchserve_core::safetensors::StDtype;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
@@ -34,6 +35,29 @@ const ROUTE_GEMV_MAX: usize = 64;
 
 pub struct VulkanBackend {
     gpu: Gpu,
+    /// Per bf16 weight (keyed by its buffer, held weakly so a freed weight's
+    /// address can't be mistaken for a new one): the row exponents for the
+    /// matrix-unit kernel, or None when the weight's rows don't fit f16.
+    wexp: Mutex<HashMap<usize, (Weak<dyn std::any::Any + Send + Sync>, Option<WeightExp>)>>,
+}
+
+/// How a bf16 weight is held exactly in f16 for the matrix units.
+#[derive(Clone)]
+enum WeightExp {
+    /// one exponent per row (kind 0)
+    Row(Arc<VkBuf>),
+    /// one exponent per row and block of 128 columns (kind 2)
+    Block(Arc<VkBuf>),
+}
+
+/// Matrix-unit kernels from this many rows on (fewer rows: gemm_t128).
+const CM_MIN_ROWS: usize = 32;
+/// A bf16 weight row (or block) whose nonzero values span more than this
+/// many binades can't be held exactly in f16 with one scale (its largest
+/// value goes to [2^14, 2^15); a bf16 value is exact in f16 down to 2^-14,
+/// or 2^-17 with subnormals); such weights use gemm_t128.
+fn cm_weight_span(f16_denorms: bool) -> u32 {
+    if f16_denorms { 31 } else { 28 }
 }
 
 /// Packed expert pointers for one MoE layer.
@@ -109,7 +133,7 @@ fn bytes_f32(v: &[f32]) -> Vec<u8> {
 impl VulkanBackend {
     /// Open the first Vulkan 1.3 GPU (or `SQUATCHSERVE_VULKAN_DEVICE=<index>`).
     pub fn new() -> Result<VulkanBackend> {
-        Ok(VulkanBackend { gpu: Gpu::new(SHADERS)? })
+        Ok(VulkanBackend { gpu: Gpu::new(SHADERS)?, wexp: Mutex::new(HashMap::new()) })
     }
 
     /// The device and memory in use, for logs.
@@ -373,6 +397,14 @@ impl VulkanBackend {
         let y = self.gpu.alloc(r * d * 2, true)?;
         let fp8 = pe.quant.0 == 0;
         let b = pe.block;
+        let grp = if fp8 { b[1] } else { pe.quant.1 };
+        if self.gpu.sh.coopmat && d.is_multiple_of(32) && inter.is_multiple_of(32) && grp.is_multiple_of(32) && grp > 0 {
+            let kind = if fp8 { 1 } else { pe.quant.0 };
+            let xe = self.row_scale(self.ptr(x)?, n, d)?;
+            self.gemm_cm(true, a.addr(), self.ptr(x)?, xe.addr(), pe.gu_w.addr(), pe.gu_s.addr(), r, inter, d, kind, grp, b[0], 0, Some((tiles, toks.addr(), ne as u64, max_tiles)), ntiles)?;
+            let ae = self.row_scale(a.addr(), r, inter)?;
+            self.gemm_cm(false, y.addr(), a.addr(), ae.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, kind, grp, b[0], 0, Some((tiles, 0, order.addr(), max_tiles)), ntiles)?;
+        } else {
         // gate + up + swiglu: 64 output columns per workgroup
         self.launch(
             "gemm_t64d",
@@ -397,6 +429,7 @@ impl VulkanBackend {
             ],
         )?;
         self.gemm_n(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tiles, 0, order.addr(), max_tiles)), fp8, pe.quant, ntiles)?;
+        }
         let out = self.act(&[n, d])?;
         self.launch(
             "moe_combine_fixed",
@@ -406,10 +439,129 @@ impl VulkanBackend {
         Ok(out)
     }
 
+    /// Row exponents of a bf16 matrix for the matrix-unit kernels (see
+    /// `row_scale` in kernels.comp), in a pooled buffer.
+    fn row_scale(&self, x: u64, n: usize, k: usize) -> Result<VkBuf> {
+        if !k.is_multiple_of(8) {
+            return Err(Error::backend("row_scale: k must be a multiple of 8"));
+        }
+        let out = self.gpu.alloc(n.max(1) * 4, true)?;
+        self.launch("row_scale", (n.div_ceil(8) as u32, 1, 1), &[Arg::P(x), Arg::U(n as u32), Arg::U(k as u32), Arg::P(out.addr()), Arg::P(0), Arg::U(0)])?;
+        Ok(out)
+    }
+
+    /// The weight's exponents, worked out (and checked) on first use: per
+    /// row if every row fits f16 with one scale, else per row and block of
+    /// 128 columns if every block does, else None (gemm_t128).
+    fn weight_exp(&self, t: &Tensor) -> Result<Option<WeightExp>> {
+        let key = Arc::as_ptr(&t.buf) as *const () as usize;
+        {
+            let map = self.wexp.lock().map_err(|_| Error::backend("weight table lock poisoned"))?;
+            if let Some((weak, v)) = map.get(&key)
+                && weak.upgrade().is_some_and(|b| Arc::ptr_eq(&b, &t.buf))
+            {
+                return Ok(v.clone());
+            }
+        }
+        let (m, k) = (t.rows(), t.cols());
+        let flag = self.gpu.alloc(4, false)?;
+        let check = |name: &str, units: usize| -> Result<Option<Arc<VkBuf>>> {
+            let out = self.gpu.alloc(units.max(1) * 4, false)?;
+            self.gpu.zero(&flag)?;
+            self.launch(
+                name,
+                (units.div_ceil(8) as u32, 1, 1),
+                &[Arg::P(self.ptr(t)?), Arg::U(m as u32), Arg::U(k as u32), Arg::P(out.addr()), Arg::P(flag.addr()), Arg::U(cm_weight_span(self.gpu.sh.f16_denorms))],
+            )?;
+            let f = self.gpu.read(&flag, 4)?;
+            Ok((u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == 0).then(|| Arc::new(out)))
+        };
+        let mut v = check("row_scale", m)?.map(WeightExp::Row);
+        if v.is_none() && k.is_multiple_of(128) {
+            v = check("block_scale", m * (k / 128))?.map(WeightExp::Block);
+        }
+        if v.is_none() && std::env::var("SQUATCHSERVE_VK_DEBUG").is_ok() {
+            eprintln!("vulkan: weight {m}x{k} doesn't fit f16 with one scale per row or block; using gemm_t128");
+        }
+        let mut map = self.wexp.lock().map_err(|_| Error::backend("weight table lock poisoned"))?;
+        map.retain(|_, (w, _)| w.strong_count() > 0);
+        map.insert(key, (Arc::downgrade(&t.buf), v.clone()));
+        Ok(v)
+    }
+
+    /// The matrix-unit product (`gemm_cm` / `gemm_cmd` in kernels.comp).
+    /// kind: 0 bf16 (wexp needed), 1 FP8 blocks (group = block[1], b0 =
+    /// block[0]), 8 / 4 integer (group = the scale group).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_cm(&self, dual: bool, y: u64, x: u64, xexp: u64, w: u64, s: u64, n: usize, m: usize, k: usize, kind: u32, group: usize, b0: usize, wexp: u64, grouped: Option<(u64, u64, u64, usize)>, ntiles: u64) -> Result<()> {
+        // (kernel, tile rows, tile W rows)
+        let (name, bn, bm) = match (dual, grouped.is_some(), kind) {
+            (true, _, _) => ("gemm_cmd", 64, 256),
+            (false, true, _) => ("gemm_cmg", 64, 256),
+            (false, false, 0) => ("gemm_cm", 128, 128),
+            _ => ("gemm_cmq", 128, 128),
+        };
+        if grouped.is_some() && kind == 0 {
+            return Err(Error::backend("gemm_cm: grouped products need scale groups"));
+        }
+        let (tiles, xr, yr, ty) = grouped.unwrap_or((0, 0, 0, n.div_ceil(bn)));
+        let gx = if dual { m.div_ceil(bm / 2) } else { m.div_ceil(bm) };
+        if ty == 0 || gx == 0 {
+            return Ok(());
+        }
+        if !k.is_multiple_of(32) || (kind != 0 && (group == 0 || !group.is_multiple_of(32))) {
+            return Err(Error::backend("gemm_cm: k and the scale group must be multiples of 32"));
+        }
+        if ty > 65535 {
+            return Err(Error::backend("gemm: too many rows for one dispatch"));
+        }
+        self.launch(
+            name,
+            (gx as u32, ty as u32, 1),
+            &[
+                Arg::P(y),
+                Arg::P(x),
+                Arg::P(w),
+                Arg::P(s),
+                Arg::U(n as u32),
+                Arg::U(m as u32),
+                Arg::U(k as u32),
+                Arg::U(kind),
+                Arg::U(group as u32),
+                Arg::P(tiles),
+                Arg::P(xr),
+                Arg::P(yr),
+                Arg::P(xexp),
+                Arg::P(wexp),
+                Arg::P(ntiles),
+                Arg::U(b0 as u32),
+            ],
+        )
+    }
+
     fn linear_into(&self, x: u64, n: usize, w: &LinearWeight, y: u64) -> Result<()> {
         let (m, k) = (w.out_features(), w.in_features());
+        let cm = self.gpu.sh.coopmat && n >= CM_MIN_ROWS && k.is_multiple_of(32);
         match w {
-            LinearWeight::Bf16(t) => self.linear_bf16(x, n, k, self.ptr(t)?, m, y),
+            LinearWeight::Bf16(t) => {
+                if cm && let Some(we) = self.weight_exp(t)? {
+                    let xe = self.row_scale(x, n, k)?;
+                    let (kind, group, wb) = match &we {
+                        WeightExp::Row(b) => (0, 0, b),
+                        WeightExp::Block(b) => (2, 128, b),
+                    };
+                    return self.gemm_cm(false, y, x, xe.addr(), self.ptr(t)?, 0, n, m, k, kind, group, 1, wb.addr(), None, 0);
+                }
+                self.linear_bf16(x, n, k, self.ptr(t)?, m, y)
+            }
+            LinearWeight::Fp8Block { w, scale, block } if cm && block[1].is_multiple_of(32) && block[0] > 0 => {
+                let xe = self.row_scale(x, n, k)?;
+                self.gemm_cm(false, y, x, xe.addr(), self.ptr(w)?, self.ptr(scale)?, n, m, k, 1, block[1], block[0], 0, None, 0)
+            }
+            LinearWeight::Quant { w, scale, bits, group, cols } if cm && (*bits == 8 || *bits == 4) && *cols == k && group.is_multiple_of(32) && k.is_multiple_of(*group) => {
+                let xe = self.row_scale(x, n, k)?;
+                self.gemm_cm(false, y, x, xe.addr(), self.ptr(w)?, self.ptr(scale)?, n, m, k, *bits, *group, 1, 0, None, 0)
+            }
             LinearWeight::Fp8Block { w, scale, block } => {
                 if n <= ROUTE_GEMV_MAX && k % 4 == 0 && block[1] % 4 == 0 {
                     // one "route" per row, all with expert 0 = this weight

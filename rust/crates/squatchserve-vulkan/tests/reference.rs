@@ -28,3 +28,59 @@ fn ops_match_the_cpu_backend() {
     eprintln!("{}", squatchserve_core::conformance::report(&results));
     assert!(results.iter().all(|r| r.ok), "some Vulkan ops differ from the CPU backend");
 }
+
+/// How far the prompt-sized product is from the exact answer, with the matrix
+/// units (f16 cooperative matrices) and without (SQUATCHSERVE_VK_COOPMAT=0):
+/// outputs whose bf16 rounding differs from the float64 sum's, rounded.
+/// Model-like activations (norm-sized rows with a few large values) and
+/// weights; k = 2048 and 4096.
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn matrix_units_accuracy() {
+    use squatchserve_core::backend::{Backend, HostData, LinearWeight};
+    use squatchserve_core::numerics::{bf16_to_f32, f32_to_bf16_bits, round_bf16_f64};
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let normal = |r: &mut dyn FnMut() -> f64| (-2.0 * r().max(1e-300).ln()).sqrt() * (std::f64::consts::TAU * r()).cos();
+    let run = |coopmat: bool, x: &[u16], w: &[u16], n: usize, m: usize, k: usize| -> Vec<f32> {
+        // SAFETY: tests in this file don't read the environment concurrently with this.
+        unsafe { std::env::set_var("SQUATCHSERVE_VK_COOPMAT", if coopmat { "1" } else { "0" }) };
+        let gpu = squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU");
+        let xt = gpu.upload(HostData::Bf16(x), &[n, k]).unwrap();
+        let wt = LinearWeight::Bf16(gpu.upload(HostData::Bf16(w), &[m, k]).unwrap());
+        let y = gpu.linear(&xt, &wt).unwrap();
+        gpu.to_host_f32(&y).unwrap()
+    };
+    for k in [2048usize, 4096] {
+        let (n, m) = (256usize, 512usize);
+        let mut x = vec![0u16; n * k];
+        for (i, v) in x.iter_mut().enumerate() {
+            let big = i % 97 == 0;
+            *v = f32_to_bf16_bits((normal(&mut rnd) * if big { 20.0 } else { 0.7 }) as f32);
+        }
+        let w: Vec<u16> = (0..m * k).map(|_| f32_to_bf16_bits((normal(&mut rnd) * 0.02) as f32)).collect();
+        let mut truth = vec![0f64; n * m];
+        for r in 0..n {
+            for c in 0..m {
+                let mut s = 0f64;
+                for j in 0..k {
+                    s += bf16_to_f32(x[r * k + j]) as f64 * bf16_to_f32(w[c * k + j]) as f64;
+                }
+                truth[r * m + c] = round_bf16_f64(s);
+            }
+        }
+        let mut flips = [0usize; 2];
+        for cm in [false, true] {
+            let y = run(cm, &x, &w, n, m, k);
+            flips[cm as usize] = y.iter().zip(&truth).filter(|(a, b)| **a as f64 != **b).count();
+            eprintln!("k {k}: {} {} of {} outputs differ from the exact sum after rounding", if cm { "matrix units" } else { "fma kernel  " }, flips[cm as usize], n * m);
+        }
+        // (on a GPU without f16 cooperative matrices both runs use the fma kernel)
+        assert!(flips[1] <= flips[0], "the matrix units are less accurate than the fma kernel");
+    }
+}

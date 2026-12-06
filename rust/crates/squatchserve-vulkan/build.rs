@@ -16,6 +16,7 @@ pub const KERNELS: &[&str] = &[
     "fp8_gemv", "attention_combine", "moe_route", "moe_combine_fixed", "gemm_t128", "gemm_t64",
     "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8", "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "qgemv4_route",
     "gemm_t64d", "moe_count", "moe_plan", "moe_scatter", "flash_attn",
+    "gemm_cm", "gemm_cmq", "gemm_cmg", "gemm_cmd", "row_scale", "block_scale",
 ];
 
 fn main() {

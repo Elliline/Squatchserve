@@ -59,6 +59,11 @@ pub struct Shared {
     pub ts_period: f32,
     /// maxComputeWorkGroupCount: dispatches above it are refused, never cut short
     pub max_groups: [u32; 3],
+    /// VK_KHR_cooperative_matrix with 16x16x16 f16 x f16 -> f32 at subgroup
+    /// scope is enabled (the `gemm_cm*` kernels exist only then).
+    pub coopmat: bool,
+    /// f16 subnormals are kept (shaderDenormPreserveFloat16)
+    pub f16_denorms: bool,
     /// (memory, buffer) pairs whose last user is gone; freed at the next full
     /// wait, when the GPU is known to be done with them.
     graveyard: Mutex<Vec<(vk::DeviceMemory, vk::Buffer)>>,
@@ -300,13 +305,38 @@ impl Gpu {
             // Subgroup size 32 (the kernels are written for 32-wide subgroups, like CUDA warps).
             let mut sp13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut sp11 = vk::PhysicalDeviceVulkan11Properties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sp13).push_next(&mut sp11);
+            let mut sp12 = vk::PhysicalDeviceVulkan12Properties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sp13).push_next(&mut sp11).push_next(&mut sp12);
             instance.get_physical_device_properties2(pdev, &mut p2);
             let subgroup32 = sp13.min_subgroup_size <= 32 && sp13.max_subgroup_size >= 32 && sp13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
             if !subgroup32 {
                 return Err(fail(&instance, Error::backend(format!("{name} can't run 32-wide subgroups in compute shaders"))));
             }
             let max_alloc = sp11.max_memory_allocation_size;
+            // Matrix units through f16 cooperative matrices (optional; RADV on
+            // RDNA3 has them). SQUATCHSERVE_VK_COOPMAT=0 turns them off.
+            let has_ext = instance
+                .enumerate_device_extension_properties(pdev)
+                .map(|v| v.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::cooperative_matrix::NAME))
+                .unwrap_or(false);
+            let coopmat = has_ext && f12.shader_float16 != 0 && std::env::var("SQUATCHSERVE_VK_COOPMAT").map_or(true, |v| v != "0") && {
+                let mut cf = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+                let mut f2c = vk::PhysicalDeviceFeatures2::default().push_next(&mut cf);
+                instance.get_physical_device_features2(pdev, &mut f2c);
+                let cmi = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+                let props = cmi.get_physical_device_cooperative_matrix_properties(pdev).unwrap_or_default();
+                cf.cooperative_matrix != 0
+                    && props.iter().any(|p| {
+                        p.m_size == 16
+                            && p.n_size == 16
+                            && p.k_size == 16
+                            && p.a_type == vk::ComponentTypeKHR::FLOAT16
+                            && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                            && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                            && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                            && p.scope == vk::ScopeKHR::SUBGROUP
+                    })
+            };
 
             // A compute queue.
             let qprops = instance.get_physical_device_queue_family_properties(pdev);
@@ -326,12 +356,16 @@ impl Gpu {
                 .shader_float16(f12.shader_float16 != 0)
                 .host_query_reset(f12.host_query_reset != 0);
             let mut e13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
+            let mut ecm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+            let exts = [ash::khr::cooperative_matrix::NAME.as_ptr()];
             let dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
+                .enabled_extension_names(if coopmat { &exts } else { &[] })
                 .enabled_features(&feats)
                 .push_next(&mut e11)
                 .push_next(&mut e12)
                 .push_next(&mut e13);
+            let dci = if coopmat { dci.push_next(&mut ecm) } else { dci };
             let dev = instance.create_device(pdev, &dci, None).map_err(|e| fail(&instance, vk_err("create device", e)))?;
             let queue = dev.get_device_queue(qfam, 0);
             // Memory: prefer device-local + host-visible (unified memory, or ReBAR) on the
@@ -392,6 +426,8 @@ impl Gpu {
                 max_alloc,
                 ts_period: if qprops[qfam as usize].timestamp_valid_bits > 0 { props.limits.timestamp_period } else { 0.0 },
                 max_groups: props.limits.max_compute_work_group_count,
+                coopmat,
+                f16_denorms: sp12.shader_denorm_preserve_float16 != 0,
                 graveyard: Mutex::new(Vec::new()),
             });
             let d = &sh.dev;
@@ -410,6 +446,9 @@ impl Gpu {
             };
             let mut pipes = HashMap::new();
             for &(pname, spv) in shaders {
+                if pname.starts_with("gemm_cm") && !coopmat {
+                    continue;
+                }
                 pipes.insert(pname, make_pipeline(d, pname, spv)?);
             }
             Ok(Gpu {
