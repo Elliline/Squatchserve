@@ -168,7 +168,7 @@ fn main() {
     let gpu0 = gpu_used();
     let be = squatchserve_server::backends::create(&backend).unwrap_or_else(|e| panic!("backend {backend}: {e}"));
     let t = Instant::now();
-    let mut engine = Engine::load(&dir, be.clone(), &LoadOptions { load_mtp: !mtp.is_empty(), weights, ..Default::default() }).unwrap();
+    let engine = Engine::load(&dir, be.clone(), &LoadOptions { load_mtp: !mtp.is_empty(), weights, ..Default::default() }).unwrap();
     let info = be.info();
     println!("backend {} on {}; weights {}; model loaded in {:.1} s", info.name, info.device, weights.name(), t.elapsed().as_secs_f64());
     if !engine.model.weight_cache.is_empty() {
