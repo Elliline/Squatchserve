@@ -29,6 +29,119 @@ on that machine can follow it alone.
 
 ---
 
+## Recheck after the fixes (2026-12-06, short)
+
+Halo's and the Studio's first runs of this file found three problems in
+the shared core. They are fixed on `merge-dec6` (commit d8cf1cb and
+later; see "Sparky's results after the fixes" at the end):
+
+1. The MLX 4-bit model didn't load ("shared_expert_gate ... shape
+   [1, 512], expected [1, 2048]"): `Loader::linear_exact` now reads MLX's
+   packed weights, as `Loader::linear` does.
+2. `ops_match_the_cpu_backend` failed on non-CUDA backends only on the
+   three "moe nvfp4" lines: NVFP4 is CUDA-only, so another backend
+   refusing it is now reported as "skipped".
+3. With drafting on, the first word after a long prompt came about a
+   second late: the draft head ran its full output layer over every
+   prompt row. Now it runs only for the last row.
+
+If your machine already passed the rest of this file, only the checks
+below are needed. Same rules as above: one model load at a time,
+`--test-threads=1`, stop and ask if anything wants a password, no pushes
+to `rust-core` or `main`.
+
+First, on either machine:
+
+```
+cd ~/projects/Squatchserve
+git fetch origin
+git checkout merge-dec6
+git reset --hard origin/merge-dec6     # only if you have no local commits to keep
+git log --oneline -1                   # must be FINAL-COMMIT or later
+cd rust
+cargo test --release -p squatchserve-core linear_exact   # the new loader test
+```
+
+Expected: `linear_exact_uses_mlx_packed_weights_and_keeps_plain_ones ... ok`.
+(If `git reset --hard` would throw away commits of yours, merge instead:
+`git merge origin/merge-dec6`.)
+
+### Studio recheck (about 15 minutes)
+
+```
+cargo build --release -p squatchserve-metal --all-targets
+export SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8
+M4=~/models/Qwen4-35B-A3B-MLX-4bit
+B="cargo run --release -p squatchserve-metal --example bench --"
+```
+
+1. **The MLX 4-bit model loads and talks** (fix 1):
+   `$B $M4 chat "Write two sentences about the sea." 64`
+   Expected: two sensible sentences, then "... prompt tokens, first token
+   after ... s". Before the fix it stopped while loading with the
+   `shared_expert_gate` shape error.
+2. **Metal op test** (fix 2):
+   `cargo test --release -p squatchserve-metal ops_match -- --ignored --nocapture --test-threads=1`
+   Expected: `test result: ok`. The three lines `moe nvfp4 1/3/12 rows vs
+   ref` say "skipped: ..." (not ERROR). Every other line "ok", as before.
+3. **4-bit tolerance** (the Studio's quality check, 4-bit vs FP8):
+   two runs, one model at a time (the first saves FP8's logits):
+   ```
+   Q="cargo run --release -p squatchserve-metal --example quantcheck --"
+   $Q ~/models/Qwen4-35B-A3B-FP8 /tmp/fp8-logits.bin
+   $Q $M4 /tmp/fp8-logits.bin compare
+   ```
+   Expected as on studio-metal-speed: top-1 agreement 94.5-96.4%, mean KL
+   0.03-0.045 nats, perplexity 1.17 (FP8) vs 1.19-1.21 (4-bit).
+4. **First word with 1 draft after 2,048 tokens** (fix 3):
+   `SQUATCHSERVE_MTP_DIR=~/models/Qwen4-35B-A3B-FP8 $B $M4 speed 2048 128 1`
+   and, for comparison, without drafting: `$B $M4 speed 2048 128`.
+   Expected: "first token after" about 2.5 s with 1 draft (it was 3.1-3.3 s
+   before the fix; plain is about 2.5 s), peak memory back to about 5 GB
+   (was 7.3 GB), and writing speed as before the fix.
+5. Optional, if time allows: `mtp_drafting_matches_plain_greedy` (FP8)
+   from step 3 of the Studio section; it must still say "same as plain"
+   for 1-3 drafts.
+
+Write the results to `~/reports/merge-dec6-studio-recheck.md`. If all
+four pass, the Studio side is ready for rust-core.
+
+### Halo recheck (about 15 minutes)
+
+```
+cargo build --release -p squatchserve-server --features rocm,vulkan
+cargo build --release -p squatchserve-rocm -p squatchserve-vulkan --tests
+export SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8
+```
+
+1. **Op tests** (fix 2), one at a time:
+   ```
+   cargo test --release -p squatchserve-rocm ops_match -- --ignored --nocapture --test-threads=1
+   cargo test --release -p squatchserve-vulkan ops_match -- --ignored --nocapture --test-threads=1
+   ```
+   Expected: the three `moe nvfp4 ... vs ref` lines say "skipped: ...".
+   ROCm: `test result: ok`. Vulkan: the same three MoE lines above the
+   limit as on halo-speed (explained in its README) and nothing else; no
+   NVFP4 failure.
+2. **First word with 1 draft after 2,048 tokens** (fix 3), each backend
+   on its own:
+   ```
+   cargo run --release -p squatchserve-server --features rocm,vulkan --example bench -- \
+     ~/models/Qwen4-35B-A3B-FP8 --backend rocm --weights bf16 --mtp 1
+   cargo run --release -p squatchserve-server --features rocm,vulkan --example bench -- \
+     ~/models/Qwen4-35B-A3B-FP8 --backend vulkan --weights bf16 --mtp 1
+   ```
+   Read the line "MTP 1 draft(s), after the 2,048-token prompt: ... time
+   to first token X s; ... text same as without MTP". Expected: about
+   1.2 s on ROCm (it was 2.2 s) and about 1.9 s on Vulkan (it was 3.2 s),
+   writing speed as before, and "text same as without MTP" on both
+   prompts.
+
+Write the results to `~/reports/merge-dec6-halo-recheck.md`. If both
+pass, the Halo side is ready for rust-core.
+
+---
+
 ## What changed for your machine (read first)
 
 **One drafting path.** Halo's `Generator`/`forward_ex`/`commit` and the
@@ -156,7 +269,8 @@ Expected, per backend:
   after a 4-row verify. Halo now verifies up to 4 rows (`invariant_rows()
   = 4` since step 5); its rollback test was exact for 1-3 drafts.
 - `mtp_drafting_matches_plain_greedy`: "same as plain for 96 of 96
-  tokens" for 1 draft on both prompts, and at least one rejected draft.
+  tokens" for 1, 2 and 3 drafts on both prompts (with `invariant_rows()
+  = 4`), and at least one rejected draft.
 - `quality_against_baselines`: no "worse than the baseline" lines; KL and
   top-1 as in HANDOFF.md (q4 prose KL ~0.053, top-1 ~90%; 5/5 facts).
 
@@ -169,7 +283,8 @@ cargo test --release -p squatchserve-vulkan mtp_sampled_drafting_matches_plain_s
 ```
 
 Expected: "power check ... p = " well below 0.001, then for each setting
-"1 drafts: X of Y drafts accepted; p-values by position ..." with every
+"N drafts: X of Y drafts accepted; p-values by position ..." (N = 1, 2
+and 3) with every
 p-value above the printed limit (about 1.4e-4), and "smallest p-value".
 A failure here means sampled drafting changes the output distribution on
 that backend: do not merge; report it.
@@ -325,12 +440,13 @@ Expected:
 The 4-bit model against FP8 (the Studio's quality method):
 
 ```
-cargo run --release -p squatchserve-metal --example quantcheck -- ~/models/Qwen4-35B-A3B-MLX-4bit ~/models/Qwen4-35B-A3B-FP8
+Q="cargo run --release -p squatchserve-metal --example quantcheck --"
+$Q ~/models/Qwen4-35B-A3B-FP8 /tmp/fp8-logits.bin             # FP8 run, saves its logits
+$Q ~/models/Qwen4-35B-A3B-MLX-4bit /tmp/fp8-logits.bin compare  # 4-bit run, compares
 ```
 
 Expected (studio-metal-speed): top-1 agreement 94.5-96.4%, mean KL
-0.03-0.045 nats, perplexity 1.17 (FP8) vs 1.19-1.21 (4-bit). (If
-quantcheck's arguments differ, read its `//!` header.)
+0.03-0.045 nats, perplexity 1.17 (FP8) vs 1.19-1.21 (4-bit).
 
 ### 4. Speed (compare with studio-metal-speed, night 2)
 

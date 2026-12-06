@@ -2314,8 +2314,13 @@ mod linear_exact_tests {
         // values in U32 words ([2, 64·8/32]), groups of 32 with a bf16 scale
         // and bias each. The router is a plain bf16 matrix.
         let (out, inp, group) = (2usize, 64usize, 32usize);
-        let dir = std::env::temp_dir().join(format!("squatchserve-linear-exact-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // a new folder only this user can open; refuse one that exists
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("squatchserve-linear-exact-{}-{nonce:x}", std::process::id()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&dir).expect("a new temporary folder");
         let packed: Vec<u8> = (0..out * inp).map(|i| (i * 37 % 251) as u8).collect();
         write_safetensors(
             &dir.join("model.safetensors"),

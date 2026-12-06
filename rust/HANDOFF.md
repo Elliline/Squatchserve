@@ -87,7 +87,8 @@ The official `Qwen/Qwen4-35B-A3B-FP8` checkpoint (revision
 - `--weights` (or `SQUATCHSERVE_WEIGHTS`): `bf16` (default, exact),
   `fp8` (dense linears to FP8 blocks), `q8` (dense linears int8),
   `q4` (dense linears and routed experts int4, ~23.5 GB). The router and
-  the shared-expert gate always stay exact. The lossy formats are faster
+  the shared-expert gate are never converted: they stay as the checkpoint
+  stores them (bf16/FP8; in the MLX 4-bit files the gate is MLX's 8-bit). The lossy formats are faster
   but do NOT pass the reference suite's strict rule (1-7 clear-step
   mismatches over 308 steps): they are measurements and an opt-in, not
   the default. `SQUATCHSERVE_SUITE_WEIGHTS=q4` runs the suite with one.
