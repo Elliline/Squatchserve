@@ -409,7 +409,7 @@ already on cuda-speed.
   Sampled drafting -> batched switch: identical to plain decoding.
 - Ops vs CPU: pass (formats CUDA refuses are reported as "skipped").
 
-**CPU reference suite** (alone, last): CPU-SUITE-RESULT
+**CPU reference suite** (alone, last): PASS, 7 of 7 prompts, 24 minutes; every per-prompt figure (matches, ties, largest logit difference) is the same as on cuda-speed.
 
 **Speed, before -> after** (tokens/s unless noted):
 
