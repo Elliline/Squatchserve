@@ -31,6 +31,10 @@ impl MTLSize {
 pub const STORAGE_SHARED: usize = 0;
 /// MTLResourceHazardTrackingModeUntracked (read-only weights need no tracking).
 pub const HAZARD_UNTRACKED: usize = 0x100;
+/// MTLDispatchTypeConcurrent: dispatches may overlap unless a barrier separates them.
+pub const DISPATCH_CONCURRENT: usize = 1;
+/// MTLBarrierScopeBuffers.
+pub const BARRIER_BUFFERS: usize = 1;
 /// MTLResourceUsageRead.
 pub const USAGE_READ: usize = 1;
 /// MTLCommandBufferStatusCompleted / Error.
@@ -106,6 +110,8 @@ sels! {
     gpu_address = "gpuAddress",
     command_buffer = "commandBuffer",
     compute_command_encoder = "computeCommandEncoder",
+    compute_command_encoder_with_type = "computeCommandEncoderWithDispatchType:",
+    memory_barrier = "memoryBarrierWithScope:",
     set_pipeline = "setComputePipelineState:",
     set_buffer = "setBuffer:offset:atIndex:",
     set_bytes = "setBytes:length:atIndex:",

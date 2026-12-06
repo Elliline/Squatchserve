@@ -185,6 +185,14 @@ struct Rec {
     gpu_seconds: f64,
     /// Profiling (SQUATCHSERVE_METAL_PROFILE=1): GPU seconds and calls per kernel.
     profile: Option<HashMap<String, (f64, u64)>>,
+    /// Concurrent encoder: buffer ranges read and written by the dispatches
+    /// since the last barrier (buffer id, start, end).
+    pend_r: Vec<(usize, usize, usize)>,
+    pend_w: Vec<(usize, usize, usize)>,
+    /// Barriers inserted (for the speed report).
+    barriers: u64,
+    /// The open encoder is concurrent.
+    concurrent: bool,
 }
 
 /// Packed per-layer expert table for the MoE kernels.
@@ -224,6 +232,13 @@ pub struct MetalBackend {
     /// (`SQUATCHSERVE_GEMV_SIMPLE`, read once at start).
     pub gemv_simple: std::sync::atomic::AtomicBool,
     gemv_rows: usize,
+    /// Which buffer arguments each kernel writes (bit i = buffer(i)), read
+    /// from the kernel source: the concurrent encoder's dependency tracking.
+    writes: HashMap<&'static str, u32>,
+    /// Dispatches may overlap when they share no written buffer (default;
+    /// `SQUATCHSERVE_METAL_SERIAL=1` runs them one after another). Taken
+    /// by each new encoder; `set_concurrent` changes it (tests).
+    concurrent: std::sync::atomic::AtomicBool,
 }
 
 /// A buffer argument for a dispatch.
@@ -266,6 +281,16 @@ impl MetalBackend {
                     return Err(Error::backend(format!("compiling the Metal kernels failed: {}", error_text(&s, err))));
                 }
                 let lib = Obj(lib);
+                let all = kernel_writes(SOURCE);
+                let mut writes = HashMap::new();
+                for name in KERNELS.iter().chain(EXTRA_KERNELS.iter()) {
+                    match all.get(*name) {
+                        Some(&m) if m != 0 => {
+                            writes.insert(*name, m);
+                        }
+                        _ => return Err(Error::backend(format!("kernel {name}: can't tell which buffers it writes"))),
+                    }
+                }
                 let mut pipes = HashMap::new();
                 for name in KERNELS.iter().chain(EXTRA_KERNELS.iter()) {
                     let f = msg!(lib.0, s.new_function_with_name, nsstring(&s, name) => Id; Id);
@@ -300,9 +325,25 @@ impl MetalBackend {
                     attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
                     gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
                     gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+                    writes,
+                    concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
                 })
             }
         })
+    }
+
+    /// Let dispatches overlap (true) or run them one after another (tests:
+    /// the results must be identical). Applies from the next command buffer.
+    pub fn set_concurrent(&self, on: bool) -> Result<()> {
+        let mut r = self.lock()?;
+        self.sync(&mut r)?;
+        self.concurrent.store(on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Memory barriers the concurrent encoder has inserted so far.
+    pub fn barrier_count(&self) -> u64 {
+        self.rec.lock().map(|r| r.barriers).unwrap_or(0)
     }
 
     /// The profile (kernel, GPU seconds, calls), largest first, and reset it.
@@ -437,9 +478,17 @@ impl MetalBackend {
                 // are retained before the pool ends.
                 unsafe {
                     let cb = objc_retain(msg!(self.queue.0, self.s.command_buffer; Id));
-                    let enc = objc_retain(msg!(cb, self.s.compute_command_encoder; Id));
+                    r.concurrent = self.concurrent.load(Ordering::Relaxed);
+                    let enc = if r.concurrent {
+                        objc_retain(msg!(cb, self.s.compute_command_encoder_with_type, DISPATCH_CONCURRENT => usize; Id))
+                    } else {
+                        objc_retain(msg!(cb, self.s.compute_command_encoder; Id))
+                    };
                     r.cb = Some(Obj(cb));
                     r.enc = Some(Obj(enc));
+                    // a new encoder starts after the previous one (tracked buffers)
+                    r.pend_r.clear();
+                    r.pend_w.clear();
                 }
             });
         }
@@ -500,8 +549,38 @@ impl MetalBackend {
         if ints.len() > 16 || floats.len() > 4 {
             return Err(Error::backend(format!("kernel {name}: too many parameters")));
         }
+        // the buffer ranges this dispatch reads and writes (weights in mapped
+        // chunks and staging copies of host data are only ever read)
+        let wmask = *self.writes.get(name).ok_or_else(|| Error::backend(format!("kernel {name}: no write list")))?;
+        let mut touch: Vec<(usize, usize, usize, bool)> = Vec::with_capacity(bufs.len());
+        for (i, b) in bufs.iter().enumerate() {
+            let mb = match b {
+                B::T(t) => self.buf(t)?,
+                B::M(mb) => mb,
+                B::H(_) => continue,
+            };
+            touch.push((mb.id() as usize, mb.offset, mb.offset + mb.bytes, i < 32 && wmask & (1 << i) != 0));
+        }
         let mut staging: Vec<MetalBuf> = Vec::new();
         let enc = self.encoder(r);
+        if r.concurrent {
+            let hit = |set: &[(usize, usize, usize)], id: usize, a: usize, b: usize| set.iter().any(|&(i, s, e)| i == id && s < b && a < e);
+            let conflict = touch.iter().any(|&(id, a, b, w)| hit(&r.pend_w, id, a, b) || (w && hit(&r.pend_r, id, a, b)));
+            if conflict {
+                // SAFETY: the encoder is open.
+                unsafe { msg!(enc, self.s.memory_barrier, BARRIER_BUFFERS => usize; ()) };
+                r.pend_r.clear();
+                r.pend_w.clear();
+                r.barriers += 1;
+            }
+            for &(id, a, b, w) in &touch {
+                if w {
+                    r.pend_w.push((id, a, b));
+                } else {
+                    r.pend_r.push((id, a, b));
+                }
+            }
+        }
         // SAFETY: the encoder is open; every bound buffer is alive for this call,
         // and the command buffer retains it until the GPU is done.
         unsafe {
@@ -525,6 +604,11 @@ impl MetalBackend {
                     B::H(bytes) => {
                         let sb = self.host_buffer(bytes, true)?;
                         msg!(enc, self.s.set_buffer, sb.id() => Id, sb.offset => usize, i => usize; ());
+                        // goes back to the pool right after this call: a later
+                        // dispatch may get it as its output while this one still reads it
+                        if r.concurrent {
+                            r.pend_r.push((sb.id() as usize, sb.offset, sb.offset + sb.bytes));
+                        }
                         staging.push(sb);
                     }
                 }
@@ -661,6 +745,82 @@ impl MetalBackend {
         }
         Ok(())
     }
+}
+
+/// For every kernel in the Metal source, which `[[buffer(i)]]` arguments it
+/// may write: the `device` pointers not declared `const`. Template kernels
+/// are found under each `host_name` they are instantiated as.
+fn kernel_writes(src: &str) -> HashMap<String, u32> {
+    let mut out: HashMap<String, u32> = HashMap::new();
+    // kernel void NAME( ... ) : parameter lists, by name
+    let mut by_name: HashMap<String, u32> = HashMap::new();
+    let mut rest = src;
+    while let Some(p) = rest.find("kernel void ") {
+        let after = &rest[p + "kernel void ".len()..];
+        let name_end = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
+        let name = after[..name_end].to_string();
+        let tail = &after[name_end..];
+        // instantiations (`gemv_aff<4, 1>(device ushort*, ...)`) have no buffer attributes
+        if let Some(open) = tail.find('(') {
+            let mut depth = 0usize;
+            let mut close = None;
+            for (i, ch) in tail[open..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close {
+                let params = &tail[open + 1..close];
+                let mut mask = 0u32;
+                let mut has_attr = false;
+                for prm in params.split(',') {
+                    let prm = prm.trim();
+                    if let Some(b) = prm.find("[[buffer(") {
+                        has_attr = true;
+                        let num: String = prm[b + 9..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(i) = num.parse::<u32>() {
+                            let is_device = prm.starts_with("device ");
+                            let is_const = prm[..b].contains("const");
+                            if is_device && !is_const && i < 32 {
+                                mask |= 1 << i;
+                            }
+                        }
+                    }
+                }
+                if has_attr {
+                    by_name.insert(name.clone(), mask);
+                }
+            }
+        }
+        rest = &after[name_end..];
+    }
+    for (k, v) in &by_name {
+        out.insert(k.clone(), *v);
+    }
+    // template [[host_name("x")]] kernel void base<...>(...)
+    let mut rest = src;
+    while let Some(p) = rest.find("[[host_name(\"") {
+        let after = &rest[p + 13..];
+        let Some(q) = after.find('"') else { break };
+        let host = after[..q].to_string();
+        if let Some(kv) = after.find("kernel void ") {
+            let base_start = &after[kv + 12..];
+            let base_end = base_start.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(base_start.len());
+            if let Some(&m) = by_name.get(&base_start[..base_end]) {
+                out.insert(host, m);
+            }
+        }
+        rest = &after[q..];
+    }
+    out
 }
 
 /// Sizes of an MLX affine weight `[m, k]` must fit what the kernels read.
@@ -1618,5 +1778,22 @@ impl Backend for MetalBackend {
             &[],
         )?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kernel_has_a_write_list() {
+        let w = kernel_writes(SOURCE);
+        for name in KERNELS.iter().chain(EXTRA_KERNELS.iter()) {
+            assert!(w.get(*name).copied().unwrap_or(0) != 0, "{name}");
+        }
+        assert_eq!(w["gemv_aff4_1"], 1);
+        assert_eq!(w["gemv_affine"], 1);
+        assert_eq!(w["moe_route"], 0b11, "moe_route writes experts and weights");
+        assert_eq!(w["binary"], 1);
     }
 }

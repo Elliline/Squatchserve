@@ -142,6 +142,7 @@ fn main() {
             let logits = engine.prefill(&mut st, &ids, None).unwrap();
             let ttft = t0.elapsed().as_secs_f64();
             let _ = backend.take_gpu_seconds();
+            let (d0, b0) = (backend.dispatch_count.load(std::sync::atomic::Ordering::Relaxed), backend.barrier_count());
             let t1 = Instant::now();
             let mut id = argmax(&logits);
             let mut out = vec![id];
@@ -157,6 +158,8 @@ fn main() {
             let secs = t1.elapsed().as_secs_f64();
             let gpu = backend.take_gpu_seconds();
             println!("writing: GPU busy {:.1} ms of {:.1} ms per token", gpu * 1e3 / produced as f64, secs * 1e3 / produced as f64);
+            let (d1, b1) = (backend.dispatch_count.load(std::sync::atomic::Ordering::Relaxed), backend.barrier_count());
+            println!("GPU jobs per token: {:.0}, memory barriers per token: {:.0}", (d1 - d0) as f64 / produced as f64, (b1 - b0) as f64 / produced as f64);
             println!(
                 "prompt {np} tokens: read in {ttft:.2} s ({:.0} tokens/s); wrote {produced} tokens in {secs:.2} s = {:.1} tokens/s; peak memory {:.1} GB",
                 np as f64 / ttft,

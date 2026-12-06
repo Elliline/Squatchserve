@@ -192,3 +192,43 @@ fn mtp_drafting_matches_plain_greedy() {
         }
     }
 }
+
+/// Overlapping dispatches (the default) must give exactly what running them
+/// one after another gives: a missed dependency shows up here as a
+/// difference. A long prompt, so host data goes through staging buffers.
+#[test]
+#[ignore = "needs the metal device and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn concurrent_dispatch_matches_serial() {
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    use squatchserve_core::sampling::argmax;
+    let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
+    let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let engine = Engine::load(&dir, backend.clone(), &LoadOptions { load_mtp: false, ..Default::default() }).expect("load");
+    let r = Reference::load(&reference_dir()).expect("reference");
+    let mut long = Vec::new();
+    while long.len() < 3500 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(3500);
+    let run = |concurrent: bool| -> (Vec<u32>, Vec<u32>) {
+        backend.set_concurrent(concurrent).unwrap();
+        let mut st = engine.model.new_state(long.len() + 40).unwrap();
+        let mut logits = engine.prefill(&mut st, &long, None).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..24 {
+            let id = argmax(&logits);
+            ids.push(id);
+            logits = engine.model.forward(&mut st, &[id], None).unwrap();
+        }
+        (ids, logits.iter().map(|v| v.to_bits()).collect())
+    };
+    let (ids_c, last_c) = run(true);
+    let (ids_s, last_s) = run(false);
+    backend.set_concurrent(true).unwrap();
+    assert_eq!(ids_c, ids_s, "tokens differ between overlapping and serial dispatch");
+    assert!(last_c == last_s, "logits differ between overlapping and serial dispatch");
+}
