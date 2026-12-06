@@ -89,6 +89,47 @@ fn main() {
                 engine.mtp_drafts
             );
         }
+        "gen" => {
+            // bench <dir> gen <chat|code> <temperature> <top_p> <drafts> [tokens] [seeds]
+            // writing speed of whole sampled replies through Engine::generate
+            // (the server's path), averaged over seeds 1..=seeds
+            let kind = args.get(3).map(String::as_str).unwrap_or("chat");
+            let msg = match kind {
+                "code" => "Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.",
+                _ => "A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.",
+            };
+            let temp: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+            let top_p: f32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.95);
+            let drafts = num(6, 0);
+            let (max_tokens, seeds) = (num(7, 256), num(8, 3) as u64);
+            engine.mtp_drafts = drafts;
+            engine.mtp_drafts_sampled = drafts;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (mut toks, mut secs, mut ttft) = (0usize, 0.0f64, 0.0f64);
+            for seed in 0..=seeds {
+                let req = GenRequest {
+                    messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str(msg))])],
+                    tools: None,
+                    chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+                    sampling: Some(SamplingParams { temperature: temp, top_p, top_k: 20, seed: Some(seed), ..SamplingParams::qwen_thinking() }),
+                    max_tokens,
+                    stop: vec![],
+                };
+                let r = engine.generate(&req, &cancel, &mut |_| {}).expect("generate");
+                if seed == 0 {
+                    continue; // warm-up
+                }
+                toks += r.output_ids.len();
+                secs += r.decode_seconds;
+                ttft += r.ttft;
+            }
+            println!(
+                "{kind}, temperature {temp}, top-p {top_p}, top-k 20, drafts {drafts}: {toks} tokens over {seeds} replies, {:.1} tokens/s, first token after {:.2} s; peak memory {:.1} GB",
+                toks as f64 / secs,
+                ttft / seeds as f64,
+                peak_rss_gb()
+            );
+        }
         "speed" => {
             let (np, nt, drafts) = (num(3, 16), num(4, 128), num(5, 0));
             engine.prefill_chunk = 2048;

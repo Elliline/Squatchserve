@@ -116,6 +116,42 @@ pub fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+/// The distribution a sampler draws from for one position: candidate ids,
+/// highest probability first (ties: lower id first), with their
+/// probabilities. `probs` are each candidate's share of the candidates left
+/// after top-k (before min-p and top-p), so the kept ones sum to `mass`
+/// (at most 1); the probability of drawing `ids[i]` is `probs[i] / mass`.
+/// Greedy (temperature 0) is one id with probability 1 and `fixed` set
+/// (no random number is used to choose it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dist {
+    pub ids: Vec<u32>,
+    pub probs: Vec<f64>,
+    pub mass: f64,
+    pub fixed: bool,
+}
+
+impl Dist {
+    fn one(id: u32) -> Dist {
+        Dist { ids: vec![id], probs: vec![1.0], mass: 1.0, fixed: true }
+    }
+    /// The probability of drawing `id` (0 if it is not a candidate).
+    pub fn prob(&self, id: u32) -> f64 {
+        self.ids.iter().position(|&i| i == id).map_or(0.0, |j| self.probs[j] / self.mass)
+    }
+    /// Draw with `u` uniform in [0, 1).
+    pub fn draw(&self, u: f64) -> u32 {
+        let mut r = u * self.mass;
+        for (j, &q) in self.probs.iter().enumerate() {
+            if r < q {
+                return self.ids[j];
+            }
+            r -= q;
+        }
+        self.ids[self.ids.len() - 1]
+    }
+}
+
 /// Sampler state for one sequence: the penalties need to know which tokens
 /// were already generated.
 pub struct Sampler {
@@ -138,12 +174,50 @@ impl Sampler {
         *self.counts.entry(id).or_insert(0) += 1;
     }
 
-    /// Pick the next token. `logits` is modified (penalties, temperature).
+    /// Whether the penalties are on (they change the logits).
+    pub fn penalized(&self) -> bool {
+        let p = &self.params;
+        p.repetition_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0
+    }
+
+    /// The next random number, uniform in [0, 1).
+    pub fn uniform(&mut self) -> f64 {
+        self.rng.next_f64()
+    }
+
+    /// Pick the next token. `logits` is modified (penalties).
     pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
+        let d = self.dist_mut(logits, &[]);
+        if d.fixed {
+            return d.ids[0];
+        }
+        let u = self.rng.next_f64();
+        d.draw(u)
+    }
+
+    /// The distribution `sample` would draw from if the tokens in `extra`
+    /// had been observed too (in addition to the ones already observed).
+    /// `logits` is not changed.
+    pub fn dist(&self, logits: &[f32], extra: &[u32]) -> Dist {
+        let mut l = logits.to_vec();
+        self.dist_mut(&mut l, extra)
+    }
+
+    fn dist_mut(&self, logits: &mut [f32], extra: &[u32]) -> Dist {
         let p = &self.params;
         // Penalties apply to generated tokens only (like vLLM's defaults).
-        if p.repetition_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 {
-            for (&id, &n) in &self.counts {
+        if self.penalized() {
+            let mut counts;
+            let counts_ref = if extra.is_empty() {
+                &self.counts
+            } else {
+                counts = self.counts.clone();
+                for &id in extra {
+                    *counts.entry(id).or_insert(0) += 1;
+                }
+                &counts
+            };
+            for (&id, &n) in counts_ref {
                 let Some(l) = logits.get_mut(id as usize) else { continue };
                 if p.repetition_penalty != 1.0 {
                     *l = if *l > 0.0 { *l / p.repetition_penalty } else { *l * p.repetition_penalty };
@@ -152,20 +226,25 @@ impl Sampler {
             }
         }
         if p.temperature == 0.0 {
-            return argmax(logits);
+            return Dist::one(argmax(logits));
         }
         // Candidates: top_k (0 = all), sorted by logit, highest first (ties: lower id first)
-        let mut idx: Vec<u32> = (0..logits.len() as u32).filter(|&i| logits[i as usize].is_finite()).collect();
-        if idx.is_empty() {
-            return argmax(logits);
-        }
-        let k = if p.top_k == 0 { idx.len() } else { p.top_k.min(idx.len()) };
         let cmp = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
-        if k < idx.len() {
-            idx.select_nth_unstable_by(k - 1, cmp);
-            idx.truncate(k);
+        let mut idx: Vec<u32> = if p.top_k > 0 && p.top_k < 1024 {
+            top_k_finite(logits, p.top_k)
+        } else {
+            let mut idx: Vec<u32> = (0..logits.len() as u32).filter(|&i| logits[i as usize].is_finite()).collect();
+            let k = if p.top_k == 0 { idx.len() } else { p.top_k.min(idx.len()) };
+            if k > 0 && k < idx.len() {
+                idx.select_nth_unstable_by(k - 1, cmp);
+                idx.truncate(k);
+            }
+            idx.sort_by(cmp);
+            idx
+        };
+        if idx.is_empty() {
+            return Dist::one(argmax(logits));
         }
-        idx.sort_by(cmp);
         let t = p.temperature as f64;
         let maxl = logits[idx[0] as usize] as f64;
         let mut probs: Vec<f64> = idx.iter().map(|&i| ((logits[i as usize] as f64 - maxl) / t).exp()).collect();
@@ -192,21 +271,77 @@ impl Sampler {
             }
             keep = n.max(1);
         }
-        let mass: f64 = probs[..keep].iter().sum();
-        let mut r = self.rng.next_f64() * mass;
-        for (j, &q) in probs[..keep].iter().enumerate() {
-            if r < q {
-                return idx[j];
-            }
-            r -= q;
-        }
-        idx[keep - 1]
+        idx.truncate(keep);
+        probs.truncate(keep);
+        let mass: f64 = probs.iter().sum();
+        Dist { ids: idx, probs, mass, fixed: false }
     }
+}
+
+/// The `k` finite values ranked highest (higher value first, lower index
+/// first on ties), in that order: one pass, keeping a short sorted list.
+fn top_k_finite(v: &[f32], k: usize) -> Vec<u32> {
+    let mut best: Vec<u32> = Vec::with_capacity(k + 1);
+    for (i, &x) in v.iter().enumerate() {
+        if !x.is_finite() {
+            continue;
+        }
+        if best.len() == k {
+            // indices only grow, so a tie with the last kept one ranks after it
+            if x.total_cmp(&v[best[k - 1] as usize]) != std::cmp::Ordering::Greater {
+                continue;
+            }
+        }
+        // first position whose value is below x (equal values keep their lower index first)
+        let pos = best.partition_point(|&b| v[b as usize].total_cmp(&x) != std::cmp::Ordering::Less);
+        best.insert(pos, i as u32);
+        best.truncate(k);
+    }
+    best
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_k_matches_a_full_sort() {
+        let mut rng = Rng::new(5);
+        for case in 0..200 {
+            let n = 1 + (rng.next_u64() % 3000) as usize;
+            // few distinct values, so many ties; some infinities and NaN
+            let v: Vec<f32> = (0..n)
+                .map(|_| match rng.next_u64() % 50 {
+                    0 => f32::NEG_INFINITY,
+                    1 => f32::NAN,
+                    2 => f32::INFINITY,
+                    r => (r % 17) as f32 * 0.25 - 2.0,
+                })
+                .collect();
+            let mut all: Vec<u32> = (0..n as u32).filter(|&i| v[i as usize].is_finite()).collect();
+            all.sort_by(|a, b| v[*b as usize].total_cmp(&v[*a as usize]).then(a.cmp(b)));
+            for k in [1, 2, 7, 20, 50, 5000] {
+                let want: Vec<u32> = all.iter().copied().take(k).collect();
+                assert_eq!(top_k_finite(&v, k), want, "case {case}, k {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn dist_with_extra_equals_observing_first() {
+        let mut p = SamplingParams::qwen_thinking();
+        p.presence_penalty = 1.0;
+        p.frequency_penalty = 0.5;
+        p.repetition_penalty = 1.2;
+        let logits: Vec<f32> = (0..300).map(|i| ((i * 37) % 101) as f32 * 0.05 - 1.0).collect();
+        let mut a = Sampler::new(p.clone());
+        a.observe(3);
+        let mut b = Sampler::new(p);
+        b.observe(3);
+        b.observe(17);
+        b.observe(17);
+        assert_eq!(a.dist(&logits, &[17, 17]), b.dist(&logits, &[]));
+    }
 
     #[test]
     fn greedy_lowest_index_on_ties() {

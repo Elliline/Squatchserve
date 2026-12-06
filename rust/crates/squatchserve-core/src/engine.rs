@@ -13,7 +13,8 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::json::Value;
 use crate::backend::Tensor;
 use crate::model::{FwdOpts, LoadOptions, Model, SeqState, Timings};
-use crate::sampling::{argmax, Sampler, SamplingParams};
+use crate::sampling::{argmax, Dist, Sampler, SamplingParams};
+use crate::speculative;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,6 +34,10 @@ pub struct Engine {
     /// requests (temperature 0, no penalties) when the head is loaded; the
     /// output is the same token for token, only faster.
     pub mtp_drafts: usize,
+    /// Drafts per step for every other request (temperature, top-p/k, min-p,
+    /// penalties; 0: off). Checked by speculative sampling, so the output
+    /// has exactly the plain sampling distribution.
+    pub mtp_drafts_sampled: usize,
     stop_ids: Vec<u32>,
 }
 
@@ -45,6 +50,9 @@ pub struct MtpDecoder {
     /// The head's guess for the token after `next`, and its streams.
     guess: u32,
     guess_streams: Tensor,
+    /// The head's logits for that guess (kept when sampling: the draft is
+    /// drawn from them once the penalties know `next`).
+    guess_logits: Vec<f32>,
     /// Steps taken and drafted tokens accepted (for the speed report).
     pub steps: usize,
     pub accepted: usize,
@@ -130,6 +138,7 @@ impl Engine {
             max_context: 262_144,
             prefill_chunk: 2048,
             mtp_drafts: 0,
+            mtp_drafts_sampled: 0,
             model,
             tokenizer,
             model_dir: dir.to_path_buf(),
@@ -164,6 +173,11 @@ impl Engine {
     /// (each position with the token after it). Returns the decoder; the
     /// first generated token is its `next()`.
     pub fn prefill_mtp(&self, st: &mut SeqState, ids: &[u32], drafts: usize, cancel: &AtomicBool) -> Result<MtpDecoder> {
+        self.prefill_mtp_with(st, ids, drafts, cancel, None)
+    }
+
+    /// `prefill_mtp`, choosing the first token with `sampler` (None: greedy).
+    pub fn prefill_mtp_with(&self, st: &mut SeqState, ids: &[u32], drafts: usize, cancel: &AtomicBool, sampler: Option<&mut Sampler>) -> Result<MtpDecoder> {
         if ids.is_empty() {
             return Err(Error::invalid("empty prompt"));
         }
@@ -189,11 +203,28 @@ impl Engine {
                 start = end;
                 continue;
             }
-            let next = argmax(&out.logits);
+            let sampled = sampler.is_some();
+            let next = match sampler {
+                Some(s) => {
+                    let mut lg = out.logits;
+                    s.sample(&mut lg)
+                }
+                None => argmax(&out.logits),
+            };
             let mut toks = ids[start + 1..].to_vec();
             toks.push(next);
             let (lg, hs) = self.model.mtp_forward(st, &toks, &streams)?;
-            return Ok(MtpDecoder { drafts, next, guess: argmax(&lg), guess_streams: self.last_row(&hs)?, steps: 0, accepted: 0, seconds: [0.0; 4], timed: std::env::var_os("SQUATCHSERVE_MTP_TIMING").is_some() });
+            return Ok(MtpDecoder {
+                drafts,
+                next,
+                guess: argmax(&lg),
+                guess_streams: self.last_row(&hs)?,
+                guess_logits: if sampled { lg } else { Vec::new() },
+                steps: 0,
+                accepted: 0,
+                seconds: [0.0; 4],
+                timed: std::env::var_os("SQUATCHSERVE_MTP_TIMING").is_some(),
+            });
         }
     }
 
@@ -210,6 +241,21 @@ impl Engine {
     /// final (`next` and the accepted drafts, in order) — exactly the tokens
     /// plain greedy decoding gives.
     pub fn mtp_step(&self, st: &mut SeqState, dec: &mut MtpDecoder) -> Result<Vec<u32>> {
+        self.mtp_step_with(st, dec, None)
+    }
+
+    /// One MTP step for a sampled request: the head's drafts are drawn from
+    /// its own distribution (the request's sampling settings applied to its
+    /// logits) and checked by speculative sampling against the main model's
+    /// (`speculative::check`): the tokens returned have exactly the
+    /// distribution plain sampling with `sampler` gives. The decoder must
+    /// come from `prefill_mtp_with` with a sampler, and every token returned
+    /// must be `observe`d before the next step (penalties count them).
+    pub fn mtp_step_sampled(&self, st: &mut SeqState, dec: &mut MtpDecoder, sampler: &mut Sampler) -> Result<Vec<u32>> {
+        self.mtp_step_with(st, dec, Some(sampler))
+    }
+
+    fn mtp_step_with(&self, st: &mut SeqState, dec: &mut MtpDecoder, mut sampler: Option<&mut Sampler>) -> Result<Vec<u32>> {
         let m = &self.model;
         let k = dec.drafts.max(1);
         let p = st.pos();
@@ -222,11 +268,37 @@ impl Engine {
                 clock = Instant::now();
             }
         };
-        let mut drafts = vec![dec.guess];
+        // sampled: the tokens before each position (for the penalties), and
+        // the distribution each draft was drawn from
+        let mut before = vec![dec.next];
+        let mut qs: Vec<Dist> = Vec::new();
+        let draw = |lg: &[f32], before: &[u32], qs: &mut Vec<Dist>, s: &mut Sampler| -> u32 {
+            let q = s.dist(lg, before);
+            let x = if q.fixed { q.ids[0] } else { q.draw(s.uniform()) };
+            qs.push(q);
+            x
+        };
+        let mut drafts = match sampler.as_deref_mut() {
+            Some(s) => {
+                if dec.guess_logits.is_empty() {
+                    return Err(Error::invalid("sampled MTP step on a greedy decoder"));
+                }
+                vec![draw(&dec.guess_logits, &before, &mut qs, s)]
+            }
+            None => vec![dec.guess],
+        };
         let mut hs = dec.guess_streams.clone();
         while drafts.len() < k {
-            let (lg, h) = m.mtp_forward(st, &[*drafts.last().expect("a draft")], &hs)?;
-            drafts.push(argmax(&lg));
+            let last = *drafts.last().expect("a draft");
+            let (lg, h) = m.mtp_forward(st, &[last], &hs)?;
+            let x = match sampler.as_deref_mut() {
+                Some(s) => {
+                    before.push(last);
+                    draw(&lg, &before, &mut qs, s)
+                }
+                None => argmax(&lg),
+            };
+            drafts.push(x);
             hs = h;
         }
         lap(0, dec);
@@ -235,11 +307,39 @@ impl Engine {
         ids.extend_from_slice(&drafts);
         let out = m.forward_ext(st, &ids, None, FwdOpts { all_logits: true, streams: true, replay: true })?;
         let vocab = m.cfg.vocab_size;
-        let best: Vec<u32> = out.logits.chunks_exact(vocab).map(argmax).collect();
-        let mut a = 0;
-        while a < k && best[a] == drafts[a] {
-            a += 1;
-        }
+        // a: drafts kept; new: the token after them (the main model's choice)
+        let (a, new) = match sampler.as_deref_mut() {
+            None => {
+                let best: Vec<u32> = out.logits.chunks_exact(vocab).map(argmax).collect();
+                let mut a = 0;
+                while a < k && best[a] == drafts[a] {
+                    a += 1;
+                }
+                (a, best[a])
+            }
+            Some(s) => {
+                let mut before = vec![dec.next];
+                let mut res = None;
+                for (j, row) in out.logits.chunks_exact(vocab).enumerate() {
+                    let p = s.dist(row, &before);
+                    if j == k {
+                        // every draft kept: the next token as plain sampling draws it
+                        let x = if p.fixed { p.ids[0] } else { p.draw(s.uniform()) };
+                        res = Some((k, x));
+                        break;
+                    }
+                    let (u, u2) = (s.uniform(), s.uniform());
+                    match speculative::check(&p, &qs[j], drafts[j], u, u2) {
+                        speculative::Check::Accept => before.push(drafts[j]),
+                        speculative::Check::Replace(y) => {
+                            res = Some((j, y));
+                            break;
+                        }
+                    }
+                }
+                res.ok_or_else(|| Error::backend("MTP check: fewer logit rows than drafts"))?
+            }
+        };
         lap(1, dec);
         m.rollback(st, out.replay.ok_or_else(|| Error::backend("no replay"))?, a + 1)?;
         lap(2, dec);
@@ -256,13 +356,16 @@ impl Engine {
             t
         };
         let mut toks = drafts[..a].to_vec();
-        toks.push(best[a]);
+        toks.push(new);
         let (lg, h) = m.mtp_forward(st, &toks, &kept)?;
         lap(3, dec);
         let mut done = vec![dec.next];
         done.extend_from_slice(&drafts[..a]);
-        dec.next = best[a];
+        dec.next = new;
         dec.guess = argmax(&lg);
+        if sampler.is_some() {
+            dec.guess_logits = lg;
+        }
         dec.guess_streams = self.last_row(&h)?;
         dec.steps += 1;
         dec.accepted += a;
@@ -309,14 +412,21 @@ impl Engine {
         // greedy requests can use the MTP head: same tokens, fewer passes
         let pure_greedy = params.temperature == 0.0 && params.repetition_penalty == 1.0 && params.presence_penalty == 0.0 && params.frequency_penalty == 0.0;
         // (checking drafts writes up to drafts + 1 positions past the last token)
-        let headroom = if pure_greedy && self.mtp_drafts > 0 && self.model.mtp.is_some() { self.mtp_drafts + 1 } else { 0 };
+        // other requests can too, checked by speculative sampling
+        let drafts = match self.model.mtp.is_some() {
+            false => 0,
+            true if pure_greedy => self.mtp_drafts,
+            true => self.mtp_drafts_sampled,
+        };
+        let headroom = if drafts > 0 { drafts + 1 } else { 0 };
         let mut st = self.model.new_state(ids.len() + req.max_tokens.min(4096) + headroom)?;
         let mut mtp = None;
+        let mut sampler = Sampler::new(params);
         let mut pending: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
         // read the prompt in chunks, stopping early if the request is cancelled
         let mut logits = Vec::new();
-        if pure_greedy && self.mtp_drafts > 0 && self.model.mtp.is_some() {
-            mtp = Some(self.prefill_mtp(&mut st, &ids, self.mtp_drafts, cancel)?);
+        if drafts > 0 {
+            mtp = Some(self.prefill_mtp_with(&mut st, &ids, drafts, cancel, if pure_greedy { None } else { Some(&mut sampler) })?);
         } else {
             for chunk in ids.chunks(self.prefill_chunk.max(1)) {
                 if cancel.load(Ordering::Relaxed) {
@@ -327,7 +437,6 @@ impl Engine {
         }
         let ttft = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
-        let mut sampler = Sampler::new(params);
         let think_c = self.tokenizer.special_id(chat::THINK_C);
         let tool_o = self.tokenizer.special_id(chat::TOOL_CALL_O);
         let mut reasoning = effort.thinking();
@@ -345,7 +454,8 @@ impl Engine {
             let id = match mtp.as_mut() {
                 Some(dec) => {
                     if pending.is_empty() {
-                        pending.extend(self.mtp_step(&mut st, dec)?);
+                        let toks = if pure_greedy { self.mtp_step(&mut st, dec)? } else { self.mtp_step_sampled(&mut st, dec, &mut sampler)? };
+                        pending.extend(toks);
                     }
                     pending.pop_front().expect("an MTP step gives at least one token")
                 }

@@ -24,6 +24,7 @@ pub mod ple;
 pub mod reference;
 pub mod safetensors;
 pub mod sampling;
+pub mod speculative;
 pub mod tokenizer;
 
 pub use error::{Error, ErrorKind, Result};
