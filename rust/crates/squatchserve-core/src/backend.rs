@@ -361,6 +361,24 @@ pub trait Backend: Send + Sync {
     /// `linear`s and a `swiglu`. Tokens with no routes get zeros.
     fn moe_experts(&self, x: &Tensor, routes: &[Route], experts: &ExpertSet) -> Result<Tensor>;
 
+    /// The routed half of a MoE block in one call: route every token on its
+    /// router logits, then run its experts like `moe_experts`.
+    /// `logits [n, E]` are the router's (bf16) outputs for the rows of `x`.
+    /// Routing is exactly `model::route`: softmax in float32 over the bf16
+    /// logits (exp of `l - max`, summed in expert order), the `top_k` largest
+    /// probabilities (equal ones: lower expert first; slot j is the j-th
+    /// largest), divided by their sum (in slot order) when `normalize`, each
+    /// weight rounded to bf16.
+    ///
+    /// The default reads the logits back and routes on the host. A GPU backend
+    /// can route on the device instead and skip that read-back (one per layer
+    /// per token when decoding).
+    fn moe_routed(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
+        let l = self.to_host_f32(logits)?;
+        let routes = crate::model::route(&l, x.rows(), logits.cols(), top_k, normalize);
+        self.moe_experts(x, &routes, experts)
+    }
+
     /// PLE gate (see `ple.rs`): `k, q [n, S·D]` (normed), `value [n, D]` ->
     /// `[n, S·D]`. Per stream s:
     /// `d = rb(rb(Σ_c rb(k·q)) / sqrt(D))` (float32 sum, then divide in float32),

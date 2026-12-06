@@ -55,6 +55,8 @@ pub struct Shared {
     pub name: String,
     pub heap_size: u64,
     pub max_alloc: u64,
+    /// Nanoseconds per timestamp tick (0: no timestamps on this queue).
+    pub ts_period: f32,
     /// (memory, buffer) pairs whose last user is gone; freed at the next full
     /// wait, when the GPU is known to be done with them.
     graveyard: Mutex<Vec<(vk::DeviceMemory, vk::Buffer)>>,
@@ -194,9 +196,22 @@ struct Stream {
     stage_used: u64,
     /// Staging chunks in use by recorded/submitted work: (chunk, used bytes).
     stage_busy: Vec<Arc<Chunk>>,
-    /// Kernel launches recorded since the last full wait (for profiling).
+    /// Kernel launches recorded so far.
     pub launches: u64,
+    /// GPU timestamps around every dispatch (SQUATCHSERVE_VK_PROFILE=1).
+    prof: Option<Profiler>,
 }
+
+/// Per-kernel GPU time from timestamp queries.
+struct Profiler {
+    pool: vk::QueryPool,
+    cap: u32,
+    used: u32,
+    names: Vec<&'static str>,
+    totals: HashMap<&'static str, (u64, f64)>,
+}
+
+const PROFILE_PAIRS: u32 = 4096;
 
 pub struct Gpu {
     pub sh: Arc<Shared>,
@@ -306,7 +321,8 @@ impl Gpu {
                 .buffer_device_address(true)
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
-                .shader_float16(f12.shader_float16 != 0);
+                .shader_float16(f12.shader_float16 != 0)
+                .host_query_reset(f12.host_query_reset != 0);
             let mut e13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
             let dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
@@ -352,6 +368,13 @@ impl Gpu {
                 dev.destroy_device(None);
                 return Err(fail(&instance, Error::backend("no usable device-local and host-visible memory types")));
             };
+            // Debug/tuning: force a memory type (index) for everything.
+            let (mem_type, mappable) = match std::env::var("SQUATCHSERVE_VK_MEMTYPE").ok().and_then(|v| v.parse::<u32>().ok()) {
+                Some(t) if (t as usize) < types.len() && allowed & (1 << t) != 0 => {
+                    (t, types[t as usize].property_flags.contains(M::HOST_VISIBLE))
+                }
+                _ => (mem_type, mappable),
+            };
             let sh = Arc::new(Shared {
                 lib,
                 _entry: entry,
@@ -365,12 +388,23 @@ impl Gpu {
                 name,
                 heap_size,
                 max_alloc,
+                ts_period: if qprops[qfam as usize].timestamp_valid_bits > 0 { props.limits.timestamp_period } else { 0.0 },
                 graveyard: Mutex::new(Vec::new()),
             });
             let d = &sh.dev;
             let cpool = d
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .map_err(|e| vk_err("command pool", e))?;
+            let want_prof = std::env::var("SQUATCHSERVE_VK_PROFILE").is_ok_and(|v| v == "1") && sh.ts_period > 0.0 && f12.host_query_reset != 0;
+            let prof = if want_prof {
+                let pool = d
+                    .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * PROFILE_PAIRS), None)
+                    .map_err(|e| vk_err("query pool", e))?;
+                d.reset_query_pool(pool, 0, 2 * PROFILE_PAIRS);
+                Some(Profiler { pool, cap: PROFILE_PAIRS, used: 0, names: Vec::new(), totals: HashMap::new() })
+            } else {
+                None
+            };
             let mut pipes = HashMap::new();
             for &(pname, spv) in shaders {
                 pipes.insert(pname, make_pipeline(d, pname, spv)?);
@@ -389,6 +423,7 @@ impl Gpu {
                     stage_used: 0,
                     stage_busy: Vec::new(),
                     launches: 0,
+                    prof,
                 }),
                 pipes,
             })
@@ -554,6 +589,26 @@ impl Gpu {
             let done: Vec<Batch> = std::mem::take(&mut s.in_flight);
             s.spare.extend(done);
         }
+        // profile: read the timestamps, add them up per kernel, reset the pool
+        let period = self.sh.ts_period as f64;
+        if let Some(p) = s.prof.as_mut() {
+            if p.used > 0 {
+                let mut ts = vec![0u64; 2 * p.used as usize];
+                // SAFETY: every query below 2*used was written by finished commands.
+                unsafe {
+                    d.get_query_pool_results(p.pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)
+                        .map_err(|e| vk_err("timestamps", e))?;
+                    d.reset_query_pool(p.pool, 0, 2 * p.cap);
+                }
+                for (i, name) in p.names.drain(..).enumerate() {
+                    let ns = ts[2 * i + 1].saturating_sub(ts[2 * i]) as f64 * period;
+                    let e = p.totals.entry(name).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += ns;
+                }
+                p.used = 0;
+            }
+        }
         // staging memory is free again
         s.stage_busy.clear();
         s.stage_used = 0;
@@ -589,13 +644,24 @@ impl Gpu {
         )
     }
 
+    /// Per-kernel GPU time since the last call (profiling mode only):
+    /// (kernel, launches, milliseconds), biggest first. Clears the totals.
+    pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
+        let _ = self.finish();
+        let Ok(mut s) = self.stream.lock() else { return Vec::new() };
+        let Some(p) = s.prof.as_mut() else { return Vec::new() };
+        let mut v: Vec<(&'static str, u64, f64)> = p.totals.drain().map(|(k, (n, ns))| (k, n, ns / 1e6)).collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2));
+        v
+    }
+
     pub fn launches(&self) -> u64 {
         self.stream.lock().map(|s| s.launches).unwrap_or(0)
     }
 
     /// Record one dispatch of `name` with `groups` workgroups.
     pub fn dispatch(&self, name: &str, groups: (u32, u32, u32), args: &[Arg]) -> Result<()> {
-        let &(pipe, layout) = self.pipes.get(name).ok_or_else(|| Error::backend(format!("no shader {name}")))?;
+        let (&kname, &(pipe, layout)) = self.pipes.get_key_value(name).ok_or_else(|| Error::backend(format!("no shader {name}")))?;
         let mut pc = [0u8; PUSH_BYTES];
         if args.len() * 8 > PUSH_BYTES {
             return Err(Error::backend(format!("{name}: too many arguments")));
@@ -609,14 +675,29 @@ impl Gpu {
             }
         }
         let mut s = self.stream.lock().map_err(|_| Error::backend("Vulkan stream lock poisoned"))?;
+        if s.prof.as_ref().is_some_and(|p| p.used >= p.cap) {
+            self.wait_all(&mut s)?;
+        }
         let cmd = self.begin(&mut s)?;
         self.barrier(cmd);
-        // SAFETY: recording under the lock; the push-constant range covers PUSH_BYTES.
+        // SAFETY: recording under the lock; the push-constant range covers PUSH_BYTES;
+        // query indices are below the pool size.
         unsafe {
             let d = &self.sh.dev;
+            let q = s.prof.as_mut().map(|p| {
+                p.used += 1;
+                p.names.push(kname);
+                (p.pool, 2 * (p.used - 1))
+            });
+            if let Some((pool, i)) = q {
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, i);
+            }
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc[..(args.len() * 8).max(8)]);
             d.cmd_dispatch(cmd, groups.0.max(1), groups.1.max(1), groups.2.max(1));
+            if let Some((pool, i)) = q {
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, i + 1);
+            }
         }
         s.launches += 1;
         s.dispatches += 1;
@@ -734,6 +815,9 @@ impl Drop for Gpu {
                     d.destroy_fence(b.fence, None);
                 }
                 d.destroy_command_pool(s.pool, None);
+                if let Some(p) = s.prof.take() {
+                    d.destroy_query_pool(p.pool, None);
+                }
                 for (_, (p, l)) in self.pipes.drain() {
                     d.destroy_pipeline(p, None);
                     d.destroy_pipeline_layout(l, None);

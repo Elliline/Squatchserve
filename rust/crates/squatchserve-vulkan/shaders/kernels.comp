@@ -375,7 +375,9 @@ void main() {
 // One workgroup per (query, head), 8 subgroups. Keys for query i: keys[off[i] .. off[i+1]).
 // Each subgroup takes every 8th key; lane l owns dims l*per .. l*per+per. Online softmax per
 // subgroup, merged at the end.
-// out, q, kc, vc, keys, off, heads, kv_heads, hd, scale
+// out, q, kc, vc, keys, off, heads, kv_heads, hd, scale, nchunk, partial
+// With nchunk > 1, workgroup (.., c) takes the c-th slice of the query's keys and
+// writes (M, L, o[hd]) unnormalized to partial; attention_combine merges them.
 layout(local_size_x = 256) in;
 #define ATT_WARPS 8
 #define MAX_PER 16
@@ -392,7 +394,10 @@ void main() {
     float qv[MAX_PER], acc[MAX_PER];
     [[unroll]] for (uint e = 0; e < MAX_PER; e++) { qv[e] = e < per ? ld(A(1), i * qcols + h * hd + lane * per + e) : 0.0; acc[e] = 0.0; }
     float m = uintBitsToFloat(0xff800000u), l = 0.0;
-    uint a = U32(A(5)).v[i], b = U32(A(5)).v[i + 1u];
+    uint a0 = U32(A(5)).v[i], b0 = U32(A(5)).v[i + 1u];
+    uint nchunk = AU(10), ch = gl_WorkGroupID.y;
+    uint clen = (b0 - a0 + nchunk - 1u) / nchunk;
+    uint a = min(b0, a0 + ch * clen), b = min(b0, a + clen);
     for (uint kk = a + warp; kk < b; kk += ATT_WARPS) {
         uint p = U32(A(4)).v[kk];
         uint kr = p * kcols + kh * hd + lane * per;
@@ -420,7 +425,45 @@ void main() {
             L += sl[w] * f;
             [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) o[e] += sacc[w][lane * per + e] * f;
         }
-        [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) st(A(0), i * qcols + h * hd + lane * per + e, o[e] / L);
+        if (nchunk == 1u) {
+            [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) st(A(0), i * qcols + h * hd + lane * per + e, o[e] / L);
+        } else {
+            uint pb = ((i * heads + h) * nchunk + ch) * (hd + 2u);
+            if (lane == 0u) { F32(A(11)).v[pb] = M; F32(A(11)).v[pb + 1u] = L; }
+            [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) F32(A(11)).v[pb + 2u + lane * per + e] = o[e];
+        }
+    }
+}
+#endif
+
+
+#ifdef KERNEL_attention_combine
+// Merge the key slices of attention (fixed order): out = rb(sum_c o_c e^(M_c-M) / sum_c L_c e^(M_c-M)).
+// out, partial, n, heads, hd, nchunk. One workgroup per (query, head).
+layout(local_size_x = 256) in;
+void main() {
+    uint n = AU(2), heads = AU(3), hd = AU(4), nchunk = AU(5);
+    uint ih = gl_WorkGroupID.x;
+    uint base = ih * nchunk * (hd + 2u);
+    float M = uintBitsToFloat(0xff800000u);
+    for (uint c = 0; c < nchunk; c++) {
+        float l = F32(A(1)).v[base + c * (hd + 2u) + 1u];
+        if (l != 0.0) M = max(M, F32(A(1)).v[base + c * (hd + 2u)]);
+    }
+    float L = 0.0;
+    for (uint c = 0; c < nchunk; c++) {
+        uint pb = base + c * (hd + 2u);
+        float l = F32(A(1)).v[pb + 1u];
+        if (l != 0.0) L += l * exp(F32(A(1)).v[pb] - M);
+    }
+    for (uint d = gl_LocalInvocationID.x; d < hd; d += 256u) {
+        float o = 0.0;
+        for (uint c = 0; c < nchunk; c++) {
+            uint pb = base + c * (hd + 2u);
+            float l = F32(A(1)).v[pb + 1u];
+            if (l != 0.0) o += F32(A(1)).v[pb + 2u + d] * exp(F32(A(1)).v[pb] - M);
+        }
+        st(A(0), ih * hd + d, o / L);
     }
 }
 #endif
@@ -456,33 +499,147 @@ void unpack8(uvec4 p, out float f[8]) {
     f[6] = uintBitsToFloat(p.w << 16); f[7] = uintBitsToFloat(p.w & 0xFFFF0000u);
 }
 
-#ifdef KERNEL_gemv_bf16
-// y[r, m] = rb(sum_k x[r, k] * w[m, k]) for up to 8 rows r; one subgroup per output m.
-// Requires k % 8 == 0 (16-byte loads). out, x, w, n, m, k
-layout(local_size_x = 256) in;
+
+
+// Exact FP8 E4M3 (fn) -> float for one byte, without branches.
+float fp8f(uint b) {
+    uint bb = b & 0x7Fu;
+    float v = uintBitsToFloat((bb << 20) + 0x3C000000u);   // ((e + 120) << 23) | (m << 20)
+    v = bb < 8u ? float(bb) * (1.0 / 512.0) : v;          // subnormals
+    v = bb == 0x7Fu ? uintBitsToFloat(0x7fc00000u) : v;   // NaN
+    return (b & 0x80u) != 0u ? -v : v;
+}
+// rb() for a product of finite values (a NaN stays NaN without the check)
+float rbw(float x) {
+    uint u = floatBitsToUint(x);
+    return uintBitsToFloat((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
+}
+
+#if defined(KERNEL_gemv_n1) || defined(KERNEL_gemv_n2) || defined(KERNEL_gemv_n4) || defined(KERNEL_gemv_n8)
+#if defined(KERNEL_gemv_n1)
+#define NMAX 1
+#elif defined(KERNEL_gemv_n2)
+#define NMAX 2
+#elif defined(KERNEL_gemv_n4)
+#define NMAX 4
+#else
 #define NMAX 8
+#endif
+// y[r, m] = rb(sum_k x[r, k] * w[m, k]) for r < n <= NMAX, bf16 weights.
+// R output rows per workgroup (1, 2, 4 or 8); the 8/R subgroups of a row split
+// its k range (R = 1 measured fastest on Halo). 16-byte loads; more loads in
+// flight per lane (UNR) only helped when the weight was already in cache.
+// Workgroups may form a 2-D grid (numbered y * width + x). Requires k % 8 == 0.
+// out, x, w, n, m, k, R
+layout(local_size_x = 256) in;
+shared float gpart[8][NMAX];
 void main() {
-    uint n = AU(3), mm = AU(4), k = AU(5);
-    uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
-    uint lane = gl_SubgroupInvocationID;
-    if (row >= mm) return;
+    uint n = AU(3), mm = AU(4), k = AU(5), R = AU(6);
+    uint S = 8u / R;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = sg / S, part = sg % S;
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint row = wg * R + rl;
     float acc[NMAX];
     [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = 0.0;
-    uint k8 = k / 8u;
-    for (uint c = lane; c < k8; c += 32u) {
-        float wf[8], xf[8];
-        unpack8(V4(A(2)).v[row * k8 + c], wf);
-        [[unroll]] for (uint r = 0; r < NMAX; r++) {
-            if (r < n) {
-                unpack8(V4(A(1)).v[r * k8 + c], xf);
-                [[unroll]] for (uint e = 0; e < 8; e++) acc[r] += xf[e] * wf[e];
+    if (row < mm) {
+        uint k8 = k / 8u;
+        uint64_t wrow = A(2) + uint64_t(row) * uint64_t(k) * 2ul;
+        uint stride = 32u * S;
+#ifndef UNR
+#define UNR 1u
+#endif
+        for (uint c = part * 32u + lane; c < k8; c += stride * UNR) {
+            uvec4 wv[UNR];
+            [[unroll]] for (uint u = 0; u < UNR; u++) { uint cc = c + u * stride; wv[u] = cc < k8 ? V4(wrow).v[cc] : uvec4(0); }
+            [[unroll]] for (uint u = 0; u < UNR; u++) {
+                uint cc = c + u * stride;
+                if (cc < k8) {
+                    float wf[8];
+                    unpack8(wv[u], wf);
+                    [[unroll]] for (uint r = 0; r < NMAX; r++) {
+                        if (r < n) {
+                            float xf[8];
+                            unpack8(V4(A(1)).v[r * k8 + cc], xf);
+                            [[unroll]] for (uint e = 0; e < 8u; e++) acc[r] += xf[e] * wf[e];
+                        }
+                    }
+                }
             }
         }
     }
-    [[unroll]] for (uint r = 0; r < NMAX; r++) {
-        if (r < n) {
-            float s = subgroupAdd(acc[r]);
-            if (lane == 0u) st(A(0), r * mm + row, s);
+    [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = subgroupAdd(acc[r]);
+    if (lane == 0u) { [[unroll]] for (uint r = 0; r < NMAX; r++) gpart[sg][r] = acc[r]; }
+    barrier();
+    uint t = gl_LocalInvocationID.x;
+    if (t < R * n) {
+        uint rl2 = t / n, r = t % n;
+        uint orow = wg * R + rl2;
+        if (orow < mm) {
+            float sum = 0.0;
+            for (uint p = 0; p < S; p++) sum += gpart[rl2 * S + p][r];
+            st(A(0), r * mm + orow, sum);
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_fp8_gemv
+// FP8 block-scaled matrix-vector products, one per route (workgroup row y):
+// out[r, row] = rb(sum_c x[rows[r], c] * rb(fp8 * scale)) with expert experts[r]
+// (w_ptrs / s_ptrs: per-expert weight [m, k] and scales [m/b0, k/b1]).
+// R output rows per workgroup, 8/R subgroups split k; 16 weights per load.
+// Requires k % 16 == 0, b1 % 16 == 0, x_cols % 8 == 0.
+// out, x, rows, experts, w_ptrs, s_ptrs, m, k, b0, b1, x_cols, R
+layout(local_size_x = 256) in;
+shared float fpart[8];
+void main() {
+    uint mm = AU(6), k = AU(7), b0 = AU(8), b1 = AU(9), x_cols = AU(10), R = AU(11);
+    uint S = 8u / R;
+    uint r = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = sg / S, part = sg % S;
+    uint row = gl_WorkGroupID.x * R + rl;
+    float acc = 0.0;
+    if (row < mm) {
+        uint e = U32(A(3)).v[r];
+        uint64_t w = U64(A(4)).v[e] + uint64_t(row) * uint64_t(k);
+        uint64_t s = U64(A(5)).v[e] + uint64_t((row / b0) * ((k + b1 - 1u) / b1)) * 4ul;
+        uint64_t xr = A(1) + uint64_t(U32(A(2)).v[r]) * uint64_t(x_cols) * 2ul;
+        uint k16 = k / 16u;
+        uint stride = 32u * S;
+        for (uint c = part * 32u + lane; c < k16; c += stride * 2u) {
+            uvec4 wv[2];
+            [[unroll]] for (uint u = 0; u < 2u; u++) { uint cc = c + u * stride; wv[u] = cc < k16 ? V4(w).v[cc] : uvec4(0); }
+            [[unroll]] for (uint u = 0; u < 2u; u++) {
+                uint cc = c + u * stride;
+                if (cc < k16) {
+                    float sc = F32(s).v[(cc * 16u) / b1];
+                    float xa[8], xb[8];
+                    unpack8(V4(xr).v[2u * cc], xa);
+                    unpack8(V4(xr).v[2u * cc + 1u], xb);
+                    uint wd[4] = uint[4](wv[u].x, wv[u].y, wv[u].z, wv[u].w);
+                    [[unroll]] for (uint q = 0; q < 4u; q++) {
+                        [[unroll]] for (uint j = 0; j < 4u; j++) {
+                            float wvj = rbw(fp8f((wd[q] >> (8u * j)) & 0xFFu) * sc);
+                            uint ei = q * 4u + j;
+                            acc += (ei < 8u ? xa[ei % 8u] : xb[ei % 8u]) * wvj;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) fpart[sg] = acc;
+    barrier();
+    uint t = gl_LocalInvocationID.x;
+    if (t < R) {
+        uint orow = gl_WorkGroupID.x * R + t;
+        if (orow < mm) {
+            float sum = 0.0;
+            for (uint p = 0; p < S; p++) sum += fpart[t * S + p];
+            st(A(0), r * mm + orow, sum);
         }
     }
 }
@@ -620,6 +777,122 @@ void main() {
 }
 #endif
 
+
+#ifdef KERNEL_moe_route
+// MoE routing on the GPU, exactly like model::route (host): one workgroup per token.
+// p_e = exp(l_e - max) / sum (float32; exp accurate to ~1 ulp, the sum in expert order,
+// division correctly rounded), the top_k largest p (ties: lower expert), then
+// w_j = rb(p_j / sum_j p_j) (sum in slot order) when normalizing, else rb(p_j).
+// logits (bf16 [n, E]), out (u32 experts [n*k] | f32 weights [n*k] | u32 rows [n*k]), n, E, k, normalize
+layout(local_size_x = 256) in;
+shared float pe[1024];
+shared float rv[8];
+shared uint ri[8];
+shared uint taken[32];
+shared float chosen_p[64];
+shared uint chosen_e[64];
+shared float total_s;
+// exp(x) for x <= 0: Cody-Waite reduction and a degree-7 polynomial (~1 ulp).
+float exp_acc(float x) {
+    if (x < -104.0) return 0.0;
+    float n = round(x * 1.4426950408889634);
+    precise float r = fma(-n, 0.693145751953125, x);
+    r = fma(-n, 1.4286068203094172e-06, r);
+    precise float p = 1.0 / 5040.0;
+    p = fma(p, r, 1.0 / 720.0);
+    p = fma(p, r, 1.0 / 120.0);
+    p = fma(p, r, 1.0 / 24.0);
+    p = fma(p, r, 1.0 / 6.0);
+    p = fma(p, r, 0.5);
+    p = fma(p, r, 1.0);
+    p = fma(p, r, 1.0);
+    return ldexp(p, int(n));
+}
+// a / b rounded correctly (one Newton step on the reciprocal's quotient).
+float div_rn(float a, float b) {
+    precise float y = 1.0 / b;
+    precise float q = a * y;
+    precise float rr = fma(-q, b, a);
+    return fma(rr, y, q);
+}
+void main() {
+    uint t = gl_WorkGroupID.x, n = AU(2), E = AU(3), k = AU(4);
+    bool norm = AU(5) != 0u;
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint base = t * E;
+    float ninf = uintBitsToFloat(0xff800000u);
+    float mx = ninf;
+    for (uint e = tid; e < E; e += 256u) mx = max(mx, ld(A(0), base + e));
+    mx = subgroupMax(mx);
+    if (lane == 0u) rv[sg] = mx;
+    if (tid < 32u) taken[tid] = 0u;
+    barrier();
+    mx = rv[0];
+    for (uint i = 1u; i < gl_NumSubgroups; i++) mx = max(mx, rv[i]);
+    for (uint e = tid; e < E; e += 256u) pe[e] = exp_acc(ld(A(0), base + e) - mx);
+    barrier();
+    if (tid == 0u) {
+        float s = 0.0;
+        for (uint e = 0u; e < E; e++) s += pe[e];
+        total_s = s;
+    }
+    barrier();
+    float sum = total_s;
+    for (uint e = tid; e < E; e += 256u) pe[e] = div_rn(pe[e], sum);
+    barrier();
+    for (uint j = 0u; j < k; j++) {
+        float bv = ninf;
+        uint bi = 0xFFFFFFFFu;
+        for (uint e = tid; e < E; e += 256u) {
+            if ((taken[e >> 5] & (1u << (e & 31u))) != 0u) continue;
+            float v = pe[e];
+            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+        }
+        float sv = subgroupMax(bv);
+        uint si = subgroupMin(bv == sv ? bi : 0xFFFFFFFFu);
+        if (lane == 0u) { rv[sg] = sv; ri[sg] = si; }
+        barrier();
+        if (tid == 0u) {
+            float b = rv[0];
+            uint bix = ri[0];
+            for (uint i = 1u; i < gl_NumSubgroups; i++) {
+                if (rv[i] > b || (rv[i] == b && ri[i] < bix)) { b = rv[i]; bix = ri[i]; }
+            }
+            chosen_p[j] = b;
+            chosen_e[j] = bix;
+            if (bix < E) taken[bix >> 5] |= 1u << (bix & 31u);
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint j = 0u; j < k; j++) tot += chosen_p[j];
+        uint r0 = t * k, R = n * k;
+        for (uint j = 0u; j < k; j++) {
+            float w = norm ? div_rn(chosen_p[j], tot) : chosen_p[j];
+            U32(A(1)).v[r0 + j] = min(chosen_e[j], E - 1u);
+            F32(A(1)).v[R + r0 + j] = rb(w);
+            U32(A(1)).v[2u * R + r0 + j] = t;
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_moe_combine_fixed
+// k routes per token, in slot order: out[t] = rb(sum_j rb(y[t*k+j] * w[t*k+j])).
+// out, y, weights (f32), n, d, k
+layout(local_size_x = 256) in;
+void main() {
+    uint n = AU(3), d = AU(4), k = AU(5);
+    FOR_ALL(idx, n * d) {
+        uint t = idx / d, i = idx % d;
+        float acc = 0.0;
+        for (uint j = 0u; j < k; j++) acc += rb(ld(A(1), (t * k + j) * d + i) * F32(A(2)).v[t * k + j]);
+        st(A(0), idx, acc);
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- PLE gate
 
 #ifdef KERNEL_ple_gate
@@ -647,7 +920,9 @@ void main() {
  && !defined(KERNEL_rms_norm) && !defined(KERNEL_gated_rms_norm) && !defined(KERNEL_unary) && !defined(KERNEL_binary) \
  && !defined(KERNEL_swiglu) && !defined(KERNEL_hc_mix) && !defined(KERNEL_hc_inject) && !defined(KERNEL_conv1d_causal) \
  && !defined(KERNEL_conv_state_next) && !defined(KERNEL_deltanet_gates) && !defined(KERNEL_delta_rule_128) && !defined(KERNEL_rope) \
- && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) && !defined(KERNEL_gemv_bf16) \
- && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate)
+ && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
+ && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
+ && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
+ && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed)
 #error "compile with -DKERNEL_<name>"
 #endif

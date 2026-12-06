@@ -62,6 +62,23 @@ fn shape2(t: &Tensor) -> (usize, usize) {
     (t.rows(), t.cols())
 }
 
+/// Output rows per FP8 GEMV workgroup (the rest of the 8 subgroups split
+/// each row's k range); measured on Halo with the model's expert shapes.
+fn fp8_rows_per_group(m: usize) -> usize {
+    match m {
+        0..=511 => 1,
+        512..=1023 => 2,
+        1024..=2047 => 4,
+        _ => 8,
+    }
+}
+
+/// `n` workgroups as a 2-D grid (Vulkan guarantees 65,535 per dimension);
+/// the kernel numbers them `y * width + x` and skips the extra ones.
+fn grid2(n: usize) -> (u32, u32, u32) {
+    if n <= 65535 { (n.max(1) as u32, 1, 1) } else { (65535, n.div_ceil(65535) as u32, 1) }
+}
+
 fn grid_for(n: usize) -> (u32, u32, u32) {
     (n.div_ceil(256).clamp(1, 65535) as u32, 1, 1)
 }
@@ -83,6 +100,13 @@ impl VulkanBackend {
     /// The device and memory in use, for logs.
     pub fn describe(&self) -> String {
         self.gpu.describe()
+    }
+
+    /// GPU time per kernel since the last call, biggest first: (kernel,
+    /// launches, milliseconds). Only with SQUATCHSERVE_VK_PROFILE=1 (every
+    /// dispatch is then timed with GPU timestamps); empty otherwise.
+    pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
+        self.gpu.take_profile()
     }
 
     /// Kernel launches recorded so far (for profiling).
@@ -121,9 +145,37 @@ impl VulkanBackend {
     /// y[n, m] = x[n, k] · w[m, k]ᵀ for bf16 weights.
     fn linear_bf16(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
         if n <= GEMV_MAX_ROWS && k.is_multiple_of(8) {
-            return self.launch("gemv_bf16", (m.div_ceil(8) as u32, 1, 1), &[Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32)]);
+            let name = match n {
+                1 => "gemv_n1",
+                2 => "gemv_n2",
+                3 | 4 => "gemv_n4",
+                _ => "gemv_n8",
+            };
+            // One output row per workgroup, its k range split over all 8
+            // subgroups: measured fastest for every weight shape of the model
+            // (226-239 GB/s from memory on Halo).
+            return self.launch(name, grid2(m), &[Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(1)]);
         }
         self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false)
+    }
+
+    /// FP8 matrix-vector products, one per route: `out[r] = W_{experts[r]} · x[rows[r]]`.
+    /// `rows`/`experts` are staged u32 arrays; `wtab`/`stab` per-expert pointer tables.
+    #[allow(clippy::too_many_arguments)]
+    fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2]) -> Result<()> {
+        if k.is_multiple_of(16) && block[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
+            let r = fp8_rows_per_group(m);
+            return self.launch(
+                "fp8_gemv",
+                (m.div_ceil(r) as u32, routes as u32, 1),
+                &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+            );
+        }
+        self.launch(
+            "fp8_route_gemv",
+            (m.div_ceil(8) as u32, routes as u32, 1),
+            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32)],
+        )
     }
 
     /// The tiled GEMM kernel (see kernels.comp). `grouped`: (tiles, xrows, yrows, tile count).
@@ -169,11 +221,7 @@ impl VulkanBackend {
                     let rows: Vec<u32> = (0..n as u32).collect();
                     let rowb = self.stage(&bytes_u32(&rows))?;
                     let expb = self.stage(&bytes_u32(&vec![0u32; n]))?;
-                    return self.launch(
-                        "fp8_route_gemv",
-                        (m.div_ceil(8) as u32, n as u32, 1),
-                        &[Arg::P(y), Arg::P(x), Arg::P(rowb), Arg::P(expb), Arg::P(wp), Arg::P(sp), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(k as u32)],
-                    );
+                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block);
                 }
                 self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true)
             }
@@ -566,9 +614,14 @@ impl Backend for VulkanBackend {
         let kb = self.stage(&bytes_u32(&keys))?;
         let ob = self.stage(&bytes_u32(&off))?;
         let out = self.act(&[n, qc])?;
+        // Few queries (decoding): split each query's keys over several
+        // workgroups so the whole GPU works, then merge the slices.
+        let most = off.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0);
+        let nchunk = if n * heads >= 256 { 1 } else { (256 / (n * heads)).clamp(1, most.div_ceil(64).max(1)) };
+        let partial = if nchunk > 1 { Some(self.gpu.alloc(n * heads * nchunk * (head_dim + 2) * 4, true)?) } else { None };
         self.launch(
             "attention",
-            ((n * heads) as u32, 1, 1),
+            ((n * heads) as u32, nchunk as u32, 1),
             &[
                 Arg::P(self.ptr(&out)?),
                 Arg::P(self.ptr(q)?),
@@ -580,8 +633,17 @@ impl Backend for VulkanBackend {
                 Arg::U(kv_heads as u32),
                 Arg::U(head_dim as u32),
                 Arg::F(scale),
+                Arg::U(nchunk as u32),
+                Arg::P(partial.as_ref().map_or(0, |p| p.addr())),
             ],
         )?;
+        if let Some(p) = &partial {
+            self.launch(
+                "attention_combine",
+                ((n * heads) as u32, 1, 1),
+                &[Arg::P(self.ptr(&out)?), Arg::P(p.addr()), Arg::U(n as u32), Arg::U(heads as u32), Arg::U(head_dim as u32), Arg::U(nchunk as u32)],
+            )?;
+        }
         Ok(out)
     }
 
@@ -649,13 +711,7 @@ impl Backend for VulkanBackend {
             let expb = self.stage(&bytes_u32(&exps))?;
             let ident: Vec<u32> = (0..r as u32).collect();
             let identb = self.stage(&bytes_u32(&ident))?;
-            let gemv = |out: u64, xp: u64, rowp: u64, wp: &VkBuf, sp: &VkBuf, m: usize, k: usize| {
-                self.launch(
-                    "fp8_route_gemv",
-                    (m.div_ceil(8) as u32, r as u32, 1),
-                    &[Arg::P(out), Arg::P(xp), Arg::P(rowp), Arg::P(expb), Arg::P(wp.addr()), Arg::P(sp.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(b[0] as u32), Arg::U(b[1] as u32), Arg::U(k as u32)],
-                )
-            };
+            let gemv = |out: u64, xp: u64, rowp: u64, wp: &VkBuf, sp: &VkBuf, m: usize, k: usize| self.fp8_gemv(out, xp, k, rowp, expb, r, wp.addr(), sp.addr(), m, k, b);
             gemv(g.addr(), self.ptr(x)?, rowb, &pe.gate_w, &pe.gate_s, inter, d)?;
             gemv(u.addr(), self.ptr(x)?, rowb, &pe.up_w, &pe.up_s, inter, d)?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
@@ -701,6 +757,61 @@ impl Backend for VulkanBackend {
             "moe_combine",
             grid_for(n * d),
             &[Arg::P(self.ptr(&out)?), Arg::P(y.addr()), Arg::P(offb), Arg::P(trb), Arg::P(wb), Arg::U(n as u32), Arg::U(d as u32)],
+        )?;
+        Ok(out)
+    }
+
+    fn moe_routed(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
+        let (n, d) = shape2(x);
+        let ne = logits.cols();
+        let packed = experts.packed.as_ref().and_then(|p| p.downcast_ref::<PackedExperts>());
+        let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
+        let Some(pe) = packed.filter(|_| gpu_ok) else {
+            // anything unusual: the host routing of the default
+            let l = self.to_host_f32(logits)?;
+            let routes = squatchserve_core::model::route(&l, n, ne, top_k, normalize);
+            return self.moe_experts(x, &routes, experts);
+        };
+        if pe.hidden != d {
+            return Err(Error::backend("moe: hidden size doesn't match the experts"));
+        }
+        // Route on the GPU: experts | weights | rows, one entry per (token, slot).
+        let r = n * top_k;
+        let rt = self.gpu.alloc(r * 12, true)?;
+        self.launch(
+            "moe_route",
+            (n as u32, 1, 1),
+            &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
+        )?;
+        if r > ROUTE_GEMV_MAX {
+            // Prompt reading: bring the compact routes back (8 bytes each) and
+            // group them by expert on the host.
+            let raw = self.gpu.read(&rt, r * 8)?;
+            let word = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
+            let routes: Vec<Route> = (0..r)
+                .map(|i| Route { token: (i / top_k) as u32, slot: (i % top_k) as u32, expert: word(i), weight: f32::from_bits(word(r + i)) })
+                .collect();
+            return self.moe_experts(x, &routes, experts);
+        }
+        // Decoding: everything stays on the GPU, no read-back.
+        let (inter, b) = (pe.inter, pe.block);
+        let (experts_p, weights_p, rows_p) = (rt.addr(), rt.addr() + (r * 4) as u64, rt.addr() + (r * 8) as u64);
+        let g = self.gpu.alloc(r * inter * 2, true)?;
+        let u = self.gpu.alloc(r * inter * 2, true)?;
+        let a = self.gpu.alloc(r * inter * 2, true)?;
+        let y = self.gpu.alloc(r * d * 2, true)?;
+        let ident: Vec<u32> = (0..r as u32).collect();
+        let identb = self.stage(&bytes_u32(&ident))?;
+        let xp = self.ptr(x)?;
+        self.fp8_gemv(g.addr(), xp, d, rows_p, experts_p, r, pe.gate_w.addr(), pe.gate_s.addr(), inter, d, b)?;
+        self.fp8_gemv(u.addr(), xp, d, rows_p, experts_p, r, pe.up_w.addr(), pe.up_s.addr(), inter, d, b)?;
+        self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
+        self.fp8_gemv(y.addr(), a.addr(), inter, identb, experts_p, r, pe.down_w.addr(), pe.down_s.addr(), d, inter, b)?;
+        let out = self.act(&[n, d])?;
+        self.launch(
+            "moe_combine_fixed",
+            grid_for(n * d),
+            &[Arg::P(self.ptr(&out)?), Arg::P(y.addr()), Arg::P(weights_p), Arg::U(n as u32), Arg::U(d as u32), Arg::U(top_k as u32)],
         )?;
         Ok(out)
     }

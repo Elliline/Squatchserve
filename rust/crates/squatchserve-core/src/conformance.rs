@@ -249,6 +249,12 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         }
         c.compare(&format!("moe_experts {tokens} tokens"), c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb), true);
     }
+    // the same with routing done by the backend (moe_routed), from router logits
+    for tokens in [1usize, 3, 40] {
+        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+        let (la, lb) = c.bf(&[tokens, 6], 2.0)?;
+        c.compare(&format!("moe_routed {tokens} tokens"), c.a.moe_routed(&mxa, &la, &esa, 3, true), c.b.moe_routed(&mxb, &lb, &esb, 3, true), true);
+    }
 
     // PLE gate
     let (pka, pkb) = c.bf(&[n, 4 * 256], 1.0)?;

@@ -106,11 +106,11 @@ fn once(model: &Model, ids: &[u32], decode: usize) -> Run {
 
 fn breakdown(name: &str, t: &Timings, total: f64, per: f64) {
     let parts = [
-        ("MoE experts (8 per token)", t.moe_experts),
+        ("MoE routing + experts (8/token)", t.moe_experts),
         ("Gated DeltaNet (30 layers)", t.deltanet),
         ("sparse attention (10 layers)", t.attention),
         ("hyper-connection mixing", t.hyper),
-        ("MoE router + read-back", t.moe_router),
+        ("MoE router (linear)", t.moe_router),
         ("shared expert", t.moe_shared),
         ("n-gram table (PLE)", t.ple),
         ("output layer + logits copy", t.head),

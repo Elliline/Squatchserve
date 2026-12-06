@@ -743,13 +743,17 @@ impl Model {
         let c = &self.cfg;
         let n = x.rows();
         let t = Instant::now();
-        let logits = be.to_host_f32(&be.linear(x, &w.router)?)?;
-        let routes = route(&logits, n, c.num_experts, c.experts_per_token, c.norm_topk_prob);
+        let logits = be.linear(x, &w.router)?;
         if timed {
+            be.synchronize()?;
             tm.moe_router += t.elapsed().as_secs_f64();
         }
+        // routing (host or device, see Backend::moe_routed) and the experts
         let t = Instant::now();
-        let routed = be.moe_experts(x, &routes, &w.experts)?;
+        if logits.rows() != n || logits.cols() != c.num_experts {
+            return Err(Error::backend("router output has the wrong shape"));
+        }
+        let routed = be.moe_routed(x, &logits, &w.experts, c.experts_per_token, c.norm_topk_prob)?;
         self.dump(&format!("layer{li}.moe.routed"), &routed);
         if timed {
             be.synchronize()?;
