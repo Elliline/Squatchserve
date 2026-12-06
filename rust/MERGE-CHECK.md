@@ -49,9 +49,11 @@ are gone. Every backend drafts through `spec::MtpDecoder`
   server would; `Generator::with_drafting(engine, room, Some(MtpOptions{..}))`
   drafts exactly as asked (tests, benches).
 - A request drafts only while it runs alone, at most
-  `Backend::invariant_rows() - 1` drafts per step. **ROCm and Vulkan:
-  `invariant_rows() = 2` (1 draft), because only 1 draft was checked on
-  Halo; Metal: 4 (1-3 drafts, as the Studio checked).**
+  `Backend::invariant_rows() - 1` drafts per step. **ROCm, Vulkan and
+  Metal: `invariant_rows() = 4` (up to 3 drafts).** ROCm/Vulkan were
+  raised from 2 after Halo's check (step 5: greedy drafting exact with 1-3
+  drafts, rollback exact); Metal was checked on the Studio. The defaults
+  stay at 1 draft (Metal off).
 - Defaults (`spec::default_drafts`): ROCm/Vulkan greedy 1, sampled 1;
   Metal 0 and 0; CUDA greedy 1, sampled 0. Flags: `--mtp N|aN` (=
   `--mtp-drafts`), `--mtp-sampled-drafts N`, `--no-mtp`; env
@@ -151,8 +153,8 @@ Expected, per backend:
   backend's own fused `deltanet`. Where the two round differently, a
   rollback is off in the last bit. On CUDA (test-only replay, Sparky
   2026-12-06) exactly this showed up in 3 of 18 cases: one head of layer 38
-  after a 4-row verify. With `invariant_rows() = 2` Halo verifies at most 2
-  rows; if step 5 raises it, rerun this test.
+  after a 4-row verify. Halo now verifies up to 4 rows (`invariant_rows()
+  = 4` since step 5); its rollback test was exact for 1-3 drafts.
 - `mtp_drafting_matches_plain_greedy`: "same as plain for 96 of 96
   tokens" for 1 draft on both prompts, and at least one rejected draft.
 - `quality_against_baselines`: no "worse than the baseline" lines; KL and
@@ -188,6 +190,7 @@ set `invariant_rows()` to 4 in `crates/squatchserve-rocm/src/lib.rs`
 (and likewise for Vulkan with `--backend vulkan`), rerun
 `mtp_drafting_matches_plain_greedy` (it then checks 1-3 drafts), commit
 to merge-dec6. If any says "differs", leave it at 2 and note it.
+(Done on 2026-12-06: both backends are at 4, commit 1b001c5.)
 
 ### 6. Speed (compare with halo-speed, night 2)
 
@@ -484,7 +487,8 @@ files, `studio-metal-speed` in 14.
 
 ### Changes made after the merges (not conflicts)
 
-- Metal: `invariant_rows() = 4`; ROCm/Vulkan: `invariant_rows() = 2`.
+- Metal: `invariant_rows() = 4`; ROCm/Vulkan: `invariant_rows() = 2` at
+  the merge, raised to 4 after Halo's check (1b001c5).
 - Metal tests/examples compile on every OS (macOS-only inside).
 - `spec_check` module: the Studio's greedy and sampled drafting tests, shared.
 - CUDA tests added: quality (FP8), rollback (both rollback modes),

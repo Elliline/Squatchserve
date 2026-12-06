@@ -82,7 +82,8 @@ The official `Qwen/Qwen4-35B-A3B-FP8` checkpoint (revision
   `--mtp-sampled-drafts N`; defaults per backend (`spec::default_drafts`):
   CUDA 1 / 0, ROCm and Vulkan 1 / 1, Metal and CPU 0 / 0. A request drafts
   only while it runs alone, and at most `Backend::invariant_rows() - 1`
-  tokens per step (CUDA 7, Metal 3, ROCm/Vulkan 1 until Halo checks more).
+  tokens per step (CUDA 7; Metal, ROCm and Vulkan 3, checked on the Studio
+  and Halo). The defaults draft 1 (see below).
 - `--weights` (or `SQUATCHSERVE_WEIGHTS`): `bf16` (default, exact),
   `fp8` (dense linears to FP8 blocks), `q8` (dense linears int8),
   `q4` (dense linears and routed experts int4, ~23.5 GB). The router and
