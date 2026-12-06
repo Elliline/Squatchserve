@@ -27,5 +27,6 @@ pub mod reference;
 pub mod safetensors;
 pub mod sampling;
 pub mod tokenizer;
+pub mod weight_cache;
 
 pub use error::{Error, ErrorKind, Result};

@@ -45,7 +45,7 @@ fn main() {
     let prof = Arc::new(ProfiledBackend::new(inner));
     let t = Instant::now();
     let model = Model::load(&dir, prof.clone() as Arc<dyn Backend>, &LoadOptions { load_mtp: false, weights }).unwrap();
-    println!("backend {}; weights {}; loaded in {:.1} s", prof.name(), weights.name(), t.elapsed().as_secs_f64());
+    println!("backend {}; weights {}; loaded in {:.1} s {}", prof.name(), weights.name(), t.elapsed().as_secs_f64(), model.weight_cache);
 
     let ids: Vec<u32> = (0..plen as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     let read = |timed: bool| -> (f64, Vec<f32>) {

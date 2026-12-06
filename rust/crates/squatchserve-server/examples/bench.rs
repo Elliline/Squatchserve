@@ -167,6 +167,9 @@ fn main() {
     let mut engine = Engine::load(&dir, be.clone(), &LoadOptions { load_mtp: !mtp.is_empty(), weights }).unwrap();
     let info = be.info();
     println!("backend {} on {}; weights {}; model loaded in {:.1} s", info.name, info.device, weights.name(), t.elapsed().as_secs_f64());
+    if !engine.model.weight_cache.is_empty() {
+        println!("  {}", engine.model.weight_cache);
+    }
     let gpu_loaded = gpu_used();
     if let (Some(a), Some(b)) = (gpu0, gpu_loaded) {
         println!("memory: GPU (VRAM + GTT, whole machine) {:.1} GB more than before loading, right after loading", (b.saturating_sub(a)) as f64 / 1e9);

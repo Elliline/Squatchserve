@@ -54,6 +54,7 @@ impl LoadedModel for LoadedEngine {
             ("weights", Value::str(self.engine.model.weights.name())),
             ("waiting", Value::int(self.scheduler.waiting() as i64)),
             ("load_seconds", Value::float((self.engine.model.load_seconds * 10.0).round() / 10.0)),
+            ("weight_cache", Value::str(self.engine.model.weight_cache.clone())),
         ])
     }
 }

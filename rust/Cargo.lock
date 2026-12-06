@@ -140,6 +140,7 @@ version = "0.1.0"
 dependencies = [
  "memmap2",
  "regex-syntax",
+ "sha2",
 ]
 
 [[package]]

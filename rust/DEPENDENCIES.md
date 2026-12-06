@@ -22,7 +22,7 @@ made from it on 2026-12-05).
 | chunked_transfer | 1.5.0 | MIT OR Apache-2.0 | (via tiny_http) | streaming responses |
 | httpdate | 1.0.3 | MIT OR Apache-2.0 | (via tiny_http) | |
 | log | 0.4.35 | MIT OR Apache-2.0 | (via tiny_http) | |
-| sha2 | 0.11.3 | MIT OR Apache-2.0 | server | SHA-256 for model fingerprints and download checks |
+| sha2 | 0.11.3 | MIT OR Apache-2.0 | server, core | SHA-256 for model fingerprints and download checks; core: tying the converted-weights cache to its source and checking its bytes |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | server | git blob ids (the Hub's hashes for small files) |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | (via sha1/sha2) | |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT | (via sha2) | |

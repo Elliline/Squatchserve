@@ -335,6 +335,8 @@ pub struct Model {
     inv_freq: Vec<f32>,
     pub mtp: Option<MtpWeights>,
     pub load_seconds: f64,
+    /// What the cache of converted weights did on this load (empty for bf16).
+    pub weight_cache: String,
     /// How the bf16 matrices are kept (see `WeightFormat`).
     pub weights: WeightFormat,
     /// Debug: when SQUATCHSERVE_DUMP_DIR is set, intermediate activations of
@@ -376,9 +378,44 @@ struct Loader<'a> {
     be: &'a dyn Backend,
     cfg: &'a Qwen4Config,
     weights: WeightFormat,
+    /// a checked cache of converted weights
+    cache: Option<crate::weight_cache::CacheFile>,
+    /// entries the cache didn't have
+    missed: std::cell::Cell<usize>,
+    /// a new cache being written as weights are converted
+    writer: std::cell::RefCell<Option<crate::weight_cache::CacheWriter>>,
+    writer_err: std::cell::RefCell<Option<Error>>,
 }
 
 impl Loader<'_> {
+    /// A converted matrix `name` (without `.weight`): from the cache when it
+    /// has exactly this entry, else `convert()` (and added to a new cache).
+    fn converted(&self, name: &str, kind: crate::weight_cache::EntryKind, wshape: &[usize], sshape: &[usize], convert: impl FnOnce() -> (Vec<u8>, Vec<f32>)) -> Result<(Tensor, Tensor)> {
+        if let Some(c) = &self.cache {
+            if let Some((w, s)) = c.get(name, &kind) {
+                return Ok((self.be.upload(HostData::U8(w), wshape)?, self.be.upload(HostData::F32(&s), sshape)?));
+            }
+            self.missed.set(self.missed.get() + 1);
+        }
+        let (q, sc) = convert();
+        let t = (self.be.upload(HostData::U8(&q), wshape)?, self.be.upload(HostData::F32(&sc), sshape)?);
+        let mut wr = self.writer.borrow_mut();
+        if let Some(w) = wr.as_mut() {
+            if let Err(e) = w.add(self.ck, name, kind, q, sc) {
+                *self.writer_err.borrow_mut() = Some(e);
+                *wr = None;
+            }
+        }
+        Ok(t)
+    }
+
+    /// `converted` for an integer matrix.
+    fn converted_int(&self, prefix: &str, out: usize, inp: usize, bits: u32, group: usize, convert: impl FnOnce() -> (Vec<u8>, Vec<f32>)) -> Result<LinearWeight> {
+        let kind = crate::weight_cache::EntryKind { bits, group, block: [0, 0], rows: out, cols: inp };
+        let (w, scale) = self.converted(prefix, kind, &[out, inp * bits as usize / 8], &[out, inp / group], convert)?;
+        Ok(LinearWeight::Quant { w, scale, bits, group, cols: inp })
+    }
+
     fn tensor(&self, name: &str, shape: &[usize], dtype: DType) -> Result<Tensor> {
         let mut v = self.ck.get(name)?;
         let numel: usize = shape.iter().product();
@@ -403,26 +440,16 @@ impl Loader<'_> {
         if let Some((bits, group)) = self.weights.quant() {
             let v = self.ck.get(&format!("{prefix}.weight"))?;
             if v.dtype == StDtype::BF16 && v.shape == [out, inp] && inp % group == 0 {
-                let (q, sc) = quantize_int(v.bytes(), out, inp, bits, group);
-                return Ok(LinearWeight::Quant {
-                    w: self.be.upload(HostData::U8(&q), &[out, inp * bits as usize / 8])?,
-                    scale: self.be.upload(HostData::F32(&sc), &[out, inp / group])?,
-                    bits,
-                    group,
-                    cols: inp,
-                });
+                return self.converted_int(prefix, out, inp, bits, group, || quantize_int(v.bytes(), out, inp, bits, group));
             }
         }
         if self.weights == WeightFormat::Fp8 {
             let v = self.ck.get(&format!("{prefix}.weight"))?;
             if v.dtype == StDtype::BF16 && v.shape == [out, inp] {
                 let block = [128, 128];
-                let (q, sc) = quantize_fp8_blocks(v.bytes(), out, inp, block);
-                return Ok(LinearWeight::Fp8Block {
-                    w: self.be.upload(HostData::U8(&q), &[out, inp])?,
-                    scale: self.be.upload(HostData::F32(&sc), &[out.div_ceil(block[0]), inp.div_ceil(block[1])])?,
-                    block,
-                });
+                let kind = crate::weight_cache::EntryKind { bits: 0, group: 0, block, rows: out, cols: inp };
+                let (w, scale) = self.converted(prefix, kind, &[out, inp], &[out.div_ceil(block[0]), inp.div_ceil(block[1])], || quantize_fp8_blocks(v.bytes(), out, inp, block))?;
+                return Ok(LinearWeight::Fp8Block { w, scale, block });
             }
         }
         self.linear_exact(prefix, out, inp)
@@ -439,14 +466,9 @@ impl Loader<'_> {
                 let sv = self.ck.get(&format!("{prefix}.weight_scale_inv"))?;
                 let sshape = [out.div_ceil(block[0]), inp.div_ceil(block[1])];
                 if v.shape == [out, inp] && sv.dtype == StDtype::F32 && sv.shape == sshape && inp % group == 0 {
-                    let scale: Vec<f32> = sv.bytes().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                    let (q, sc) = quantize_int_fp8(v.bytes(), &scale, out, inp, block, bits, group);
-                    return Ok(LinearWeight::Quant {
-                        w: self.be.upload(HostData::U8(&q), &[out, inp * bits as usize / 8])?,
-                        scale: self.be.upload(HostData::F32(&sc), &[out, inp / group])?,
-                        bits,
-                        group,
-                        cols: inp,
+                    return self.converted_int(prefix, out, inp, bits, group, || {
+                        let scale: Vec<f32> = sv.bytes().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                        quantize_int_fp8(v.bytes(), &scale, out, inp, block, bits, group)
                     });
                 }
             }
@@ -687,7 +709,49 @@ impl Model {
         let cfg = Qwen4Config::from_dir(dir)?;
         let ck = Checkpoint::open_dir(dir)?;
         let be: &dyn Backend = backend.as_ref();
-        let l = Loader { ck: &ck, be, cfg: &cfg, weights: opts.weights };
+        // the cache of converted weights (lossy formats only)
+        use crate::weight_cache as wc;
+        let mut cache_note = String::new();
+        let mut cache = None;
+        let mut writer = None;
+        let mut ident = None;
+        if opts.weights != WeightFormat::Bf16 && wc::enabled() {
+            let fname = opts.weights.name();
+            match wc::identity(dir, &ck, fname) {
+                Err(e) => cache_note = format!("weight cache off: {e}"),
+                Ok(id) => {
+                    let t = Instant::now();
+                    match wc::CacheFile::open(dir, fname, &id, &ck) {
+                        Ok(c) => {
+                            cache_note = format!("weight cache: {} entries checked in {:.1} s", c.len(), t.elapsed().as_secs_f64());
+                            cache = Some(c);
+                        }
+                        Err(why) => {
+                            let exists = wc::cache_path(dir, fname).exists();
+                            cache_note = if exists { format!("weight cache ignored ({why}); ") } else { String::new() };
+                            match wc::CacheWriter::create(dir, fname) {
+                                Ok(w) => {
+                                    cache_note.push_str("converting and writing a new weight cache");
+                                    writer = Some(w);
+                                }
+                                Err(e) => cache_note.push_str(&format!("converting (can't write a weight cache: {e})")),
+                            }
+                        }
+                    }
+                    ident = Some(id);
+                }
+            }
+        }
+        let l = Loader {
+            ck: &ck,
+            be,
+            cfg: &cfg,
+            weights: opts.weights,
+            cache,
+            missed: std::cell::Cell::new(0),
+            writer: std::cell::RefCell::new(writer),
+            writer_err: std::cell::RefCell::new(None),
+        };
         let d = cfg.hidden_size;
         let embed = l.tensor("model.language_model.embed_tokens.weight", &[cfg.vocab_size, d], DType::BF16)?;
         let mut layers = Vec::with_capacity(cfg.num_layers);
@@ -738,8 +802,25 @@ impl Model {
         };
         let inv_freq = cfg.inv_freq();
         backend.synchronize()?;
+        if let Some(w) = l.writer.borrow_mut().take() {
+            match ident.map(|id| w.finish(id)) {
+                Some(Ok(())) => cache_note = "converted; weight cache written".into(),
+                Some(Err(e)) => cache_note = format!("converted; writing the weight cache failed: {e}"),
+                None => {}
+            }
+        }
+        if let Some(e) = l.writer_err.borrow_mut().take() {
+            cache_note = format!("converted; writing the weight cache failed: {e}");
+        }
+        if l.missed.get() > 0 {
+            // a checked cache without some entries the loader asks for: it was
+            // made by other code. Remove it so the next load writes a full one.
+            let _ = std::fs::remove_file(wc::cache_path(dir, opts.weights.name()));
+            cache_note.push_str(&format!("; {} entries were missing, so it was removed", l.missed.get()));
+        }
+        drop(l);
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
-        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump })
+        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note })
     }
 
     /// Debug: with SQUATCHSERVE_DEBUG_FEED_DIR set to a reference dump folder,

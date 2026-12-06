@@ -204,6 +204,11 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// The mapped files, in name order.
+    pub fn files(&self) -> &[Arc<MappedFile>] {
+        &self.files
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.entries.contains_key(name)
     }
