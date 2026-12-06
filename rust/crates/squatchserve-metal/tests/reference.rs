@@ -172,6 +172,23 @@ fn mtp_drafting_matches_plain_greedy() {
     squatchserve_core::spec_check::greedy_drafting_matches_plain(&engine, &[("short", short), ("3,500 tokens", long)], 96).unwrap();
 }
 
+/// MTP rollback: forced rejections at every position, 1-3 drafts, short and
+/// long prompts; the state after the rollback must equal, bit for bit, that
+/// of a sequence that only saw the kept tokens (see squatchserve_core::rollback).
+/// Metal undoes rejected drafts by replaying the kept rows (DnCkpt::Replay).
+#[test]
+#[ignore = "needs the metal device and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_rollback_restores_state() {
+    use squatchserve_core::model::{LoadOptions, Model};
+    let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
+    let backend: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let model = Model::load(&dir, backend, &LoadOptions { load_mtp: false, ..Default::default() }).expect("load");
+    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], 3, 4).unwrap();
+    let (table, ok) = squatchserve_core::rollback::report(&cases);
+    println!("{table}");
+    assert!(ok, "a rollback left a different state");
+}
+
 /// Sampled requests with drafting must give exactly the token distribution
 /// plain sampling gives (speculative sampling). Many short replies with
 /// fixed seeds, plain and drafted (1, 2, 3 drafts); at each position the
