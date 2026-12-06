@@ -299,6 +299,17 @@ pub trait Backend: Send + Sync {
     /// `rb(op(x))` elementwise.
     fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor>;
 
+    /// `unary` applied for each op in turn (rounded after each), in as few
+    /// launches as the backend can manage. 1 to 3 ops.
+    fn unary_chain(&self, x: &Tensor, ops: &[Unary]) -> Result<Tensor> {
+        let (first, rest) = ops.split_first().ok_or_else(|| Error::backend("unary_chain: no ops"))?;
+        let mut t = self.unary(x, *first)?;
+        for &op in rest {
+            t = self.unary(&t, op)?;
+        }
+        Ok(t)
+    }
+
     /// `rb(a op b)` elementwise, with b broadcast per `bc`.
     fn binary(&self, a: &Tensor, b: &Tensor, op: Binary, bc: Broadcast) -> Result<Tensor>;
 

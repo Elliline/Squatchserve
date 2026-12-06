@@ -171,14 +171,20 @@ void main() {
 
 #ifdef KERNEL_unary
 layout(local_size_x = 256) in;
-// out, x, n, op (0 silu, 1 sigmoid, 2 scale), c
+// A chain of 1-3 ops, each result rounded to bf16 like separate `unary` calls.
+// out, x, n, nops, op0, c0, op1, c1, op2, c2 (op: 0 silu, 1 sigmoid, 2 scale)
 void main() {
-    uint n = AU(2), op = AU(3);
-    float c = AF(4);
+    uint n = AU(2), nops = AU(3);
+    uint ops[3] = uint[3](AU(4), AU(6), AU(8));
+    float cs[3] = float[3](AF(5), AF(7), AF(9));
     FOR_ALL(k, n) {
         float v = ld(A(1), k);
-        float r = op == 0u ? silu_f(v) : (op == 1u ? sigmoid_f(v) : v * c);
-        st(A(0), k, r);
+        for (uint i = 0u; i < nops; i++) {
+            uint op = ops[i];
+            float r = op == 0u ? silu_f(v) : (op == 1u ? sigmoid_f(v) : v * cs[i]);
+            v = i + 1u < nops ? rb(r) : r;
+        }
+        st(A(0), k, v);
     }
 }
 #endif

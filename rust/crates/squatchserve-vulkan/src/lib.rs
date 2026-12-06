@@ -437,14 +437,26 @@ impl Backend for VulkanBackend {
     }
 
     fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor> {
+        self.unary_chain(x, &[op])
+    }
+
+    fn unary_chain(&self, x: &Tensor, ops: &[Unary]) -> Result<Tensor> {
+        if ops.is_empty() || ops.len() > 3 {
+            return Err(Error::backend("unary_chain: 1 to 3 ops"));
+        }
         let n = x.numel();
         let out = self.act(&x.shape)?;
-        let (code, c) = match op {
-            Unary::Silu => (0, 0.0),
-            Unary::Sigmoid => (1, 0.0),
-            Unary::Scale(c) => (2, c),
-        };
-        self.launch("unary", grid_for(n), &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(x)?), Arg::U(n as u32), Arg::U(code), Arg::F(c)])?;
+        let mut args = vec![Arg::P(self.ptr(&out)?), Arg::P(self.ptr(x)?), Arg::U(n as u32), Arg::U(ops.len() as _)];
+        for i in 0..3 {
+            let (code, c) = match ops.get(i) {
+                Some(Unary::Silu) | None => (0, 0.0),
+                Some(Unary::Sigmoid) => (1, 0.0),
+                Some(Unary::Scale(c)) => (2, *c),
+            };
+            args.push(Arg::U(code));
+            args.push(Arg::F(c));
+        }
+        self.launch("unary", grid_for(n), &args)?;
         Ok(out)
     }
 

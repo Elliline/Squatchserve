@@ -1013,17 +1013,14 @@ impl Model {
         let s = c.hc_count as f32;
         let normed = be.rms_norm(hs, &w.norm, c.hidden_size, c.rms_norm_eps, true)?;
         let m = be.linear(&normed, &w.down)?;
-        let m = be.unary(&m, Unary::Scale(1.0 / s))?;
-        let m = be.unary(&m, Unary::Silu)?;
+        let m = be.unary_chain(&m, &[Unary::Scale(1.0 / s), Unary::Silu])?;
         let u = be.linear(&m, &w.up)?;
         let u = be.unary(&u, Unary::Sigmoid)?;
         let x = be.hc_mix(&normed, &u, c.hc_count)?;
         let iw = match &w.inject {
             Some(inj) => {
                 let iw = be.linear(&normed, inj)?;
-                let iw = be.unary(&iw, Unary::Scale(1.0 / s))?;
-                let iw = be.unary(&iw, Unary::Sigmoid)?;
-                Some(be.unary(&iw, Unary::Scale(2.0))?)
+                Some(be.unary_chain(&iw, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?)
             }
             None => None,
         };

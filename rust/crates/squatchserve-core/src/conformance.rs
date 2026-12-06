@@ -164,6 +164,9 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     for op in [Unary::Silu, Unary::Sigmoid, Unary::Scale(0.25), Unary::Scale(2.0)] {
         c.compare(&format!("unary {op:?}"), c.a.unary(&x8a, op), c.b.unary(&x8b, op), true);
     }
+    for ops in [&[Unary::Scale(0.25), Unary::Silu][..], &[Unary::Scale(0.25), Unary::Sigmoid, Unary::Scale(2.0)][..]] {
+        c.compare(&format!("unary_chain {ops:?}"), c.a.unary_chain(&x8a, ops), c.b.unary_chain(&x8b, ops), true);
+    }
     let (ra, rb) = c.bf(&[n, 1], 1.0)?;
     for op in [Binary::Add, Binary::Mul] {
         c.compare(&format!("binary {op:?}"), c.a.binary(&x8a, &zza, op, Broadcast::Same), c.b.binary(&x8b, &zzb, op, Broadcast::Same), true);

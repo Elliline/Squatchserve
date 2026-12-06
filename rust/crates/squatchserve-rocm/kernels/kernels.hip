@@ -184,12 +184,18 @@ __global__ void gated_rms_norm(bf16* out, const bf16* x, const bf16* z, const bf
 
 // ---------------------------------------------------------------- elementwise
 
-// op: 0 silu, 1 sigmoid, 2 scale by c
-__global__ void unary(bf16* out, const bf16* x, size_t n, int op, float c) {
+// A chain of 1-3 ops (0 silu, 1 sigmoid, 2 scale by c), each result rounded
+// to bf16 like separate calls.
+__global__ void unary(bf16* out, const bf16* x, size_t n, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
+    int ops[3] = {op0, op1, op2};
+    float cs[3] = {c0, c1, c2};
     for (size_t k = blockIdx.x * (size_t)blockDim.x + threadIdx.x; k < n; k += (size_t)gridDim.x * blockDim.x) {
         float v = b2f(x[k]);
-        float r = op == 0 ? silu_f(v) : (op == 1 ? sigmoid_f(v) : v * c);
-        out[k] = f2b(r);
+        for (int i = 0; i < nops; i++) {
+            float r = ops[i] == 0 ? silu_f(v) : (ops[i] == 1 ? sigmoid_f(v) : v * cs[i]);
+            v = i + 1 < nops ? rb(r) : r;
+        }
+        out[k] = f2b(v);
     }
 }
 
