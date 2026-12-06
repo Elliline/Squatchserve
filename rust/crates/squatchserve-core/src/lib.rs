@@ -24,6 +24,7 @@ pub mod profiler;
 pub mod quality;
 pub mod ple;
 pub mod reference;
+pub mod rollback;
 pub mod safetensors;
 pub mod sampling;
 pub mod tokenizer;

@@ -102,3 +102,18 @@ fn quality_against_baselines() {
     }
     assert!(worse.is_empty(), "worse than the baseline: {worse:#?}");
 }
+
+/// MTP rollback: forced rejections at every position, 1-3 drafts, short and
+/// long prompts; the state after the rollback must equal, bit for bit, that
+/// of a sequence that only saw the kept tokens (see squatchserve_core::rollback).
+#[test]
+#[ignore]
+fn mtp_rollback_restores_state() {
+    let dir = std::env::var("SQUATCHSERVE_MODEL_DIR").expect("SQUATCHSERVE_MODEL_DIR");
+    let be: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU"));
+    let model = squatchserve_core::model::Model::load(std::path::Path::new(&dir), be, &squatchserve_core::model::LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
+    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], 3, 4).unwrap();
+    let (table, ok) = squatchserve_core::rollback::report(&cases);
+    println!("{table}");
+    assert!(ok, "a rollback left a different state");
+}

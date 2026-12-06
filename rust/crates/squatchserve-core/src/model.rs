@@ -1111,6 +1111,43 @@ impl Model {
         Ok(())
     }
 
+    /// Every part of a sequence's state that later tokens can read, copied
+    /// to the host as (name, f32 bit patterns): per layer the DeltaNet
+    /// convolution and recurrent states, the n-gram convolution across the
+    /// hyper-connection streams, and the attention caches' rows for the
+    /// tokens so far (keys, values, indexer keys; compressed indexer keys of
+    /// finished groups only: a later group is rewritten once it finishes).
+    /// For tests (see `crate::rollback`).
+    pub fn state_dump(&self, st: &SeqState) -> Result<Vec<(String, Vec<u32>)>> {
+        let be = self.backend.as_ref();
+        let pos = st.pos();
+        let gs = self.cfg.indexer_group;
+        let host = |t: &Tensor, rows: Option<usize>| -> Result<Vec<u32>> {
+            let v = be.to_host_f32(t)?;
+            let keep = rows.map_or(v.len(), |r| r * t.cols());
+            Ok(v[..keep].iter().map(|x| x.to_bits()).collect())
+        };
+        let mut out = vec![("tokens".to_string(), st.tokens.clone())];
+        for (i, ls) in st.layers.iter().enumerate() {
+            match &ls.cache {
+                LayerCache::Linear { conv, rec } => {
+                    out.push((format!("layer {i} deltanet conv"), host(conv, None)?));
+                    out.push((format!("layer {i} deltanet state"), host(rec, None)?));
+                }
+                LayerCache::Attn { k, v, idx_raw, idx_comp } => {
+                    out.push((format!("layer {i} attention keys"), host(k, Some(pos))?));
+                    out.push((format!("layer {i} attention values"), host(v, Some(pos))?));
+                    out.push((format!("layer {i} indexer keys"), host(idx_raw, Some(pos))?));
+                    out.push((format!("layer {i} indexer group keys"), host(idx_comp, Some(pos / gs))?));
+                }
+            }
+            if let Some(pc) = &ls.ple_conv {
+                out.push((format!("layer {i} hyper-stream n-gram conv"), host(pc, None)?));
+            }
+        }
+        Ok(out)
+    }
+
     /// The MTP head's caches, or None if the head isn't loaded.
     pub fn new_mtp_state(&self, capacity: usize) -> Result<Option<MtpState>> {
         let Some(mtp) = &self.mtp else { return Ok(None) };
