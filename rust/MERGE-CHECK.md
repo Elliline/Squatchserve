@@ -57,7 +57,7 @@ cd ~/projects/Squatchserve
 git fetch origin
 git checkout merge-dec6
 git reset --hard origin/merge-dec6     # only if you have no local commits to keep
-git log --oneline -1                   # must be FINAL-COMMIT or later
+git log --oneline -1                   # must be 8f6e17b or later
 cd rust
 cargo test --release -p squatchserve-core linear_exact   # the new loader test
 ```
@@ -613,3 +613,37 @@ files, `studio-metal-speed` in 14.
 - Server `bench` example measures the draft count asked for (to find out
   whether ROCm/Vulkan can draft more).
 - Review fixes: see the commit "merge-dec6 review fixes".
+
+---
+
+## Sparky's results after the fixes (2026-12-06, afternoon)
+
+The three core fixes (d8cf1cb) and the review fixes (8f6e17b), tested on
+Sparky one model load at a time under the memory guard:
+
+- **Unit tests:** core 40 (including the new
+  `linear_exact_uses_mlx_packed_weights_and_keeps_plain_ones`, which fails
+  without fix 1), server 80, CPU 1: all pass.
+- **Full CUDA test file:** 12 of 12 pass (29 minutes):
+  - The op test's three NVFP4 checks still run on CUDA and pass. They are
+    not skipped.
+  - Greedy drafting with 1-3 drafts is identical to plain decoding, with
+    the same drafts kept as before the fix.
+  - Rollback is exact, 18 of 18.
+  - The sampled-drafting statistics pass (smallest p-value 0.016).
+  - The NVFP4 tolerance check passes.
+  - Quality matches CUDA's recorded baseline exactly.
+  - The reference suite, batched decoding and the scheduler tests pass.
+- **First word after a ~2,048-token prompt with 1 draft** (256-token
+  answers, 3 runs each):
+  - before fix 3: 1.26 s;
+  - after: 1.18-1.19 s, the same as without drafting (1.18-1.20 s).
+  - CUDA had the same delay, but only about 0.08 s of it.
+  - Peak memory dropped from 41.7 to 38.8 GB.
+- **Speeds:**
+  - FP8 writing: 34.2 tok/s, and 33.2 after 2,048 tokens.
+  - Reading 2,048 tokens: 1.11 s.
+  - Drafting, all prompts: plain 33.7, then 45.5 / 44.2 / 40.4 tok/s with
+    1 / 2 / 3 drafts. Earlier merge-dec6 measured 33.3, then 43.9 / 43.5 /
+    39.7. The output is identical to plain decoding.
+- **CPU reference suite:** PASS, 7 of 7 prompts, 24 minutes; every per-prompt figure the same as this morning.
