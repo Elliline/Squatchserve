@@ -27,6 +27,11 @@ inline ushort f2b(float x) {
     return ushort((b + 0x7FFFu + lsb) >> 16);
 }
 inline float rb(float x) { return b2f(f2b(x)); }
+// Hardware float -> bfloat (round to nearest even; checked over all 2^32
+// floats: identical to rb except subnormal inputs, which it flushes to zero).
+// Only for values that cannot be subnormal, such as a dequantized weight
+// scale·q + bias of normal bf16 scale and bias (nonzero results >= 2^-31).
+inline float rb_normal(float x) { return float(bfloat(x)); }
 inline float silu_f(float x) { return x / (1.0f + precise::exp(-x)); }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + precise::exp(-x)); }
 
@@ -102,14 +107,30 @@ struct WAffine {
     inline void load8(int o, int c, thread float* v) const {
         ulong bitpos = ((ulong)o * k + c) * bits;
         ulong word = bitpos >> 5;
-        uint sh = uint(bitpos & 31);
-        ulong two = (ulong)w[word];
-        if (sh + 8 * bits > 32) two |= (ulong)w[word + 1] << 32;
-        two >>= sh;
         int g = (o * (k / gs)) + c / gs;
         float sv = b2f(s[g]), bv = b2f(bz[g]);
+        if (bits == 4) {
+            // 8 values = one aligned word (c % 8 == 0, k % 8 == 0)
+            uint a = w[word];
+            for (int i = 0; i < 8; i++) v[i] = rb_normal(sv * float((a >> (4 * i)) & 15u) + bv);
+            return;
+        }
+        if (bits == 8) {
+            uint a = w[word], b = w[word + 1];
+            for (int i = 0; i < 4; i++) v[i] = rb_normal(sv * float((a >> (8 * i)) & 255u) + bv);
+            for (int i = 0; i < 4; i++) v[4 + i] = rb_normal(sv * float((b >> (8 * i)) & 255u) + bv);
+            return;
+        }
+        // other widths: 8 values may straddle two words
+        uint sh = uint(bitpos & 31);
+        uint lo = w[word];
+        uint hi = (sh + 8 * bits > 32) ? w[word + 1] : 0u;
         uint mask = (1u << bits) - 1u;
-        for (int i = 0; i < 8; i++) v[i] = rb(sv * float(uint(two >> (i * bits)) & mask) + bv);
+        for (int i = 0; i < 8; i++) {
+            uint b = sh + uint(i * bits);
+            uint q = b >= 32 ? (hi >> (b - 32)) : (b == 0 ? lo : ((lo >> b) | (hi << (32 - b))));
+            v[i] = rb_normal(sv * float(q & mask) + bv);
+        }
     }
 };
 

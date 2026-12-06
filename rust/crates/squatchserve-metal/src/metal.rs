@@ -462,6 +462,10 @@ impl MetalBackend {
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
+        // checked before the encoder is touched (a panic mid-encoding aborts the process)
+        if ints.len() > 16 || floats.len() > 4 {
+            return Err(Error::backend(format!("kernel {name}: too many parameters")));
+        }
         let mut staging: Vec<MetalBuf> = Vec::new();
         let enc = self.encoder(r);
         // SAFETY: the encoder is open; every bound buffer is alive for this call,
