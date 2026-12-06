@@ -1,6 +1,7 @@
 # SquatchServe Rust engine: handoff
 
-Branch `rust-core`. The Python server (repo root) is unchanged and stays the
+Branch `rust-core`; the AMD (Halo) layers are on `halo-layers` (not merged
+yet). The Python server (repo root) is unchanged and stays the
 reference. Everything Rust is in this `rust/` folder:
 
 ```
@@ -13,8 +14,8 @@ rust/
     squatchserve-server   OpenAI-compatible HTTP server (binary: squatchserve)
     squatchserve-cpu      plain CPU reference backend (slow, for checking)
     squatchserve-cuda     CUDA backend (works; checked on Sparky)
-    squatchserve-rocm     stub + README      (Halo)
-    squatchserve-vulkan   stub + README      (Halo)
+    squatchserve-rocm     ROCm/HIP backend (works; checked on Halo)
+    squatchserve-vulkan   Vulkan backend   (works; checked on Halo)
     squatchserve-metal    stub + README      (Studio)
   tests/reference/        the shared reference and the tools that made it
 ```
@@ -67,35 +68,156 @@ The official `Qwen/Qwen4-35B-A3B-FP8` checkpoint (revision
   and output layers; 1.5 GB more for the MTP head unless `--no-mtp`).
 - The 20 GB n-gram (PLE) table stays memory-mapped on the host for every
   backend: only 16 rows (~2 KB) are read per token.
-- MTP head: loaded and shape-checked, not used for drafting yet.
+- MTP head: drafts tokens (`--mtp N`, default 1; 0 = off). Each step the
+  head drafts N tokens, the main model checks them in one pass, and the
+  caches are rolled back past the first rejected one (DeltaNet: saved state
+  plus a replay of the kept rows; attention: positional). Greedy output is
+  identical to plain decoding; with sampling, `Sampler::verify_draft` keeps
+  the exact distribution (speculative sampling).
+- `--weights` (or `SQUATCHSERVE_WEIGHTS`): `bf16` (default, exact),
+  `fp8` (dense linears to FP8 blocks), `q8` (dense linears int8),
+  `q4` (dense linears and routed experts int4, ~23.5 GB). The router and
+  the shared-expert gate always stay exact. The lossy formats are faster
+  but do NOT pass the reference suite's strict rule (1-7 clear-step
+  mismatches over 308 steps): they are measurements and an opt-in, not
+  the default. `SQUATCHSERVE_SUITE_WEIGHTS=q4` runs the suite with one.
 
 ## Halo (ROCm + Vulkan)
+
+Both backends work (branch `halo-layers`): every op, the conformance test
+(see each crate's README for the explained exceptions on Vulkan) and the
+shared reference suite (PASS, 7/7) with the default exact weights.
 
 **Build**
 
 ```
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # once; rust-toolchain.toml picks 1.100.1
 cd rust
-cargo build --release -p squatchserve-server                     # CPU only
-cargo build --release -p squatchserve-server --features rocm     # once the ROCm backend exists
+cargo build --release -p squatchserve-server --features rocm,vulkan
 ```
+
+Shaders and HIP kernels compile with glslc / hipcc when present; otherwise
+the checked-in SPIR-V (`crates/squatchserve-vulkan/shaders/prebuilt/`) and
+code object (`crates/squatchserve-rocm/kernels/prebuilt/`) are used.
+After editing kernels run `shaders/refresh-prebuilt.sh` /
+`kernels/refresh-prebuilt.sh` and commit the result. The CUDA crate can't
+build on Halo (no nvcc): use `--exclude squatchserve-cuda` for workspace
+commands.
+
+**Run**: `--backend auto` picks ROCm, then Vulkan; `--backend vulkan`
+chooses Vulkan.
 
 **Test**
 
 ```
-cargo test --release                                             # unit + security tests (no model)
-SQUATCHSERVE_MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
-  cargo test --release -p squatchserve-cpu -- --ignored --nocapture   # suite on CPU (~4 min)
-SQUATCHSERVE_MODEL_DIR=... cargo test --release -p squatchserve-rocm -- --ignored --nocapture
+cargo test --release --workspace --exclude squatchserve-cuda       # unit + security
+cargo test --release -p squatchserve-rocm ops_match -- --ignored --nocapture
+SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8 \
+  cargo test --release -p squatchserve-rocm reference_suite -- --ignored --nocapture
 ```
 
-**Build first**: the ROCm backend (`crates/squatchserve-rocm/README.md`).
-Port `crates/squatchserve-cuda/kernels/kernels.cu` to HIP (nearly 1:1),
-rocBLAS `gemm_ex` for bf16 matmuls, the hand-written FFI pattern of
-`crates/squatchserve-cuda/src/ffi.rs`. Get `conformance::run(rocm, cpu)`
-all "ok" before the model suite. Then Vulkan (`crates/squatchserve-vulkan/README.md`).
-Memory: 128 GB shared; the engine needs ~38 GB plus the n-gram table's
-page cache, so it fits beside other work.
+(same with `-p squatchserve-vulkan`). Speed:
+`cargo run --release -p squatchserve-server --features rocm,vulkan --example bench --
+<model dir> --backend rocm --weights bf16 --mtp 1,2,3`; per-kernel GPU
+time on Vulkan: `SQUATCHSERVE_VK_PROFILE=1` with
+`crates/squatchserve-vulkan/examples/profile.rs`.
+
+**Measured, night 2** (branch `halo-speed`; Halo, 128 tokens written,
+median of 2 runs; llama.cpp Vulkan with UD-Q4_K_M, ~4.8 bits: 51 tokens/s,
+59 with MTP, 2,048 tokens read in 1.4 s). In brackets: night 1.
+
+| | ROCm bf16 | ROCm q8 | ROCm q4 | Vulkan bf16 | Vulkan q8 | Vulkan q4 |
+|---|---|---|---|---|---|---|
+| writing, short prompt, MTP off | 28.1 (28.0) | 41.0 | 43.2 (56.9) | 30.0 (29.6) | 45.5 | 48.1 (60.1) |
+| writing, short prompt, MTP 1 | 36.6 (36.0) | 47.1 | 52.4 (66.0) | 38.1 (35.6) | 56.7 | 57.6 (61.6) |
+| writing after 2,048 tokens, MTP off | 25.4 (25.4) | 35.5 | 37.2 (47.2) | 28.7 (27.6) | 42.5 | 44.7 (53.3) |
+| writing after 2,048 tokens, MTP 1 | 34.6 (34.0) | 45.9 | 48.5 (51.1) | 36.8 (31.8) | 52.8 | 56.6 (56.0) |
+| time to first token, short prompt | 0.27 s (0.50) | 0.26 s | 0.24 s (0.55) | 0.31 s (0.50) | 0.29 s | 0.28 s (0.56) |
+| reading 2,048 tokens | 1.16 s (2.8) | 1.27 s | 1.23 s (3.4) | 1.80 s (3.1) | 1.86 s | 1.73 s (3.0) |
+| reading 8,192 tokens | 5.7 s (12.9) | 6.1 s | 6.0 s (15.7) | 11.3 s (15.6) | 11.2 s | 10.9 s (14.6) |
+| GPU memory after loading | 39.1 GB | 36.8 GB | 30.3 GB (23.4) | 39.1 GB | 36.7 GB | 30.3 GB (23.6) |
+| warm load (weight cache hit) | 8.2 s | 8.6 s | 7.0 s (36) | 8.6 s | 7.9 s | 6.9 s (34) |
+
+Drafted text equals plain greedy text in every cell. q4 is slower and bigger
+than night 1 on purpose: night 1's all-4-bit q4 was below llama.cpp's
+quality; night 2's q4 copies UD-Q4_K_M's mix (below) and now matches it.
+
+Where the time goes reading 2,048 tokens (bf16): ROCm 386 ms MoE, 323 ms
+DeltaNet, 247 ms hyper-connections, 142 ms attention; Vulkan 634 ms MoE,
+438 ms DeltaNet, 348 ms hyper-connections, 349 ms attention (scalar
+flash attention, no matrix units yet). Writing (bf16, after 2,048 tokens,
+~43 ms per token): DeltaNet 25%, hyper-connections 23%, attention 12-17%,
+MoE 16%, output layer 10%.
+
+**Weight formats** (`--weights bf16|fp8|q8|q4`, default bf16 = exact):
+- `q8`: int8, group 128, for everything.
+- `q4`: dense weights int8 (group 128); expert gate/up int4 (group 32,
+  scales fitted per group by `fit_int4`); expert down kept FP8; the last
+  `Q4_FP8_LAYERS` (8) layers' experts and the MTP head kept FP8. This
+  mirrors UD-Q4_K_M (IQ4_XS early, Q4_K middle, Q5/Q6_K late layers and
+  down projections). Packed experts carry `quant` (gate/up) and
+  `down_quant` separately.
+
+**Weight cache**: converting q4 takes ~85 s, so the first load writes
+`<model>/.cache/squatchserve/weights-<format>.sqcache` and later loads read
+it (7-9 s). It is tied to the source by format, converter hash, config
+hash, and each safetensors file's stat and header hash, plus samples of
+every converted weight; every entry has a SHA-256 checked (in parallel)
+before use, folders may not be symlinks, and a mismatch means "convert
+again", never "trust it". Writes go to a temporary file, renamed when
+complete. `SQUATCHSERVE_WEIGHT_CACHE=0` turns it off. Code:
+`squatchserve_core::weight_cache`; the `converters_unchanged` test fails
+when a converter changes without bumping `CACHE_VERSION`. Time a load with
+`--example loadtime -- <dir> --backend rocm --weights q4`.
+
+**Quality check**: `rust/tests/quality/README.md`. Scores (prose / code):
+
+| | KL ROCm | top-1 ROCm | KL Vulkan | top-1 Vulkan |
+|---|---|---|---|---|
+| fp8 | 0.0393 / 0.0153 | | 0.0421 / 0.0154 | |
+| q8 | 0.0333 / 0.0108 | | 0.0317 / 0.0097 | |
+| q4 | 0.0528 / 0.0165 | 90.5% / 96.7% | 0.0538 / 0.0161 | 90.1% / 96.7% |
+| llama.cpp Q4_K_M | 0.0474 / 0.0165 | 90.4% / 96.3% | 0.0451 / 0.0148 | 90.8% / 96.7% |
+
+All formats answer 5/5 reference facts. q4's prose KL is ~12-19% above
+Q4_K_M's; q4's code is level with it.
+
+**MTP rollback**: `mtp_rollback_restores_state` (both backends) forces
+rejected drafts (1, 2, 3) at chosen positions after a short and a 2,302
+token prompt and compares the DeltaNet state, attention caches and
+hyper-connection state bit for bit with plain forwarding
+(`squatchserve_core::rollback`). 18/18 cases exact on both.
+
+**What CUDA and Metal can reuse**
+- Grouped-expert prompt reading (Vulkan `moe_prompt_gpu`, ROCm the same
+  shape): route on the GPU, sort the token→expert pairs by expert, run
+  one fused gate+up+SwiGLU GEMM per expert group, then down and a
+  weighted scatter-add. This took MoE from the biggest cost to a third of
+  the prompt.
+- The quality check lives in the core: add a `quality_against_baselines`
+  test (copy ROCm's, ~20 lines) and add a per-backend line to
+  `tests/quality/baselines.json` with `SQUATCHSERVE_QUALITY_OUT`.
+- The weight cache is backend-independent: any backend that loads through
+  `Loader::converted` gets it for free.
+- `rollback::run` works on any backend with `Model::state_dump`.
+- Batching lesson (Vulkan): submitting work in short batches once there is
+  enough of it (4 dispatches / 4,096 workgroups) keeps the GPU busy while
+  the CPU records the rest: 2.41 → 1.80 s for 2,048 tokens. CUDA streams do
+  this already; Metal command buffers benefit the same way.
+- Exact bf16/f16 matrix-unit GEMMs (f32 accumulate) pass the strict suite;
+  no need to fall back to scalar code for exactness.
+
+**Next**
+
+1. Vulkan prompt reading (1.80 s vs llama.cpp's 1.4 s): flash attention
+   with cooperative matrices (349 ms now), the MoE grouped GEMMs (634 ms
+   vs ROCm's 386 ms), and the small-output linears (one takes 49 ms).
+2. q4 prose quality: the gap to Q4_K_M is on prose only; try per-group
+   minimums (Q4_K style) for gate/up, or int5 for the first layers.
+3. Writing: fuse more small jobs (hyper-connection read/write, norms) or
+   record decode once (Vulkan command-buffer reuse / HIP graphs).
+4. Extend the rollback test to the MTP head's own cache, quantized weights
+   and chained passes.
+5. ROCm memory: the pool caps cached buffers at 8 GB.
 
 ## Sparky (CUDA + NVFP4)
 
@@ -213,6 +335,22 @@ prompts wait 4.8 s for a first token); a GPU-memory budget for the KV
 caches across a batch; CUDA graphs for the decode loop; FP4 tensor-core
 GEMMs (NVFP4 is weight-only today); scheduler tests in the server's
 security suite (they use a fake model today).
+1. Speed of the existing path, measured in the report: decode spends most
+   time in many small kernel launches (about 1,500 per token) and the
+   per-layer router read-back. CUDA graphs for decode, fusing the hyper-
+   connection ops, and a fused MoE kernel are the big wins.
+2. `delta_rule` reads the prompt one token at a time: port the chunked
+   algorithm (transformers' `torch_chunk_gated_delta_rule`) for prompts.
+3. Prompt attention is a simple kernel: a flash-attention style tiled
+   kernel for long prompts.
+4. NVFP4: a new `LinearWeight` variant (or a second backend crate) for
+   RadixArk's NVFP4 checkpoint. GB10 (sm_121) has FP4 tensor cores; the
+   reference for NVFP4 has to be made anew (its numbers differ from FP8).
+5. MTP drafting is now in the core (branch `halo-layers`, `--mtp N`,
+   default 1). On CUDA: check that greedy text with `--mtp 1` equals
+   `--mtp 0` (bench prints this), and that the attention kernel gives the
+   same numbers for 1-4 query rows as for 1 (on Vulkan the key-chunk count
+   had to be fixed for small batches to get this).
 
 ## Studio (Metal / MLX)
 
@@ -256,4 +394,23 @@ the output:
   give times as Unix seconds rather than Python's `ctime` strings.
 - Loading a second model unloads the first (`max_loaded = 1`), because two
   copies of a 35B model don't fit on one of our boxes.
-- The MTP head is loaded (about 1.5 GB; `--no-mtp` skips it) but not used.
+- MTP drafting is implemented in the core but only measured on Halo; the
+  CUDA backend gets it through the trait defaults (check it on Sparky).
+- The integer weight formats (`--weights q8|q4`) are not supported by the
+  CUDA backend yet (it says so when loading).
+- Left from the `halo-layers` reviews:
+  - With sampling and a seed, MTP draws extra random numbers, so a seeded
+    request gives different (equally distributed) text with `--mtp 0` and
+    `--mtp 1`.
+  - Routing on the GPU (`moe_route`) computes the softmax with the device's
+    exp; the expert choice is safe, but a routing weight can differ from the
+    host's by one bf16 step. Vulkan also routes prompts on the GPU, ROCm on
+    the host.
+  - `Model::commit` is not atomic: an error in the middle leaves the
+    sequence state inconsistent (the request fails; the next starts fresh).
+  - The ROCm build only warns when the prebuilt code object is older than
+    kernels.hip (timestamps); a source hash would be safer. `ffi.rs` may pair
+    HIP 7 with an older rocBLAS if both are installed.
+  - Vulkan conformance shows three MoE lines above the limit (explained in
+    its README), so `ops_match` is not green there; the model suite is the
+    gate.

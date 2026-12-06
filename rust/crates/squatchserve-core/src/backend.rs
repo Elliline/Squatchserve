@@ -117,6 +117,16 @@ pub enum LinearWeight {
     /// bf16 value of ModelOpt's dequantization. Activations stay bf16
     /// (weight-only: no activation quantization).
     Nvfp4 { w: Tensor, scale: Tensor, global: f32 },
+    /// Signed integers of `bits` (8 or 4) with one float32 scale per `group`
+    /// columns of a row: `y[r, o] = rb(Σ_i x[r, i] · q[o, i] · scale[o, i / group])`
+    /// in float32, with the sums in any order and the scale applied per
+    /// weight or once per group's partial sum (both are float32-close). A lossy format chosen at load
+    /// (`model::WeightFormat::Q8` / `Q4`), never in the checkpoint, so the
+    /// weight `q · scale` is not rounded to bf16. `w` is U8 `[out, cols·bits/8]`:
+    /// int8 two's complement, or int4 two's complement two per byte (low
+    /// nibble first); `scale` is F32 `[out, cols/group]`. `cols % group == 0`,
+    /// `group % 32 == 0`.
+    Quant { w: Tensor, scale: Tensor, bits: u32, group: usize, cols: usize },
 }
 
 impl LinearWeight {
@@ -125,6 +135,7 @@ impl LinearWeight {
             LinearWeight::Bf16(t) => t.shape[0],
             LinearWeight::Fp8Block { w, .. } => w.shape[0],
             LinearWeight::Nvfp4 { w, .. } => w.shape[0],
+            LinearWeight::Quant { w, .. } => w.shape[0],
         }
     }
     pub fn in_features(&self) -> usize {
@@ -132,6 +143,19 @@ impl LinearWeight {
             LinearWeight::Bf16(t) => t.shape[1],
             LinearWeight::Fp8Block { w, .. } => w.shape[1],
             LinearWeight::Nvfp4 { w, .. } => 2 * w.shape[1],
+            LinearWeight::Quant { cols, .. } => *cols,
+        }
+    }
+
+    /// The value of quantized weight `q` (a `Quant`'s byte array) at (row, col).
+    pub fn quant_value(bytes: &[u8], bits: u32, cols: usize, row: usize, col: usize) -> i32 {
+        match bits {
+            8 => bytes[row * cols + col] as i8 as i32,
+            _ => {
+                let b = bytes[row * (cols / 2) + col / 2];
+                let nib = if col.is_multiple_of(2) { b & 0x0F } else { b >> 4 };
+                ((nib << 4) as i8 >> 4) as i32
+            }
         }
     }
 }
@@ -296,6 +320,17 @@ pub trait Backend: Send + Sync {
     /// `rb(op(x))` elementwise.
     fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor>;
 
+    /// `unary` applied for each op in turn (rounded after each), in as few
+    /// launches as the backend can manage. 1 to 3 ops.
+    fn unary_chain(&self, x: &Tensor, ops: &[Unary]) -> Result<Tensor> {
+        let (first, rest) = ops.split_first().ok_or_else(|| Error::backend("unary_chain: no ops"))?;
+        let mut t = self.unary(x, *first)?;
+        for &op in rest {
+            t = self.unary(&t, op)?;
+        }
+        Ok(t)
+    }
+
     /// `rb(a op b)` elementwise, with b broadcast per `bc`.
     fn binary(&self, a: &Tensor, b: &Tensor, op: Binary, bc: Broadcast) -> Result<Tensor>;
 
@@ -381,6 +416,24 @@ pub trait Backend: Send + Sync {
     /// `linear`s and a `swiglu`. Tokens with no routes get zeros.
     fn moe_experts(&self, x: &Tensor, routes: &[Route], experts: &ExpertSet) -> Result<Tensor>;
 
+    /// The routed half of a MoE block in one call: route every token on its
+    /// router logits, then run its experts like `moe_experts`.
+    /// `logits [n, E]` are the router's (bf16) outputs for the rows of `x`.
+    /// Routing is exactly `model::route`: softmax in float32 over the bf16
+    /// logits (exp of `l - max`, summed in expert order), the `top_k` largest
+    /// probabilities (equal ones: lower expert first; slot j is the j-th
+    /// largest), divided by their sum (in slot order) when `normalize`, each
+    /// weight rounded to bf16.
+    ///
+    /// The default reads the logits back and routes on the host. A GPU backend
+    /// can route on the device instead and skip that read-back (one per layer
+    /// per token when decoding).
+    fn moe_routed(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
+        let l = self.to_host_f32(logits)?;
+        let routes = crate::model::route(&l, x.rows(), logits.cols(), top_k, normalize);
+        self.moe_experts(x, &routes, experts)
+    }
+
     /// PLE gate (see `ple.rs`): `k, q [n, S·D]` (normed), `value [n, D]` ->
     /// `[n, S·D]`. Per stream s:
     /// `d = rb(rb(Σ_c rb(k·q)) / sqrt(D))` (float32 sum, then divide in float32),
@@ -414,12 +467,34 @@ pub trait Backend: Send + Sync {
         crate::fused::deltanet_ckpt(self, x, p, conv_state, rec_state, conv_ck, rec_ck)
     }
 
+    /// True if `deltanet_ckpt` is the backend's own (one pass that records
+    /// each token's states). Otherwise a verify step saves the states before
+    /// it and `Model::rollback` replays the kept tokens through the delta
+    /// rule, which is cheaper than the default `deltanet_ckpt` (one token at
+    /// a time).
+    fn native_deltanet_ckpt(&self) -> bool {
+        false
+    }
+
     /// True if a batch of up to 8 rows computes every row bit for bit as a
-    /// batch of one would (all ops, at decode shapes). MTP drafting relies
-    /// on it to keep greedy output unchanged; the engine only drafts when
-    /// it holds.
+    /// batch of one would (all ops, at decode shapes). The scheduler only
+    /// decodes several requests together when it holds.
     fn batch_invariant(&self) -> bool {
         false
+    }
+
+    /// The most rows (tokens of one sequence, or sequences) a step may have
+    /// and still give every row bit for bit what it gets alone. MTP drafting
+    /// checks `drafts + 1` rows at once, so the engine drafts at most
+    /// `invariant_rows() - 1` tokens per step (none at 1): that is what
+    /// keeps drafted greedy output identical to plain greedy. Default: 8 on
+    /// a batch-invariant backend, else 1.
+    fn invariant_rows(&self) -> usize {
+        if self.batch_invariant() {
+            8
+        } else {
+            1
+        }
     }
 
     /// Index of the largest value in each row (ties: the lowest index), as

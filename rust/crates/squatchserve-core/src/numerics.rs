@@ -166,6 +166,32 @@ pub fn softplus(x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fp8_encode_round_trips_and_rounds_to_nearest() {
+        use super::*;
+        // every finite code decodes and encodes back to itself
+        for b in 0u8..=255 {
+            if b & 0x7F == 0x7F {
+                continue;
+            }
+            let v = fp8_e4m3_to_f32(b);
+            let back = f32_to_fp8_e4m3(v);
+            assert!(back == b || (v == 0.0 && back & 0x7F == 0), "code {b:#x} ({v}) -> {back:#x}");
+        }
+        // values between codes go to the nearer one (ties: even mantissa)
+        let codes: Vec<f32> = (0u8..0x7F).map(fp8_e4m3_to_f32).collect();
+        for w in codes.windows(2) {
+            let mid = (w[0] + w[1]) / 2.0;
+            let lo = f32_to_fp8_e4m3(w[0]);
+            let got = f32_to_fp8_e4m3(mid);
+            let even = if lo & 1 == 0 { lo } else { lo + 1 };
+            assert_eq!(got, even, "midpoint {mid}");
+            assert_eq!(f32_to_fp8_e4m3(mid * 0.999_999), lo);
+        }
+        assert_eq!(f32_to_fp8_e4m3(1e6), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3(-1e6), 0xFE);
+    }
+
     use super::*;
 
     #[test]

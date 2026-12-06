@@ -40,17 +40,14 @@ pub fn hc_read<B: Backend + ?Sized>(be: &B, hs: &Tensor, p: &HcParams) -> Result
     let s = p.streams as f32;
     let normed = be.rms_norm(hs, p.norm, p.dim, p.eps, true)?;
     let m = be.linear(&normed, p.down)?;
-    let m = be.unary(&m, Unary::Scale(1.0 / s))?;
-    let m = be.unary(&m, Unary::Silu)?;
+    let m = be.unary_chain(&m, &[Unary::Scale(1.0 / s), Unary::Silu])?;
     let u = be.linear(&m, p.up)?;
     let u = be.unary(&u, Unary::Sigmoid)?;
     let x = be.hc_mix(&normed, &u, p.streams)?;
     let iw = match p.inject {
         Some(inj) => {
             let iw = be.linear(&normed, inj)?;
-            let iw = be.unary(&iw, Unary::Scale(1.0 / s))?;
-            let iw = be.unary(&iw, Unary::Sigmoid)?;
-            Some(be.unary(&iw, Unary::Scale(2.0))?)
+            Some(be.unary_chain(&iw, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?)
         }
         None => None,
     };
@@ -149,10 +146,12 @@ pub struct MoeParams<'a> {
 /// `sh = rb(rb(down(swiglu(gate·x, up·x))) · rb(sigmoid(rb(x·sh_gate_wᵀ))))`
 /// and `y = rb(routed + sh)`.
 pub fn moe<B: Backend + ?Sized>(be: &B, x: &Tensor, p: &MoeParams) -> Result<Tensor> {
-    let n = x.rows();
-    let logits = be.to_host_f32(&be.linear(x, p.router)?)?;
-    let routes = route(&logits, n, p.router.out_features(), p.top_k, p.normalize);
-    let routed = be.moe_experts(x, &routes, p.experts)?;
+    // routing on the host or the device (`Backend::moe_routed`), then the experts
+    let logits = be.linear(x, p.router)?;
+    if logits.rows() != x.rows() {
+        return Err(crate::error::Error::backend("router output has the wrong shape"));
+    }
+    let routed = be.moe_routed(x, &logits, p.experts, p.top_k, p.normalize)?;
     moe_shared_add(be, x, p, &routed)
 }
 

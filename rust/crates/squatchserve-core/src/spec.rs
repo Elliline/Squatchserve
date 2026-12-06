@@ -40,22 +40,56 @@ pub struct MtpOptions {
 }
 
 impl MtpOptions {
-    /// From SQUATCHSERVE_MTP: unset = one draft (the fastest on Sparky),
-    /// "0"/"off" = no drafting, "N" = N drafts, "aN" = adaptive up to N.
-    pub fn from_env() -> Option<MtpOptions> {
-        let v = std::env::var("SQUATCHSERVE_MTP").unwrap_or_default();
+    /// "0"/"off" = no drafting (`Ok(None)`), "N" = N drafts, "aN" =
+    /// adaptive up to N (N from 1 to 7).
+    pub fn parse(v: &str) -> std::result::Result<Option<MtpOptions>, String> {
         let v = v.trim();
-        if v.is_empty() {
-            return Some(MtpOptions { max_drafts: 1, adaptive: false });
-        }
         if v == "0" || v.eq_ignore_ascii_case("off") {
-            return None;
+            return Ok(None);
         }
         let (adaptive, n) = match v.strip_prefix('a') {
             Some(n) => (true, n),
             None => (false, v),
         };
-        n.parse::<usize>().ok().filter(|&n| n >= 1).map(|n| MtpOptions { max_drafts: n.min(7), adaptive })
+        match n.parse::<usize>() {
+            Ok(n) if (1..=MAX_DRAFTS).contains(&n) => Ok(Some(MtpOptions { max_drafts: n, adaptive })),
+            _ => Err(format!("MTP drafts must be 0 (off), 1-{MAX_DRAFTS}, or aN (adaptive up to N); not {v:?}")),
+        }
+    }
+
+    /// SQUATCHSERVE_MTP if set (and valid): Some(setting), else None.
+    pub fn from_env() -> Option<Option<MtpOptions>> {
+        Self::from_env_var("SQUATCHSERVE_MTP")
+    }
+
+    pub fn from_env_var(name: &str) -> Option<Option<MtpOptions>> {
+        let v = std::env::var(name).ok().filter(|v| !v.trim().is_empty())?;
+        Self::parse(&v).ok()
+    }
+
+    /// N drafts, not adaptive (None for 0).
+    pub fn fixed(n: usize) -> Option<MtpOptions> {
+        (n > 0).then(|| MtpOptions { max_drafts: n.min(MAX_DRAFTS), adaptive: false })
+    }
+}
+
+/// Most drafts per step any backend may use (a verify step is drafts + 1
+/// rows; the CUDA small-batch kernels are row-invariant up to 8 rows).
+pub const MAX_DRAFTS: usize = 7;
+
+/// Drafting per backend unless set otherwise: (greedy, sampled) drafts per
+/// step, each machine's measured best.
+/// - CUDA (Sparky): 1 greedy draft (+36% writing speed, cuda-speed night);
+///   sampled drafting off until measured to pay.
+/// - ROCm and Vulkan (Halo): 1 draft for both (+20-30%, halo-speed).
+/// - Metal (Studio): off for both: checking 2 rows costs about 1.8x one
+///   row there, so chat replies lose; 1 pays only for code.
+/// - CPU: off (a reference backend, not batch-invariant).
+pub fn default_drafts(backend: &str) -> (usize, usize) {
+    match backend {
+        "cuda" => (1, 0),
+        "rocm" | "vulkan" => (1, 1),
+        _ => (0, 0),
     }
 }
 
@@ -104,7 +138,7 @@ impl<'a> MtpDecoder<'a> {
         if model.mtp.is_none() {
             return Err(Error::invalid("this model was loaded without its MTP head"));
         }
-        let opts = MtpOptions { max_drafts: opts.max_drafts.clamp(1, 7), adaptive: opts.adaptive };
+        let opts = MtpOptions { max_drafts: opts.max_drafts.clamp(1, MAX_DRAFTS), adaptive: opts.adaptive };
         let k = if opts.adaptive { 1 } else { opts.max_drafts };
         Ok(MtpDecoder {
             model,

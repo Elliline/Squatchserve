@@ -27,6 +27,12 @@ pub struct EngineLoader {
     pub backend_setting: String,
     pub load_mtp: bool,
     pub ple_prefetch: PlePrefetch,
+    /// MTP drafts per step for greedy requests (Some(0) = off); None: the
+    /// backend's default (`squatchserve_core::spec::default_drafts`).
+    pub mtp_drafts: Option<usize>,
+    /// Adapt the drafts per step up to `mtp_drafts`.
+    pub mtp_adaptive: bool,
+    pub weights: squatchserve_core::model::WeightFormat,
     pub max_context: usize,
     pub max_queue: usize,
 }
@@ -49,8 +55,11 @@ impl LoadedModel for LoadedEngine {
             ("backend", Value::str(info.name)),
             ("device", Value::str(info.device)),
             ("max_context", Value::int(self.engine.max_context as i64)),
+            ("mtp_drafts", Value::int(self.engine.mtp_drafts as i64)),
+            ("weights", Value::str(self.engine.model.weights.name())),
             ("waiting", Value::int(self.scheduler.waiting() as i64)),
             ("load_seconds", Value::float((self.engine.model.load_seconds * 10.0).round() / 10.0)),
+            ("weight_cache", Value::str(self.engine.model.weight_cache.clone())),
         ])
     }
 }
@@ -58,8 +67,15 @@ impl LoadedModel for LoadedEngine {
 impl Loader for EngineLoader {
     fn load(&self, _name: &str, path: &Path, _verified: bool) -> Result<Arc<dyn LoadedModel>, String> {
         let backend = backends::create(&self.backend_setting)?;
-        let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp, ple_prefetch: self.ple_prefetch }).map_err(|e| e.message)?;
+        let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp, ple_prefetch: self.ple_prefetch, weights: self.weights }).map_err(|e| e.message)?;
         engine.max_context = self.max_context;
+        if let Some(n) = self.mtp_drafts {
+            engine.mtp_drafts = n;
+            engine.mtp_adaptive = self.mtp_adaptive;
+        }
+        if engine.model.mtp.is_none() {
+            engine.mtp_drafts = 0;
+        }
         let engine = Arc::new(engine);
         let scheduler = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: self.max_queue, ..SchedulerConfig::default() });
         Ok(Arc::new(LoadedEngine { engine, scheduler }))

@@ -30,6 +30,15 @@ pub struct Engine {
     pub max_context: usize,
     /// Prompts longer than this are run through the model in pieces.
     pub prefill_chunk: usize,
+    /// Tokens the MTP head drafts ahead per step for greedy requests
+    /// (temperature 0, no penalties; 0: off; needs the head loaded). The
+    /// output is the same token for token, only faster. Defaults per backend
+    /// (`spec::default_drafts`), SQUATCHSERVE_MTP overrides ("aN": adaptive).
+    /// A request drafts only while it runs alone (see `Scheduler`), and at
+    /// most `Backend::invariant_rows() - 1` tokens per step.
+    pub mtp_drafts: usize,
+    /// Start at one draft and adapt up to `mtp_drafts` (see `MtpOptions`).
+    pub mtp_adaptive: bool,
     stop_ids: Vec<u32>,
 }
 
@@ -85,6 +94,9 @@ pub struct GenResult {
     pub ttft: f64,
     /// Seconds spent generating after the first token.
     pub decode_seconds: f64,
+    /// MTP: tokens drafted and drafts kept (0, 0 without MTP).
+    pub drafted: usize,
+    pub accepted: usize,
 }
 
 impl Engine {
@@ -104,14 +116,35 @@ impl Engine {
                 stop_ids.push(id);
             }
         }
+        let (mut mtp_drafts, mut mtp_adaptive) = (spec::default_drafts(model.backend.name()).0, false);
+        if let Some(o) = MtpOptions::from_env() {
+            mtp_drafts = o.as_ref().map_or(0, |o| o.max_drafts);
+            mtp_adaptive = o.is_some_and(|o| o.adaptive);
+        }
         Ok(Engine {
             max_context: 262_144,
             prefill_chunk: 2048,
+            mtp_drafts,
+            mtp_adaptive,
             model,
             tokenizer,
             model_dir: dir.to_path_buf(),
             stop_ids,
         })
+    }
+
+    /// How a request with these sampling settings drafts while it runs
+    /// alone (None: plain decoding): greedy requests use `mtp_drafts`, at
+    /// most `Backend::invariant_rows() - 1` per step so the output stays
+    /// identical to plain greedy.
+    pub fn drafts_for(&self, p: &SamplingParams) -> Option<MtpOptions> {
+        if self.model.mtp.is_none() {
+            return None;
+        }
+        let cap = self.model.backend.invariant_rows().saturating_sub(1).min(spec::MAX_DRAFTS);
+        let n = if spec::plain_greedy(p) { self.mtp_drafts } else { 0 };
+        let n = n.min(cap);
+        (n > 0).then(|| MtpOptions { max_drafts: n, adaptive: self.mtp_adaptive })
     }
 
     /// Prompt token ids for a request (also used by the tests).
@@ -199,7 +232,9 @@ impl Engine {
         let params = req.sampling.clone().unwrap_or_else(|| SamplingParams::for_thinking(effort.thinking()));
         on_event(Event::Started { prompt_tokens: ids.len(), effort });
         Ok(Session {
-            mtp_ok: spec::plain_greedy(&params) && self.model.mtp.is_some() && self.model.backend.batch_invariant(),
+            mtp: self.drafts_for(&params),
+            drafted: 0,
+            accepted: 0,
             sampler: Sampler::new(params),
             reasoning: effort.thinking(),
             ids,
@@ -226,8 +261,8 @@ impl Engine {
     fn read_prompt(&self, s: Session, req: &GenRequest, mtp: bool, cancel: &AtomicBool, closing: &AtomicBool) -> Result<Active<'_>> {
         // room for the prompt and a first stretch of output; the caches grow if needed
         let cap = s.ids.len() + req.max_tokens.min(4096);
-        let opts = match MtpOptions::from_env() {
-            Some(o) if mtp && s.mtp_ok => Some(o),
+        let opts = match s.mtp.clone() {
+            Some(o) if mtp => Some(o),
             _ => None,
         };
         let mut run = match &opts {
@@ -261,7 +296,10 @@ impl Engine {
         }
         if a.queue.is_empty() {
             match &mut a.run {
-                Run::Mtp(d) => a.queue.extend(d.step()?),
+                Run::Mtp(d) => {
+                    a.queue.extend(d.step()?);
+                    (a.s.drafted, a.s.accepted) = (d.stats.drafted, d.stats.accepted);
+                }
                 Run::Plain(_) => return Err(Error::backend("a request has no logits to sample")),
                 Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
             }
@@ -361,6 +399,8 @@ impl Engine {
             effort: s.effort,
             ttft: s.ttft,
             decode_seconds: s.t1.elapsed().as_secs_f64(),
+            drafted: s.drafted,
+            accepted: s.accepted,
         }
     }
 }
@@ -369,8 +409,12 @@ impl Engine {
 struct Session {
     ids: Vec<u32>,
     effort: ReasoningEffort,
-    /// Greedy with no penalties: drafting can't change the output.
-    mtp_ok: bool,
+    /// Drafting for this request (see `Engine::drafts_for`), used while it
+    /// runs alone.
+    mtp: Option<MtpOptions>,
+    /// MTP: tokens drafted and drafts kept so far.
+    drafted: usize,
+    accepted: usize,
     sampler: Sampler,
     reasoning: bool,
     in_tools: bool,
@@ -415,6 +459,88 @@ struct Active<'a> {
     logits: Option<Vec<f32>>,
     queue: std::collections::VecDeque<u32>,
     input: Option<u32>,
+}
+
+/// One sequence decoded outside the scheduler (benchmarks, tests), the way
+/// a request running alone is: plain decoding, or MTP drafting as
+/// `Engine::drafts_for` chooses for the sampling settings.
+pub struct Generator<'a> {
+    run: Run<'a>,
+    engine: &'a Engine,
+    /// The prompt's logits, until the first token is taken.
+    logits: Option<Vec<f32>>,
+    /// Plain decoding: the last token, not yet run through the model.
+    input: Option<u32>,
+    /// Drafting: tokens decided but not yet returned.
+    queue: std::collections::VecDeque<u32>,
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+impl<'a> Generator<'a> {
+    /// Caches for `room` tokens (they grow if needed).
+    pub fn new(engine: &'a Engine, room: usize, params: &SamplingParams) -> Result<Generator<'a>> {
+        let run = match engine.drafts_for(params) {
+            Some(o) => Run::Mtp(Box::new(MtpDecoder::new(&engine.model, room + o.max_drafts + 2, &o)?)),
+            None => Run::Plain(engine.model.new_state(room)?),
+        };
+        Ok(Generator { run, engine, logits: None, input: None, queue: std::collections::VecDeque::new(), drafted: 0, accepted: 0 })
+    }
+
+    /// Is the MTP head drafting?
+    pub fn drafting(&self) -> bool {
+        matches!(self.run, Run::Mtp(_))
+    }
+
+    /// Read the prompt (in chunks of `Engine::prefill_chunk`).
+    pub fn prefill(&mut self, ids: &[u32], cancel: Option<&AtomicBool>) -> Result<()> {
+        if ids.is_empty() {
+            return Err(Error::invalid("empty prompt"));
+        }
+        for chunk in ids.chunks(self.engine.prefill_chunk.max(1)) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(Error::cancelled("request cancelled while reading the prompt"));
+            }
+            self.logits = Some(match &mut self.run {
+                Run::Mtp(d) => d.read(chunk)?,
+                Run::Plain(st) => self.engine.model.forward(st, chunk, None)?,
+                Run::Switching => return Err(Error::backend("internal: a state was being switched")),
+            });
+        }
+        Ok(())
+    }
+
+    /// The next token (observed by `sampler`).
+    pub fn next(&mut self, sampler: &mut Sampler) -> Result<u32> {
+        let id = if let Some(mut lg) = self.logits.take() {
+            let id = sampler.sample(&mut lg);
+            match &mut self.run {
+                Run::Mtp(d) => d.start(id)?,
+                _ => self.input = Some(id),
+            }
+            id
+        } else {
+            match &mut self.run {
+                Run::Plain(st) => {
+                    let x = self.input.ok_or_else(|| Error::invalid("Generator::next before prefill"))?;
+                    let mut lg = self.engine.model.forward(st, &[x], None)?;
+                    let id = sampler.sample(&mut lg);
+                    self.input = Some(id);
+                    id
+                }
+                Run::Mtp(d) => {
+                    if self.queue.is_empty() {
+                        self.queue.extend(d.step()?);
+                        (self.drafted, self.accepted) = (d.stats.drafted, d.stats.accepted);
+                    }
+                    self.queue.pop_front().ok_or_else(|| Error::backend("a drafting step returned no tokens"))?
+                }
+                Run::Switching => return Err(Error::backend("internal: a state was being switched")),
+            }
+        };
+        sampler.observe(id);
+        Ok(id)
+    }
 }
 
 // ---------------------------------------------------------------- scheduler

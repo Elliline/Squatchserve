@@ -2,7 +2,8 @@
 //!
 //!   squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal]
 //!                [--models-dir ~/models] [--config-dir ~/.config/squatchserve]
-//!                [--max-context 262144] [--no-mtp] [--load NAME]
+//!                [--max-context 262144] [--mtp 0-7|aN] [--no-mtp] [--weights bf16|fp8|q8|q4]
+//!                [--ple-prefetch auto|on|off] [--load NAME]
 //!
 //! Settings can also come from SQUATCHSERVE_HOST, SQUATCHSERVE_BACKEND,
 //! SQUATCHSERVE_MODELS_DIR and SQUATCHSERVE_CONFIG_DIR.
@@ -11,7 +12,9 @@ use squatchserve_server::api::{App, Limits, Request};
 use squatchserve_server::hub::CurlHub;
 use squatchserve_server::log::Log;
 use squatchserve_server::safety::Paths;
+use squatchserve_core::model::WeightFormat;
 use squatchserve_core::ple::PlePrefetch;
+use squatchserve_core::spec::MtpOptions;
 use squatchserve_server::{backends, http, EngineLoader};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +29,19 @@ pub struct Args {
     pub max_context: usize,
     pub load_mtp: bool,
     pub ple_prefetch: PlePrefetch,
+    /// Tokens the MTP head drafts per step for greedy requests (Some(0) =
+    /// off); None: the backend's default.
+    pub mtp_drafts: Option<usize>,
+    pub mtp_adaptive: bool,
+    /// How bf16 weights are kept (bf16 = exact; fp8, q8 = 8-bit and q4 = 4-bit: faster, lossy).
+    pub weights: WeightFormat,
     pub load: Option<String>,
+}
+
+/// `--mtp` / SQUATCHSERVE_MTP: "0"/"off", "N" or "aN" -> (drafts, adaptive).
+fn parse_mtp(v: &str) -> Result<(usize, bool), String> {
+    let o = MtpOptions::parse(v)?;
+    Ok((o.as_ref().map_or(0, |o| o.max_drafts), o.is_some_and(|o| o.adaptive)))
 }
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -50,8 +65,18 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         max_context: 262_144,
         load_mtp: true,
         ple_prefetch: PlePrefetch::from_env(),
+        mtp_drafts: None,
+        mtp_adaptive: false,
+        weights: match env_nonempty("SQUATCHSERVE_WEIGHTS") {
+            Some(v) => WeightFormat::parse(&v).ok_or_else(|| "SQUATCHSERVE_WEIGHTS must be bf16, fp8, q8 or q4".to_string())?,
+            None => WeightFormat::Bf16,
+        },
         load: None,
     };
+    if let Some(v) = env_nonempty("SQUATCHSERVE_MTP") {
+        let (n, ad) = parse_mtp(&v).map_err(|e| format!("SQUATCHSERVE_MTP: {e}"))?;
+        (a.mtp_drafts, a.mtp_adaptive) = (Some(n), ad);
+    }
     let mut i = 0;
     while i < argv.len() {
         let (flag, inline) = match argv[i].split_once('=') {
@@ -84,6 +109,11 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 let v = value()?;
                 a.ple_prefetch = PlePrefetch::parse(&v).ok_or_else(|| format!("--ple-prefetch must be auto, on or off (not {v:?})"))?;
             }
+            "--weights" => a.weights = WeightFormat::parse(&value()?).ok_or_else(|| "--weights must be bf16 (exact), fp8, q8 or q4".to_string())?,
+            "--mtp" | "--mtp-drafts" => {
+                let (n, ad) = parse_mtp(&value()?).map_err(|e| format!("{flag}: {e}"))?;
+                (a.mtp_drafts, a.mtp_adaptive) = (Some(n), ad);
+            }
             "--load" => a.load = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other:?}")),
@@ -93,6 +123,12 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     if !backends::NAMES.contains(&a.backend.as_str()) {
         return Err(format!("unknown backend {:?}; choose one of {}", a.backend, backends::NAMES.join(", ")));
     }
+    if a.mtp_drafts.is_some_and(|n| n > 0) && !a.load_mtp {
+        return Err("--mtp needs the MTP head (drop --no-mtp)".into());
+    }
+    if !a.load_mtp {
+        a.mtp_drafts = Some(0);
+    }
     if a.max_context < 1024 {
         return Err("--max-context must be at least 1024".into());
     }
@@ -100,7 +136,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 const USAGE: &str = "usage: squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal] \
-[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--ple-prefetch auto|on|off] [--load NAME]";
+[--models-dir DIR] [--config-dir DIR] [--max-context N] [--mtp 0-7|aN] [--no-mtp] [--weights bf16|fp8|q8|q4] \
+[--ple-prefetch auto|on|off] [--load NAME]";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -127,7 +164,16 @@ fn main() {
             paths.approved_orgs_file.display()
         ));
     }
-    let loader = Arc::new(EngineLoader { backend_setting: args.backend.clone(), load_mtp: args.load_mtp, ple_prefetch: args.ple_prefetch, max_context: args.max_context, max_queue: 32 });
+    let loader = Arc::new(EngineLoader {
+        backend_setting: args.backend.clone(),
+        load_mtp: args.load_mtp,
+        ple_prefetch: args.ple_prefetch,
+        mtp_drafts: args.mtp_drafts,
+        mtp_adaptive: args.mtp_adaptive,
+        weights: args.weights,
+        max_context: args.max_context,
+        max_queue: 32,
+    });
     let app = Arc::new(App::new(paths, log.clone(), Arc::new(CurlHub::default()), loader, Limits::default()));
     if let Some(w) = app.hosts.add_configured_host(&args.host) {
         log.warn(&w);

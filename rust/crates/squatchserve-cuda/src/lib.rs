@@ -592,6 +592,7 @@ impl CudaBackend {
                 self.gemm(x, n, k, tmp.ptr, m, y)
             }
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("the CUDA backend runs NVFP4 only for MoE experts (dense NVFP4 layers aren't supported)")),
+            LinearWeight::Quant { .. } => Err(Error::backend("integer weights (--weights q8 / q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
         }
     }
 
@@ -1041,7 +1042,7 @@ impl Backend for CudaBackend {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
                     }
-                    LinearWeight::Bf16(_) | LinearWeight::Nvfp4 { .. } => all_fp8 = false,
+                    _ => all_fp8 = false,
                 }
             }
         }
@@ -1577,6 +1578,10 @@ impl Backend for CudaBackend {
             return fused::deltanet_ckpt(self, x, p, conv_state, rec, conv_ck, rec_ck);
         }
         self.deltanet_impl(x, p, conv_state, rec, Some((conv_ck, rec_ck)))
+    }
+
+    fn native_deltanet_ckpt(&self) -> bool {
+        true
     }
 
     /// Decode-sized batches (up to SMALL_N rows) use the small-batch

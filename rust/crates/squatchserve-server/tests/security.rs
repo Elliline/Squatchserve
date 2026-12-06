@@ -132,6 +132,8 @@ impl LoadedModel for FakeModel {
             effort: ReasoningEffort::Off,
             ttft: 0.0,
             decode_seconds: 0.0,
+            drafted: 0,
+            accepted: 0,
         }));
         Ok(Submission { events: rx, cancel: Arc::new(AtomicBool::new(false)) })
     }

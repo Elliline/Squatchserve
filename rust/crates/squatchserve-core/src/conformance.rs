@@ -29,6 +29,8 @@ struct Ctx<'a> {
     a: &'a dyn Backend,
     b: &'a dyn Backend,
     rng: Rng,
+    /// calls of `quant` so far (each gets its own random stream)
+    quants: u64,
     out: Vec<OpResult>,
     /// Cross-check mode for fused ops against another backend (see `run`).
     lenient: bool,
@@ -80,6 +82,20 @@ impl Ctx<'_> {
         Ok((mk(self.a)?, mk(self.b)?))
     }
 
+    fn quant(&mut self, m: usize, k: usize, bits: u32, group: usize) -> Result<(LinearWeight, LinearWeight)> {
+        // its own random stream, so adding these cases left every other
+        // case's inputs as they were
+        self.quants += 1;
+        let mut rng = Rng::new(0x5155_414e_5400 ^ ((m * 1_000_003 + k) as u64 * 31 + bits as u64) ^ (self.quants << 40));
+        let nbytes = m * k * bits as usize / 8;
+        let bytes: Vec<u8> = (0..nbytes).map(|_| rng.next_u64() as u8).collect();
+        let sc: Vec<f32> = (0..m * (k / group)).map(|_| (rng.next_f64() * 0.004 + 0.001) as f32).collect();
+        let mk = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Quant { w: be.upload(HostData::U8(&bytes), &[m, k * bits as usize / 8])?, scale: be.upload(HostData::F32(&sc), &[m, k / group])?, bits, group, cols: k })
+        };
+        Ok((mk(self.a)?, mk(self.b)?))
+    }
+
     fn compare(&mut self, op: &str, ta: Result<Tensor>, tb: Result<Tensor>, bf16: bool) {
         let r = (|| -> Result<OpResult> {
             let (ta, tb) = (ta?, tb?);
@@ -122,7 +138,7 @@ fn diff(op: &str, a: &[f32], b: &[f32], bf16: bool) -> OpResult {
 
 /// Compare `candidate` with `reference` (normally the CPU backend), op by op.
 pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<Vec<OpResult>> {
-    let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261205), out: Vec::new(), lenient: false };
+    let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261205), quants: 0, out: Vec::new(), lenient: false };
     let (n, d) = (5usize, 256usize);
 
     // memory ops
@@ -144,6 +160,15 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         c.compare(&format!("linear bf16 {rows}x{k}->{m}"), c.a.linear(&xa, &LinearWeight::Bf16(wa)), c.b.linear(&xb, &LinearWeight::Bf16(wb)), true);
         let (fa, fb) = c.fp8(m, k, [128, 128])?;
         c.compare(&format!("linear fp8 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
+        // lossy integer formats (a backend may refuse them: reported, not failed)
+        for (bits, group) in [(8u32, 128usize), (4, 32)] {
+            let (qa, qb) = c.quant(m, k, bits, group)?;
+            let name = format!("linear q{bits} {rows}x{k}->{m}");
+            match c.a.linear(&xa, &qa) {
+                Err(e) if e.message.contains("not supported") => c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
+                ra => c.compare(&name, ra, c.b.linear(&xb, &qb), true),
+            }
+        }
     }
 
     // norms
@@ -159,6 +184,9 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     // elementwise
     for op in [Unary::Silu, Unary::Sigmoid, Unary::Scale(0.25), Unary::Scale(2.0)] {
         c.compare(&format!("unary {op:?}"), c.a.unary(&x8a, op), c.b.unary(&x8b, op), true);
+    }
+    for ops in [&[Unary::Scale(0.25), Unary::Silu][..], &[Unary::Scale(0.25), Unary::Sigmoid, Unary::Scale(2.0)][..]] {
+        c.compare(&format!("unary_chain {ops:?}"), c.a.unary_chain(&x8a, ops), c.b.unary_chain(&x8b, ops), true);
     }
     let (ra, rb) = c.bf(&[n, 1], 1.0)?;
     for op in [Binary::Add, Binary::Mul] {
@@ -267,12 +295,79 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         }
         c.compare(&format!("moe_experts {tokens} tokens"), c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb), true);
     }
+    // the same with routing done by the backend (moe_routed), from router logits
+    for tokens in [1usize, 3, 40] {
+        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+        let (la, lb) = c.bf(&[tokens, 6], 2.0)?;
+        c.compare(&format!("moe_routed {tokens} tokens"), c.a.moe_routed(&mxa, &la, &esa, 3, true), c.b.moe_routed(&mxb, &lb, &esb, 3, true), true);
+    }
 
     // PLE gate
     let (pka, pkb) = c.bf(&[n, 4 * 256], 1.0)?;
     let (pqa, pqb) = c.bf(&[n, 4 * 256], 1.0)?;
     let (pva, pvb) = c.bf(&[n, 256], 1.0)?;
     c.compare("ple_gate", c.a.ple_gate(&pka, &pqa, &pva, 4), c.b.ple_gate(&pkb, &pqb, &pvb, 4), true);
+
+    // MoE with int4 experts (WeightFormat::Q4; lossy, opt-in): a backend may
+    // refuse them (reported, not failed)
+    let mut qa = Vec::new();
+    let mut qb = Vec::new();
+    for _ in 0..6 {
+        let (g1, g2) = c.quant(inter, hid, 4, 32)?;
+        let (u1, u2) = c.quant(inter, hid, 4, 32)?;
+        let (d1, d2) = c.quant(hid, inter, 4, 32)?;
+        qa.push(Expert { gate: g1, up: u1, down: d1 });
+        qb.push(Expert { gate: g2, up: u2, down: d2 });
+    }
+    let (qsa, qsb) = (c.a.prepare_experts(qa)?, c.b.prepare_experts(qb)?);
+    for tokens in [1usize, 40] {
+        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+        let (la, lb) = c.bf(&[tokens, 6], 2.0)?;
+        let name = format!("moe_routed int4 experts {tokens} tokens");
+        match c.a.moe_routed(&mxa, &la, &qsa, 3, true) {
+            Err(e) if e.message.contains("needs FP8") || e.message.contains("not supported") => {
+                c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
+            }
+            ra => c.compare(&name, ra, c.b.moe_routed(&mxb, &lb, &qsb, 3, true), true),
+        }
+    }
+
+    // more linear shapes (added last, so the cases above keep their inputs):
+    // 2 rows (MTP's verify step with one draft), 8 rows (the largest GEMV
+    // batch), 130 rows (two tiles), outputs not a multiple of 128
+    for (rows, k, m) in [(2usize, 512usize, 200usize), (8, 256, 200), (130, 256, 200)] {
+        let (xa, xb) = c.bf(&[rows, k], 1.0)?;
+        let (wa, wb) = c.bf(&[m, k], 0.05)?;
+        c.compare(&format!("linear bf16 {rows}x{k}->{m}"), c.a.linear(&xa, &LinearWeight::Bf16(wa)), c.b.linear(&xb, &LinearWeight::Bf16(wb)), true);
+        let (fa, fb) = c.fp8(m, k, [128, 128])?;
+        c.compare(&format!("linear fp8 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
+        for (bits, group) in [(8u32, 128usize), (4, 32)] {
+            let (qa, qb) = c.quant(m, k, bits, group)?;
+            let name = format!("linear q{bits} {rows}x{k}->{m}");
+            match c.a.linear(&xa, &qa) {
+                Err(e) if e.message.contains("not supported") => c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
+                ra => c.compare(&name, ra, c.b.linear(&xb, &qb), true),
+            }
+        }
+    }
+    // attention for a prompt-sized batch (more than 16 query rows: the
+    // unchunked path on Vulkan)
+    let qn = 20usize;
+    let (pqa, pqb) = c.bf(&[qn, h * hd], 1.0)?;
+    let pq: Vec<AttnQuery> = (0..qn).map(|i| AttnQuery { pos: 30 + i, keys: KeySelection::Causal }).collect();
+    c.compare("attention 20 rows", c.a.attention(&pqa, &kca, &vca, &pq, h, hkv, hd, 4, 0.0625), c.b.attention(&pqb, &kcb, &vcb, &pq, h, hkv, hd, 4, 0.0625), true);
+    // a longer prompt batch (the tiled prompt kernels): 40 rows, causal and
+    // indexer-selected groups mixed, positions not in order
+    let qn = 40usize;
+    let (lqa, lqb) = c.bf(&[qn, h * hd], 1.0)?;
+    let lq: Vec<AttnQuery> = (0..qn)
+        .map(|i| {
+            let pos = 63 - (i * 7) % 50;
+            if i % 3 == 1 { AttnQuery { pos, keys: KeySelection::Groups(Arc::new(vec![(i % 5) as u32, 2, 7])) } } else { AttnQuery { pos, keys: KeySelection::Causal } }
+        })
+        .collect();
+    c.compare("attention 40 rows mixed", c.a.attention(&lqa, &kca, &vca, &lq, h, hkv, hd, 4, 0.0625), c.b.attention(&lqb, &kcb, &vcb, &lq, h, hkv, hd, 4, 0.0625), true);
+
     let _ = c.f32s(&[0.0], &[1]);
 
     // few rows, long rows: cuBLAS picks split-K here (it once rounded the
@@ -291,7 +386,7 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     // input reaches every output), so that check only asks for most
     // elements to agree and nothing to be wildly off.
     let composed = Composed(candidate.as_ref());
-    let mut strict = Ctx { a: candidate.as_ref(), b: &composed, rng: Rng::new(11), out: Vec::new(), lenient: false };
+    let mut strict = Ctx { a: candidate.as_ref(), b: &composed, rng: Rng::new(11), quants: 0, out: Vec::new(), lenient: false };
     let fx = FusedSet::new(&mut strict)?;
     for rows in [1usize, 3, 12] {
         // Prompt-sized batches may use other kernels (tensor-core grouped
@@ -735,7 +830,7 @@ fn split2(r: Result<(Tensor, Option<Tensor>)>) -> (Result<Tensor>, Result<Tensor
 pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResult>> {
     let b = be.as_ref();
     // run the same backend twice: "a" all rows at once, "b" one row at a time
-    let mut c = Ctx { a: b, b, rng: Rng::new(7), out: Vec::new(), lenient: false };
+    let mut c = Ctx { a: b, b, rng: Rng::new(7), quants: 0, out: Vec::new(), lenient: false };
     let fx = FusedSet::new(&mut c)?;
     let d = FD_D;
     let exact = |op: String, x: Result<Tensor>, y: Result<Tensor>, out: &mut Vec<OpResult>| {

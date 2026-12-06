@@ -106,12 +106,236 @@ pub struct LoadOptions {
     /// Reading the n-gram table into memory after loading; the default
     /// comes from SQUATCHSERVE_PLE_PREFETCH, else `Auto`.
     pub ple_prefetch: PlePrefetch,
+    /// How the checkpoint's bf16 matrices are kept (the FP8 experts stay FP8).
+    pub weights: WeightFormat,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { load_mtp: true, ple_prefetch: PlePrefetch::from_env() }
+        LoadOptions { load_mtp: true, ple_prefetch: PlePrefetch::from_env(), weights: WeightFormat::Bf16 }
     }
+}
+
+/// With `WeightFormat::Q4`, the last this many layers (and the MTP head)
+/// keep their experts in FP8, as llama.cpp's UD-Q4_K_M keeps them at 5-6 bits:
+/// the layers nearest the output cost the most accuracy at 4 bits.
+pub const Q4_FP8_LAYERS: usize = 8;
+
+/// Storage for the checkpoint's bf16 matrices. Only `Bf16` is exact (what
+/// the reference suite checks); the others trade accuracy for speed, since
+/// writing a token reads every active weight once. The MoE router and the
+/// shared-expert gate stay bf16 in every format (expert choice is sensitive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WeightFormat {
+    /// As stored: exact.
+    #[default]
+    Bf16,
+    /// FP8 E4M3 with one float32 scale per 128 x 128 block (the format of
+    /// the checkpoint's own experts), quantized at load: 8 bits a weight.
+    Fp8,
+    /// int8, one float32 scale per 128 columns: 8.25 bits a weight.
+    Q8,
+    /// The 4-bit profile (like llama.cpp's Q4_K_M, a mix): the routed
+    /// experts' gate and up projections in int4 with one float32 scale per 32
+    /// columns (5 bits a weight, scales fitted per group), except in the last
+    /// `Q4_FP8_LAYERS` layers; the experts' down projections as stored (FP8);
+    /// the dense weights in int8 (as `Q8`). The experts' gate and up are most
+    /// of the model; the rest is what costs the most accuracy at 4 bits.
+    Q4,
+}
+
+impl WeightFormat {
+    pub fn parse(s: &str) -> Option<WeightFormat> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "exact" => Some(WeightFormat::Bf16),
+            "fp8" => Some(WeightFormat::Fp8),
+            "q8" | "int8" | "8" | "8bit" | "8-bit" => Some(WeightFormat::Q8),
+            "q4" | "int4" | "4" | "4bit" | "4-bit" => Some(WeightFormat::Q4),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            WeightFormat::Bf16 => "bf16",
+            WeightFormat::Fp8 => "fp8",
+            WeightFormat::Q8 => "q8",
+            WeightFormat::Q4 => "q4",
+        }
+    }
+    /// (bits, group) of the dense weights in the integer formats.
+    pub fn quant(&self) -> Option<(u32, usize)> {
+        match self {
+            WeightFormat::Q8 | WeightFormat::Q4 => Some((8, 128)),
+            _ => None,
+        }
+    }
+
+    /// (bits, group) of the routed experts' gate and up projections, when
+    /// they are converted (FP8 in the checkpoint) to integers.
+    pub fn expert_quant(&self) -> Option<(u32, usize)> {
+        match self {
+            WeightFormat::Q4 => Some((4, 32)),
+            _ => None,
+        }
+    }
+}
+
+/// Symmetric integer quantization of a row-major bf16 matrix (see
+/// `LinearWeight::Quant`): per group, 8 bits: scale = largest |w| / 127 and
+/// q = round(w / scale); 4 bits: levels -8..7 with a fitted scale (`fit_int4`).
+/// Returns (bytes, scales).
+pub fn quantize_int(bf16: &[u8], m: usize, k: usize, bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
+    quantize_int_with(|i| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]])), m, k, bits, group)
+}
+
+/// `quantize_int` of an FP8 block-scaled matrix: each weight is first its
+/// exact bf16 value rb(fp8 * scale), as the reference sees it.
+pub fn quantize_int_fp8(fp8: &[u8], scale: &[f32], m: usize, k: usize, block: [usize; 2], bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
+    let sk = k.div_ceil(block[1]);
+    quantize_int_with(
+        |i| {
+            let (r, c) = (i / k, i % k);
+            crate::numerics::round_bf16(crate::numerics::fp8_e4m3_to_f32(fp8[i]) * scale[(r / block[0]) * sk + c / block[1]])
+        },
+        m,
+        k,
+        bits,
+        group,
+    )
+}
+
+fn quantize_int_with(w: impl Fn(usize) -> f32 + Sync, m: usize, k: usize, bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
+    if m == 0 || k == 0 || group == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let w = &w;
+    let qmax = if bits == 8 { 127.0f32 } else { 7.0 };
+    let row_bytes = k * bits as usize / 8;
+    let gpr = k / group;
+    let mut q = vec![0u8; m * row_bytes];
+    let mut scales = vec![0f32; m * gpr];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+    let per = m.div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for (ti, (qs, ss)) in q.chunks_mut(per * row_bytes).zip(scales.chunks_mut(per * gpr)).enumerate() {
+            sc.spawn(move || {
+                for (rl, (qrow, srow)) in qs.chunks_mut(row_bytes).zip(ss.chunks_mut(gpr)).enumerate() {
+                    let r = ti * per + rl;
+                    let mut xs = vec![0f32; group];
+                    let mut lv = vec![0i32; group];
+                    for (g, sv) in srow.iter_mut().enumerate() {
+                        let cols = g * group..(g + 1) * group;
+                        for (j, c) in cols.clone().enumerate() {
+                            xs[j] = w(r * k + c);
+                        }
+                        let scale = if bits == 4 {
+                            fit_int4(&xs, &mut lv)
+                        } else {
+                            let amax = xs.iter().map(|x| x.abs()).fold(0f32, f32::max);
+                            let scale = if amax > 0.0 && amax.is_finite() { amax / qmax } else { 1.0 };
+                            for (l, &x) in lv.iter_mut().zip(&xs) {
+                                *l = (x / scale).round().clamp(-qmax, qmax) as i32;
+                            }
+                            scale
+                        };
+                        *sv = scale;
+                        for (j, c) in cols.enumerate() {
+                            let v = lv[j];
+                            if bits == 8 {
+                                qrow[c] = v as i8 as u8;
+                            } else {
+                                let nib = (v as u8) & 0x0F;
+                                qrow[c / 2] |= if c % 2 == 0 { nib } else { nib << 4 };
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (q, scales)
+}
+
+/// One group of 4-bit weights: levels -8..7 and a scale, chosen to make
+/// the x²-weighted squared error small (as llama.cpp's make_qx_quants):
+/// try scales around (signed extreme) / -8, round, refit the scale by least
+/// squares, keep the best. Returns the scale; the levels go to `lv`.
+fn fit_int4(xs: &[f32], lv: &mut [i32]) -> f32 {
+    let mut ext = 0f32;
+    for &x in xs {
+        if x.abs() > ext.abs() {
+            ext = x;
+        }
+    }
+    if ext == 0.0 || !ext.is_finite() {
+        lv.iter_mut().for_each(|l| *l = 0);
+        return 1.0;
+    }
+    let wts: Vec<f64> = xs.iter().map(|&x| (x as f64) * (x as f64)).collect();
+    let mut best = (f64::NEG_INFINITY, 0f64);
+    let mut l = vec![0i32; xs.len()];
+    // (step -10 is plain rounding with scale |extreme| / 7, so the result is
+    // never worse than that)
+    for step in -10..=9 {
+        let iscale = -(8.0 + 0.1 * step as f64) / ext as f64;
+        let (mut sumlx, mut suml2) = (0f64, 0f64);
+        for (j, &x) in xs.iter().enumerate() {
+            l[j] = (iscale * x as f64).round().clamp(-8.0, 7.0) as i32;
+            sumlx += wts[j] * x as f64 * l[j] as f64;
+            suml2 += wts[j] * (l[j] * l[j]) as f64;
+        }
+        // with the least-squares scale sumlx/suml2, the error falls by sumlx²/suml2
+        if suml2 > 0.0 && sumlx * sumlx / suml2 > best.0 {
+            best = (sumlx * sumlx / suml2, sumlx / suml2);
+            lv.copy_from_slice(&l);
+        }
+    }
+    if best.0 == f64::NEG_INFINITY {
+        // no finite fit (a NaN in the group): zeros, not the last group's levels
+        lv.iter_mut().for_each(|l| *l = 0);
+        return 1.0;
+    }
+    best.1 as f32
+}
+
+/// FP8 E4M3 with one scale per `block` (rows x columns) of a row-major
+/// bf16 matrix: scale = largest |w| / 448, so every value fits.
+pub fn quantize_fp8_blocks(bf16: &[u8], m: usize, k: usize, block: [usize; 2]) -> (Vec<u8>, Vec<f32>) {
+    if m == 0 || k == 0 || block[0] == 0 || block[1] == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let (br, bc) = (m.div_ceil(block[0]), k.div_ceil(block[1]));
+    let w = |i: usize| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]]));
+    let mut q = vec![0u8; m * k];
+    let mut scales = vec![0f32; br * bc];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+    let per = br.div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for (ti, (qs, ss)) in q.chunks_mut(per * block[0] * k).zip(scales.chunks_mut(per * bc)).enumerate() {
+            sc.spawn(move || {
+                let r0 = ti * per * block[0];
+                for (bi, sv) in ss.iter_mut().enumerate() {
+                    let (rb, cb) = (bi / bc, bi % bc);
+                    let rows = (r0 + rb * block[0])..(r0 + (rb + 1) * block[0]).min(m);
+                    let cols = (cb * block[1])..((cb + 1) * block[1]).min(k);
+                    let mut amax = 0f32;
+                    for r in rows.clone() {
+                        for c in cols.clone() {
+                            amax = amax.max(w(r * k + c).abs());
+                        }
+                    }
+                    let scale = if amax > 0.0 && amax.is_finite() { amax / 448.0 } else { 1.0 };
+                    *sv = scale;
+                    for r in rows.clone() {
+                        for c in cols.clone() {
+                            qs[(r - r0) * k + c] = crate::numerics::f32_to_fp8_e4m3(w(r * k + c) / scale);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (q, scales)
 }
 
 pub struct Model {
@@ -124,6 +348,10 @@ pub struct Model {
     inv_freq: Vec<f32>,
     pub mtp: Option<MtpWeights>,
     pub load_seconds: f64,
+    /// What the cache of converted weights did on this load (empty for bf16).
+    pub weight_cache: String,
+    /// How the bf16 matrices are kept (see `WeightFormat`).
+    pub weights: WeightFormat,
     /// Debug: when SQUATCHSERVE_DUMP_DIR is set, intermediate activations of
     /// each forward pass are written there (see tests/reference/dump_layers.py).
     dump: Option<std::sync::Mutex<Dumper>>,
@@ -182,9 +410,73 @@ struct Loader<'a> {
     ck: &'a Checkpoint,
     be: &'a dyn Backend,
     cfg: &'a Qwen4Config,
+    weights: WeightFormat,
+    /// a checked cache of converted weights
+    cache: Option<crate::weight_cache::CacheFile>,
+    /// entries the cache didn't have
+    missed: std::cell::Cell<usize>,
+    /// cache entries used so far (copied into a new cache after a miss)
+    used: std::cell::RefCell<Vec<(String, crate::weight_cache::EntryKind)>>,
+    model_dir: &'a Path,
+    /// a new cache being written as weights are converted
+    writer: std::cell::RefCell<Option<crate::weight_cache::CacheWriter>>,
+    writer_err: std::cell::RefCell<Option<Error>>,
 }
 
 impl Loader<'_> {
+    /// A converted matrix `name` (without `.weight`): from the cache when it
+    /// has exactly this entry, else `convert()` (and added to a new cache).
+    fn converted(&self, name: &str, kind: crate::weight_cache::EntryKind, wshape: &[usize], sshape: &[usize], convert: impl FnOnce() -> (Vec<u8>, Vec<f32>)) -> Result<(Tensor, Tensor)> {
+        if let Some(c) = &self.cache {
+            if let Some((w, s)) = c.get(name, &kind) {
+                let t = (self.be.upload(HostData::U8(w), wshape)?, self.be.upload(HostData::F32(&s), sshape)?);
+                if self.writer.borrow().is_some() {
+                    self.write(name, kind, w.to_vec(), s);
+                } else {
+                    self.used.borrow_mut().push((name.to_string(), kind));
+                }
+                return Ok(t);
+            }
+            self.missed.set(self.missed.get() + 1);
+            // the first miss: start a full new cache with what was used so far
+            if self.missed.get() == 1 && self.writer_err.borrow().is_none() {
+                match crate::weight_cache::CacheWriter::create(self.model_dir, self.weights.name(), false) {
+                    Ok(w) => {
+                        *self.writer.borrow_mut() = Some(w);
+                        for (n, k) in std::mem::take(&mut *self.used.borrow_mut()) {
+                            if let Some((w, s)) = c.get(&n, &k) {
+                                self.write(&n, k, w.to_vec(), s);
+                            }
+                        }
+                    }
+                    Err(e) => *self.writer_err.borrow_mut() = Some(e),
+                }
+            }
+        }
+        let (q, sc) = convert();
+        let t = (self.be.upload(HostData::U8(&q), wshape)?, self.be.upload(HostData::F32(&sc), sshape)?);
+        self.write(name, kind, q, sc);
+        Ok(t)
+    }
+
+    /// Add an entry to the cache being written (if any; on error, stop writing).
+    fn write(&self, name: &str, kind: crate::weight_cache::EntryKind, q: Vec<u8>, sc: Vec<f32>) {
+        let mut wr = self.writer.borrow_mut();
+        if let Some(w) = wr.as_mut() {
+            if let Err(e) = w.add(self.ck, name, kind, q, sc) {
+                *self.writer_err.borrow_mut() = Some(e);
+                *wr = None;
+            }
+        }
+    }
+
+    /// `converted` for an integer matrix.
+    fn converted_int(&self, prefix: &str, out: usize, inp: usize, bits: u32, group: usize, convert: impl FnOnce() -> (Vec<u8>, Vec<f32>)) -> Result<LinearWeight> {
+        let kind = crate::weight_cache::EntryKind { bits, group, block: [0, 0], rows: out, cols: inp };
+        let (w, scale) = self.converted(prefix, kind, &[out, inp * bits as usize / 8], &[out, inp / group], convert)?;
+        Ok(LinearWeight::Quant { w, scale, bits, group, cols: inp })
+    }
+
     fn tensor(&self, name: &str, shape: &[usize], dtype: DType) -> Result<Tensor> {
         let mut v = self.ck.get(name)?;
         let numel: usize = shape.iter().product();
@@ -205,8 +497,50 @@ impl Loader<'_> {
         self.be.load_weight(&MappedWeight { view: v }, dtype)
     }
 
-    /// A linear weight `[out, in]`: bf16, or FP8 with a `weight_scale_inv`.
+    /// A linear weight `[out, in]`: bf16 (quantized if `weights` says so),
+    /// or FP8 with a `weight_scale_inv`.
     fn linear(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        if let Some((bits, group)) = self.weights.quant() {
+            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            if v.dtype == StDtype::BF16 && v.shape == [out, inp] && inp % group == 0 {
+                return self.converted_int(prefix, out, inp, bits, group, || quantize_int(v.bytes(), out, inp, bits, group));
+            }
+        }
+        if self.weights == WeightFormat::Fp8 {
+            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            if v.dtype == StDtype::BF16 && v.shape == [out, inp] {
+                let block = [128, 128];
+                let kind = crate::weight_cache::EntryKind { bits: 0, group: 0, block, rows: out, cols: inp };
+                let (w, scale) = self.converted(prefix, kind, &[out, inp], &[out.div_ceil(block[0]), inp.div_ceil(block[1])], || quantize_fp8_blocks(v.bytes(), out, inp, block))?;
+                return Ok(LinearWeight::Fp8Block { w, scale, block });
+            }
+        }
+        self.linear_exact(prefix, out, inp)
+    }
+
+    /// A routed expert's linear: as `linear`, and with `WeightFormat::Q4` the
+    /// checkpoint's FP8 gate and up projections become int4 (8 -> 5 bits a
+    /// weight) unless `keep` (down projections, and the last layers' experts).
+    fn expert_linear(&self, prefix: &str, out: usize, inp: usize, keep: bool) -> Result<LinearWeight> {
+        if let Some((bits, group)) = self.weights.expert_quant().filter(|_| !keep) {
+            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            if v.dtype == StDtype::F8E4M3 {
+                let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{prefix} is FP8 but config.json has no FP8 block size")))?;
+                let sv = self.ck.get(&format!("{prefix}.weight_scale_inv"))?;
+                let sshape = [out.div_ceil(block[0]), inp.div_ceil(block[1])];
+                if v.shape == [out, inp] && sv.dtype == StDtype::F32 && sv.shape == sshape && inp % group == 0 {
+                    return self.converted_int(prefix, out, inp, bits, group, || {
+                        let scale: Vec<f32> = sv.bytes().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                        quantize_int_fp8(v.bytes(), &scale, out, inp, block, bits, group)
+                    });
+                }
+            }
+        }
+        self.linear(prefix, out, inp)
+    }
+
+    /// `linear`, never quantized.
+    fn linear_exact(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
         let wname = format!("{prefix}.weight");
         let sname = format!("{prefix}.weight_scale_inv");
         let v = self.ck.get(&wname)?;
@@ -307,7 +641,8 @@ impl Loader<'_> {
         })
     }
 
-    fn moe(&self, p: &str) -> Result<MoeWeights> {
+    /// `small`: the 4-bit format may convert these experts' gate and up.
+    fn moe(&self, p: &str, small: bool) -> Result<MoeWeights> {
         let c = self.cfg;
         let d = c.hidden_size;
         let mut experts = Vec::with_capacity(c.num_experts);
@@ -318,18 +653,18 @@ impl Loader<'_> {
         for e in experts.len()..c.num_experts {
             let ep = format!("{p}.experts.{e}");
             experts.push(Expert {
-                gate: self.linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d)?,
-                up: self.linear(&format!("{ep}.up_proj"), c.moe_intermediate, d)?,
-                down: self.linear(&format!("{ep}.down_proj"), d, c.moe_intermediate)?,
+                gate: self.expert_linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d, !small)?,
+                up: self.expert_linear(&format!("{ep}.up_proj"), c.moe_intermediate, d, !small)?,
+                down: self.expert_linear(&format!("{ep}.down_proj"), d, c.moe_intermediate, true)?,
             });
         }
         Ok(MoeWeights {
-            router: self.linear(&format!("{p}.gate"), c.num_experts, d)?,
+            router: self.linear_exact(&format!("{p}.gate"), c.num_experts, d)?,
             experts: self.be.prepare_experts(experts)?,
             sh_gate: self.linear(&format!("{p}.shared_expert.gate_proj"), c.shared_intermediate, d)?,
             sh_up: self.linear(&format!("{p}.shared_expert.up_proj"), c.shared_intermediate, d)?,
             sh_down: self.linear(&format!("{p}.shared_expert.down_proj"), d, c.shared_intermediate)?,
-            sh_gate_w: self.linear(&format!("{p}.shared_expert_gate"), 1, d)?,
+            sh_gate_w: self.linear_exact(&format!("{p}.shared_expert_gate"), 1, d)?,
         })
     }
 
@@ -407,10 +742,19 @@ pub struct VerifyCkpt {
 
 #[derive(Default)]
 struct LayerCkpt {
-    /// DeltaNet states after each token but the last.
-    dn: Option<(Tensor, Tensor)>,
+    dn: Option<DnCkpt>,
     /// The n-gram conv state before the step, and the step's conv inputs.
     ple: Option<(Tensor, Tensor)>,
+}
+
+/// How a DeltaNet layer's verify step can be undone.
+enum DnCkpt {
+    /// The backend's `deltanet_ckpt`: conv and recurrent states after each
+    /// token but the last (`Backend::native_deltanet_ckpt`).
+    States(Tensor, Tensor),
+    /// Any backend: the states before the step and the delta rule's inputs
+    /// (conv input, qkv after the conv, g, beta); the kept rows are replayed.
+    Replay { conv_old: Tensor, rec_old: Tensor, conv_in: Tensor, qkv: Tensor, g: Tensor, beta: Tensor },
 }
 
 /// Per-sequence caches.
@@ -488,7 +832,51 @@ impl Model {
         let cfg = Qwen4Config::from_dir(dir)?;
         let ck = Checkpoint::open_dir(dir)?;
         let be: &dyn Backend = backend.as_ref();
-        let l = Loader { ck: &ck, be, cfg: &cfg };
+        // the cache of converted weights (lossy formats only)
+        use crate::weight_cache as wc;
+        let mut cache_note = String::new();
+        let mut cache = None;
+        let mut writer = None;
+        let mut ident = None;
+        if opts.weights != WeightFormat::Bf16 && wc::enabled() {
+            let fname = opts.weights.name();
+            match wc::identity(dir, &ck, fname) {
+                Err(e) => cache_note = format!("weight cache off: {e}"),
+                Ok(id) => {
+                    let t = Instant::now();
+                    match wc::CacheFile::open(dir, fname, &id, &ck) {
+                        Ok(c) => {
+                            cache_note = format!("weight cache: {} entries checked in {:.1} s", c.len(), t.elapsed().as_secs_f64());
+                            cache = Some(c);
+                        }
+                        Err(why) => {
+                            let exists = wc::cache_path(dir, fname).exists();
+                            cache_note = if exists { format!("weight cache ignored ({why}); ") } else { String::new() };
+                            match wc::CacheWriter::create(dir, fname, true) {
+                                Ok(w) => {
+                                    cache_note.push_str("converting and writing a new weight cache");
+                                    writer = Some(w);
+                                }
+                                Err(e) => cache_note.push_str(&format!("converting (can't write a weight cache: {e})")),
+                            }
+                        }
+                    }
+                    ident = Some(id);
+                }
+            }
+        }
+        let l = Loader {
+            ck: &ck,
+            be,
+            cfg: &cfg,
+            weights: opts.weights,
+            cache,
+            missed: std::cell::Cell::new(0),
+            used: std::cell::RefCell::new(Vec::new()),
+            model_dir: dir,
+            writer: std::cell::RefCell::new(writer),
+            writer_err: std::cell::RefCell::new(None),
+        };
         let d = cfg.hidden_size;
         let embed = l.tensor("model.language_model.embed_tokens.weight", &[cfg.vocab_size, d], DType::BF16)?;
         let mut layers = Vec::with_capacity(cfg.num_layers);
@@ -508,7 +896,8 @@ impl Model {
                 attn_hc: l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
                 mixer,
                 mlp_hc: l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
-                moe: l.moe(&format!("{p}.mlp"))?,
+                // the last Q4_FP8_LAYERS layers keep their experts as stored
+                moe: l.moe(&format!("{p}.mlp"), i + Q4_FP8_LAYERS < cfg.num_layers)?,
                 ple,
             });
         }
@@ -522,7 +911,7 @@ impl Model {
                     l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
                     l.attention(&format!("{p}.self_attn"))?,
                     l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
-                    l.moe(&format!("{p}.mlp"))?,
+                    l.moe(&format!("{p}.mlp"), false)?,
                 ));
             }
             Some(MtpWeights {
@@ -572,8 +961,22 @@ impl Model {
             }
         }
         backend.synchronize()?;
+        if let Some(w) = l.writer.borrow_mut().take() {
+            match ident.map(|id| w.finish(id)) {
+                Some(Ok(())) => cache_note = "converted; weight cache written".into(),
+                Some(Err(e)) => cache_note = format!("converted; writing the weight cache failed: {e}"),
+                None => {}
+            }
+        }
+        if let Some(e) = l.writer_err.borrow_mut().take() {
+            cache_note = format!("converted; writing the weight cache failed: {e}");
+        }
+        if l.missed.get() > 0 {
+            cache_note = format!("weight cache lacked {} entries: {cache_note}", l.missed.get());
+        }
+        drop(l);
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
-        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), dump })
+        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note })
     }
 
     /// Debug: with SQUATCHSERVE_DEBUG_FEED_DIR set to a reference dump folder,
@@ -885,12 +1288,20 @@ impl Model {
             let y = match (&layer.mixer, &ls.cache) {
                 (Mixer::DeltaNet(w), LayerCache::Linear { conv, rec }) => {
                     let y = if dumping {
-                        self.deltanet(w, &x, conv, rec, li)?
-                    } else if keep.is_some() && n > 1 {
+                        self.deltanet(w, &x, conv, rec, li)?.0
+                    } else if keep.is_some() && n > 1 && be.native_deltanet_ckpt() {
+                        // the backend records each token's states in the pass
                         let cc = be.empty(conv.dtype, &[(n - 1) * conv.rows(), conv.cols()])?;
                         let rc = be.empty(DType::F32, &[n - 1, rec.numel()])?;
                         let y = be.deltanet_ckpt(&x, &self.deltanet_params(w), conv, rec, &cc, &rc)?;
-                        ck.dn = Some((cc, rc));
+                        ck.dn = Some(DnCkpt::States(cc, rc));
+                        y
+                    } else if keep.is_some() && n > 1 {
+                        // save the states before the pass and the delta rule's
+                        // inputs; `rollback` restores and replays the kept rows
+                        let (conv_old, rec_old) = (self.copy_tensor(conv)?, self.copy_tensor(rec)?);
+                        let (y, (conv_in, qkv, g, beta)) = self.deltanet(w, &x, conv, rec, li)?;
+                        ck.dn = Some(DnCkpt::Replay { conv_old, rec_old, conv_in, qkv, g, beta });
                         y
                     } else {
                         be.deltanet(&x, &self.deltanet_params(w), conv, rec)?
@@ -945,10 +1356,24 @@ impl Model {
         }
         let be = self.backend.as_ref();
         for (ls, lc) in st.layers.iter_mut().zip(&ck.layers) {
-            if let (LayerCache::Linear { conv, rec }, Some((cc, rc))) = (&ls.cache, &lc.dn) {
-                let hist = conv.rows();
-                be.copy_rows(conv, 0, cc, (kept - 1) * hist, hist)?;
-                be.copy_rows(&rec.view(&[1, rec.numel()]), 0, rc, kept - 1, 1)?;
+            match (&ls.cache, &lc.dn) {
+                (LayerCache::Linear { conv, rec }, Some(DnCkpt::States(cc, rc))) => {
+                    let hist = conv.rows();
+                    be.copy_rows(conv, 0, cc, (kept - 1) * hist, hist)?;
+                    be.copy_rows(&rec.view(&[1, rec.numel()]), 0, rc, kept - 1, 1)?;
+                }
+                (LayerCache::Linear { conv, rec }, Some(DnCkpt::Replay { conv_old, rec_old, conv_in, qkv, g, beta })) => {
+                    let c = &self.cfg;
+                    self.restore_conv(conv, conv_old, conv_in, kept)?;
+                    be.copy_rows(rec, 0, rec_old, 0, rec.rows())?;
+                    // replay the kept tokens through the delta rule (output not needed)
+                    let q = self.rows_of(qkv, 0, kept)?;
+                    let gg = self.rows_of(g, 0, kept)?;
+                    let bb = self.rows_of(beta, 0, kept)?;
+                    be.delta_rule(&q, &gg, &bb, rec, c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim)?;
+                }
+                (LayerCache::Linear { .. }, None) => return Err(Error::backend("rollback: a DeltaNet layer has no checkpoint")),
+                _ => {}
             }
             if let (Some(state), Some((old, gvn))) = (&ls.ple_conv, &lc.ple) {
                 // the conv state is the last `hist` inputs: old state, then
@@ -975,6 +1400,18 @@ impl Model {
         let (x, _) = self.hc_read(&self.final_hc, &hs)?;
         let logits = be.linear(&x, &self.lm_head)?;
         Ok((be.argmax_rows(&logits)?, hs))
+    }
+
+    /// `forward` returning the logits after every new token, row by row
+    /// (`[n · vocab]`, float32 copies of the bf16 logits): for scoring a
+    /// text (`quality`) and for checking sampled drafts.
+    pub fn forward_all_logits(&self, st: &mut SeqState, ids: &[u32]) -> Result<Vec<f32>> {
+        self.check_ids(ids)?;
+        let be = self.backend.as_ref();
+        let mut tm = Timings::default();
+        let hs = self.run_layers(st, ids, None, &mut tm, false)?;
+        let (x, _) = self.hc_read(&self.final_hc, &hs)?;
+        be.to_host_f32(&be.linear(&x, &self.lm_head)?)
     }
 
     fn check_ids(&self, ids: &[u32]) -> Result<()> {
@@ -1060,6 +1497,79 @@ impl Model {
             None => be.argmax_rows(&be.linear(&x, &self.lm_head)?)?,
         };
         Ok((ids, hs))
+    }
+
+    fn copy_tensor(&self, t: &Tensor) -> Result<Tensor> {
+        self.rows_of(t, 0, t.rows())
+    }
+
+    /// Rows `start .. start+count` of `t` as a new tensor.
+    fn rows_of(&self, t: &Tensor, start: usize, count: usize) -> Result<Tensor> {
+        let be = self.backend.as_ref();
+        // a whole copy keeps the shape (3-D states); a slice is [count, cols]
+        let shape = if start == 0 && count == t.rows() { t.shape.clone() } else { vec![count, t.cols()] };
+        let out = be.zeros(t.dtype, &shape)?;
+        if count > 0 {
+            be.copy_rows(&out, 0, t, start, count)?;
+        }
+        Ok(out)
+    }
+
+    /// The state of a causal convolution after `keep` more inputs: the last
+    /// `hist` rows of (state before, inputs[0..keep]), written into `live`.
+    fn restore_conv(&self, live: &Tensor, old: &Tensor, inputs: &Tensor, keep: usize) -> Result<()> {
+        let be = self.backend.as_ref();
+        let hist = old.rows();
+        if hist == 0 {
+            return Ok(());
+        }
+        let fresh = be.zeros(old.dtype, &old.shape)?;
+        if keep >= hist {
+            be.copy_rows(&fresh, 0, inputs, keep - hist, hist)?;
+        } else {
+            be.copy_rows(&fresh, 0, old, keep, hist - keep)?;
+            if keep > 0 {
+                be.copy_rows(&fresh, hist - keep, inputs, 0, keep)?;
+            }
+        }
+        be.copy_rows(live, 0, &fresh, 0, hist)
+    }
+
+    /// Every part of a sequence's state that later tokens can read, copied
+    /// to the host as (name, f32 bit patterns): per layer the DeltaNet
+    /// convolution and recurrent states, the n-gram convolution across the
+    /// hyper-connection streams, and the attention caches' rows for the
+    /// tokens so far (keys, values, indexer keys; compressed indexer keys of
+    /// finished groups only: a later group is rewritten once it finishes).
+    /// For tests (see `crate::rollback`).
+    pub fn state_dump(&self, st: &SeqState) -> Result<Vec<(String, Vec<u32>)>> {
+        let be = self.backend.as_ref();
+        let pos = st.pos();
+        let gs = self.cfg.indexer_group;
+        let host = |t: &Tensor, rows: Option<usize>| -> Result<Vec<u32>> {
+            let v = be.to_host_f32(t)?;
+            let keep = rows.map_or(v.len(), |r| r * t.cols());
+            Ok(v[..keep].iter().map(|x| x.to_bits()).collect())
+        };
+        let mut out = vec![("tokens".to_string(), st.tokens.clone())];
+        for (i, ls) in st.layers.iter().enumerate() {
+            match &ls.cache {
+                LayerCache::Linear { conv, rec } => {
+                    out.push((format!("layer {i} deltanet conv"), host(conv, None)?));
+                    out.push((format!("layer {i} deltanet state"), host(rec, None)?));
+                }
+                LayerCache::Attn { k, v, idx_raw, idx_comp } => {
+                    out.push((format!("layer {i} attention keys"), host(k, Some(pos))?));
+                    out.push((format!("layer {i} attention values"), host(v, Some(pos))?));
+                    out.push((format!("layer {i} indexer keys"), host(idx_raw, Some(pos))?));
+                    out.push((format!("layer {i} indexer group keys"), host(idx_comp, Some(pos / gs))?));
+                }
+            }
+            if let Some(pc) = &ls.ple_conv {
+                out.push((format!("layer {i} hyper-stream n-gram conv"), host(pc, None)?));
+            }
+        }
+        Ok(out)
     }
 
     /// Debug helper: run one layer's MoE on a given input; returns
@@ -1151,20 +1661,23 @@ impl Model {
         }
     }
 
-    fn deltanet(&self, w: &DeltaNetWeights, x: &Tensor, conv_state: &Tensor, rec: &Tensor, li: usize) -> Result<Tensor> {
+    /// Returns the output and (conv input, delta-rule qkv, g, beta) for
+    /// `rollback` on backends without `deltanet_ckpt`.
+    #[allow(clippy::type_complexity)]
+    fn deltanet(&self, w: &DeltaNetWeights, x: &Tensor, conv_state: &Tensor, rec: &Tensor, li: usize) -> Result<(Tensor, (Tensor, Tensor, Tensor, Tensor))> {
         let be = self.backend.as_ref();
         let c = &self.cfg;
-        let qkv = be.linear(x, &w.in_qkv)?;
-        self.dump(&format!("layer{li}.dn.qkv"), &qkv);
+        let qkv_in = be.linear(x, &w.in_qkv)?;
+        self.dump(&format!("layer{li}.dn.qkv"), &qkv_in);
         let z = be.linear(x, &w.in_z)?;
         let b = be.linear(x, &w.in_b)?;
         let a = be.linear(x, &w.in_a)?;
-        let qkv = be.conv1d_causal(&qkv, &w.conv, conv_state, 1, true)?;
+        let qkv = be.conv1d_causal(&qkv_in, &w.conv, conv_state, 1, true)?;
         let (g, beta) = be.deltanet_gates(&a, &b, &w.a_log, &w.dt_bias)?;
         let o = be.delta_rule(&qkv, &g, &beta, rec, c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim)?;
         let o = be.gated_rms_norm(&o, &z, &w.norm, c.lin_v_dim, c.rms_norm_eps)?;
         self.dump(&format!("layer{li}.dn.normed"), &o);
-        be.linear(&o, &w.out)
+        Ok((be.linear(&o, &w.out)?, (qkv_in, qkv, g, beta)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1234,13 +1747,17 @@ impl Model {
         let c = &self.cfg;
         let n = x.rows();
         let t = Instant::now();
-        let logits = be.to_host_f32(&be.linear(x, &w.router)?)?;
-        let routes = route(&logits, n, c.num_experts, c.experts_per_token, c.norm_topk_prob);
+        let logits = be.linear(x, &w.router)?;
         if timed {
+            be.synchronize()?;
             tm.moe_router += t.elapsed().as_secs_f64();
         }
+        // routing (host or device, see Backend::moe_routed) and the experts
         let t = Instant::now();
-        let routed = be.moe_experts(x, &routes, &w.experts)?;
+        if logits.rows() != n || logits.cols() != c.num_experts {
+            return Err(Error::backend("router output has the wrong shape"));
+        }
+        let routed = be.moe_routed(x, &logits, &w.experts, c.experts_per_token, c.norm_topk_prob)?;
         self.dump(&format!("layer{li}.moe.routed"), &routed);
         if timed {
             be.synchronize()?;
@@ -1260,6 +1777,7 @@ impl Model {
         Ok(y)
     }
 
+    /// Returns the n-gram addition and the convolution's input (for `rollback`).
     fn ple_forward(&self, w: &PleWeights, hs: &Tensor, conv_state: &Tensor, history: &[u32], ids: &[u32]) -> Result<(Tensor, Tensor)> {
         let be = self.backend.as_ref();
         let c = &self.cfg;
@@ -1279,3 +1797,46 @@ impl Model {
 
 /// MoE routing on the host (moved to `fused`; kept here for existing callers).
 pub use crate::fused::route;
+
+#[cfg(test)]
+mod quant_tests {
+    use super::*;
+    use crate::backend::LinearWeight;
+    use crate::numerics::{bf16_to_f32, f32_to_bf16_bits};
+
+    #[test]
+    fn quantize_int_round_trips_within_half_a_step() {
+        let (m, k) = (5usize, 256usize);
+        let vals: Vec<f32> = (0..m * k).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 300.0 * if i % 64 == 0 { 9.0 } else { 1.0 }).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect();
+        for (bits, group) in [(8u32, 128usize), (4, 32)] {
+            let (q, sc) = quantize_int(&bytes, m, k, bits, group);
+            assert_eq!(q.len(), m * k * bits as usize / 8);
+            assert_eq!(sc.len(), m * k / group);
+            for r in 0..m {
+                for g in 0..k / group {
+                    let s = sc[r * (k / group) + g];
+                    // x²-weighted squared error, and the same with plain rounding (scale amax / qmax)
+                    let ws: Vec<f32> = (g * group..(g + 1) * group).map(|c| bf16_to_f32(f32_to_bf16_bits(vals[r * k + c]))).collect();
+                    let qmax = if bits == 8 { 127.0f32 } else { 7.0 };
+                    let plain = ws.iter().map(|w| w.abs()).fold(0f32, f32::max) / qmax;
+                    let (mut err, mut err_plain) = (0f64, 0f64);
+                    for (j, &w) in ws.iter().enumerate() {
+                        let qv = LinearWeight::quant_value(&q, bits, k, r, g * group + j);
+                        if bits == 8 {
+                            assert!(qv.abs() <= 127, "q {qv} out of range");
+                            assert!((qv as f32 * s - w).abs() <= s * 0.5 + 1e-6, "bits 8 r {r}: {} vs {w}", qv as f32 * s);
+                        } else {
+                            assert!((-8..=7).contains(&qv), "q {qv} out of range");
+                        }
+                        let wt = (w as f64) * (w as f64);
+                        err += wt * ((qv as f32 * s - w) as f64).powi(2);
+                        err_plain += wt * ((((w / plain).round().clamp(-qmax, qmax)) * plain - w) as f64).powi(2);
+                    }
+                    assert!(err <= err_plain * (1.0 + 1e-6) + 1e-12, "bits {bits} r {r} g {g}: error {err} > plain rounding's {err_plain}");
+                }
+            }
+        }
+    }
+}
+

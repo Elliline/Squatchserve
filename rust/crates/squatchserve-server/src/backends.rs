@@ -45,7 +45,11 @@ fn make(name: &str) -> Result<Arc<dyn Backend>, String> {
     }
 }
 
-/// Create the backend the setting asks for.
+/// Create the backend the setting asks for. "auto" tries the GPU backends
+/// in the order of `compiled()`: CUDA, then ROCm before Vulkan, measured on
+/// Halo (bf16 weights, one MTP draft): both write at the same speed (35-36
+/// tokens/s after a short prompt) and ROCm reads prompts faster (2,048
+/// tokens in 2.8 s against 3.1 s, 8,192 in 12.9 s against 15.6 s).
 pub fn create(setting: &str) -> Result<Arc<dyn Backend>, String> {
     if setting != "auto" {
         return make(setting);
