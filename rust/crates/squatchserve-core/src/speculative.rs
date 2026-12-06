@@ -38,7 +38,10 @@ pub fn check(p: &Dist, q: &Dist, x: u32, u: f64, u2: f64) -> Check {
 /// up to rounding, so a rejection could only come from rounding), draw from
 /// `p` instead.
 pub fn residual(p: &Dist, q: &Dist, u: f64) -> u32 {
-    let r: Vec<f64> = p.ids.iter().zip(&p.probs).map(|(&id, &pp)| (pp / p.mass - q.prob(id)).max(0.0)).collect();
+    // q's probabilities by id: one pass over each list (a search per id
+    // would cost |p|·|q|, the vocabulary squared for wide distributions)
+    let qp: std::collections::HashMap<u32, f64> = q.ids.iter().zip(&q.probs).map(|(&id, &qq)| (id, qq / q.mass)).collect();
+    let r: Vec<f64> = p.ids.iter().zip(&p.probs).map(|(&id, &pp)| (pp / p.mass - qp.get(&id).copied().unwrap_or(0.0)).max(0.0)).collect();
     let total: f64 = r.iter().sum();
     if !(total > 0.0) {
         return p.draw(u);

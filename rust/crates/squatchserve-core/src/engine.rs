@@ -36,7 +36,11 @@ pub struct Engine {
     pub mtp_drafts: usize,
     /// Drafts per step for every other request (temperature, top-p/k, min-p,
     /// penalties; 0: off). Checked by speculative sampling, so the output
-    /// has exactly the plain sampling distribution.
+    /// has exactly the plain sampling distribution. Only for requests with
+    /// top_k 1-1023 (others are decoded plainly). A seeded request is
+    /// reproducible for a given setting, but drafting uses the random
+    /// numbers differently, so the same seed gives a different (equally
+    /// likely) reply with drafting on than off.
     pub mtp_drafts_sampled: usize,
     stop_ids: Vec<u32>,
 }
@@ -413,10 +417,15 @@ impl Engine {
         let pure_greedy = params.temperature == 0.0 && params.repetition_penalty == 1.0 && params.presence_penalty == 0.0 && params.frequency_penalty == 0.0;
         // (checking drafts writes up to drafts + 1 positions past the last token)
         // other requests can too, checked by speculative sampling
+        // (sampled: only with a bounded candidate set, top_k 1-1023: each
+        // drafting step builds 2k+1 distributions on the host, and a
+        // vocabulary-wide one costs a full sort each)
+        let bounded = params.temperature == 0.0 || (params.top_k > 0 && params.top_k < 1024);
         let drafts = match self.model.mtp.is_some() {
             false => 0,
             true if pure_greedy => self.mtp_drafts,
-            true => self.mtp_drafts_sampled,
+            true if bounded => self.mtp_drafts_sampled,
+            true => 0,
         };
         let headroom = if drafts > 0 { drafts + 1 } else { 0 };
         let mut st = self.model.new_state(ids.len() + req.max_tokens.min(4096) + headroom)?;

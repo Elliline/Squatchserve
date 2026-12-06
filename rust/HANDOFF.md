@@ -166,11 +166,16 @@ suite passes on FP8. Serve the 4-bit model with drafting:
 target/release/squatchserve --backend metal --mtp-drafts 1 --mtp-dir ~/models/Qwen4-35B-A3B-FP8 --models-dir ~/models --load <model name>
 ```
 
-**Speeds** (M5 Max, 4-bit Unsloth MLX, greedy): writing 58–64 tok/s plain,
-71–83 tok/s with 1 MTP draft; prompts 870 tok/s at 2,048 tokens, 720 at
-8,192. FP8: 52 tok/s plain, 58 with 1 draft. Full numbers are in the
-night's report (`~/reports/studio-metal-night1.md` on the Studio, not in
-the repo).
+**Speeds** (M5 Max, 4-bit Unsloth MLX), after night 2 (branch
+`studio-metal-speed`): writing about 90 tok/s plain after a short prompt
+(night 1: 64), 77 after 2,048 or 8,192 tokens (night 1: 58); drafting
+helps on code (sampled 92–94 vs 87–88 plain, greedy 93–96 vs 90) and
+repetitive text, but costs on chat (checking 2 rows still costs ~1.8× one
+row), so both `--mtp-drafts` and `--mtp-sampled-drafts` default to 0;
+use 1 for code-heavy work. Prompts: 2,048 tokens in 2.5 s, 8,192 in
+11.6 s (unchanged). FP8: 55 tok/s plain. Full numbers:
+`~/reports/studio-metal-night1.md` and `studio-metal-night2.md` on the
+Studio (not in the repo).
 
 ### Reusable by the other layers
 
@@ -226,6 +231,40 @@ the repo).
   independently** for small row counts (checked: 1, 2, 3 drafts, FP8 and
   4-bit, short and 2,048-token prompts). Best: 1 draft on chat (2 is close;
   3 loses); more drafts only pay on repetitive text.
+- **Speculative sampling (night 2), shared core, no hardware code** —
+  CUDA/ROCm/Vulkan get it for free once their greedy MTP drafting works:
+  - `core/src/speculative.rs`: `check` (accept draft x with probability
+    min(1, p(x)/q(x)), else draw from max(0, p − q)) and `residual`.
+  - `core/src/sampling.rs`: `Sampler::dist(logits, extra)` is the exact
+    distribution `sample()` draws from (penalties counting `extra`
+    not-yet-observed tokens, temperature, top-k, min-p, top-p); `sample()`
+    is `dist` + `draw` with unchanged arithmetic and random-number use.
+    `top_k_finite` is a one-pass top-k (same set and order as a sort).
+  - `core/src/engine.rs`: `prefill_mtp_with`, `mtp_step_sampled`; the
+    rollback (DeltaNet conv/state restore and replay) is shared with the
+    greedy step. `Engine::mtp_drafts_sampled` (server
+    `--mtp-sampled-drafts 0-3`), only for requests with top_k 1–1023.
+  - Seeded requests are reproducible per setting, but the same seed gives
+    a different (equally likely) reply with drafting on than off.
+  - Test to copy: `metal/tests/reference.rs::mtp_sampled_drafting_matches_plain_sampling`
+    (600 fixed-seed replies per mode, chi-square per position, plus a
+    power check that it tells temperature 1.0 from 0.8; about 12 minutes).
+    Its `chi2_tail` / `same_distribution` helpers are backend-free.
+- **Night-2 Metal lessons** that carry over to any GPU:
+  - Measure the real bandwidth first (`metal/tools/bandwidth.swift`: 586
+    GB/s read, 504 copy here) and the GPU time per part (`bench
+    breakdown`, `Backend::take_gpu_time`).
+  - A concurrent encoder with barriers only on real read/write overlap
+    (write sets parsed from the kernel source; staging copies of host data
+    count as reads — missing that was a real race on long prompts).
+    `concurrent_dispatch_matches_serial` is the test.
+  - Fewer dependent steps did **not** help once the GPU was busy: fusing
+    the shared expert into the expert kernel cut 121 steps per token and
+    gained nothing (patch kept in the night-2 logs, not merged).
+  - For the MTP identity, a multi-row kernel must add up each row exactly
+    as the one-row kernel does; using a different (older, faster for 2–4
+    rows) kernel for checking would break it. Make variants of the same
+    arithmetic instead (`gemv_aff*_{1,2,4,8}`).
 - **CUDA**: the `LoadOptions` literals and the new `LinearWeight::Affine`
   arm in the CUDA crate were edited without a CUDA machine (it can't be
   compiled on the Mac). Build it on Sparky before merging.
@@ -252,5 +291,6 @@ the output:
 - Loading a second model unloads the first (`max_loaded = 1`), because two
   copies of a 35B model don't fit on one of our boxes.
 - The MTP head is loaded (about 1.5 GB; `--no-mtp` skips it) and used for
-  drafting only with `--mtp-drafts N`, only for greedy requests (sampling
-  with drafts needs the rejection-sampling rule; not written).
+  drafting only with `--mtp-drafts N` (greedy) or `--mtp-sampled-drafts N`
+  (sampled, speculative sampling; top_k 1–1023 only). On Metal, checking
+  drafts still costs too much for chat replies to gain.

@@ -19,8 +19,13 @@ through the same kernels.
   the mappings are handed to Metal as buffers (`newBufferWithBytesNoCopy`):
   loading takes about a second and the process stays at 3–5 GB. The
   20 GB n-gram table stays memory-mapped and is read 16 rows per token.
-- **One command buffer, one serial encoder**, untracked hazards with
-  explicit barriers. Small integers go in buffer 20 (at most 16), floats in
+- **One command buffer, one concurrent encoder**: dispatches may overlap;
+  a memory barrier goes in only when a dispatch reads or writes a range an
+  earlier one (since the last barrier) wrote, or writes one it read. Which
+  buffers each kernel writes is parsed from `kernels.metal` at start-up
+  (the backend refuses to start if a kernel has none, or a comment in its
+  parameter list); staging copies of host data count as reads.
+  `SQUATCHSERVE_METAL_SERIAL=1` uses one serial encoder instead. Small integers go in buffer 20 (at most 16), floats in
   buffer 21 (at most 4); `dispatch` checks both before it encodes anything.
 - **Weights it reads directly**: bf16, FP8 (block-scaled, the official
   checkpoint) and MLX affine 2- to 8-bit except 7 (scales + biases per
@@ -38,7 +43,9 @@ through the same kernels.
 
 | Path | Kernel | Notes |
 |---|---|---|
-| decoding, linear layers | `gemv_*` | 8 rows per simdgroup, 8-wide weight reads, 4× unrolled, optional fused elementwise ops (`Backend::linear_unary`) |
+| decoding, MLX 4/8-bit linear layers | `gemv_aff{4,8}_{1,2,4,8}` | 4 output rows per simdgroup, inputs split across up to 16 simdgroups, two blocks in flight; one variant per input-row count (1, 2, 4, 8) with the same per-row arithmetic, so rows are bit-identical whatever the batch |
+| decoding, other linear layers | `gemv_*` | 8 rows per simdgroup, 8-wide weight reads, 4× unrolled, optional fused elementwise ops (`Backend::linear_unary`) |
+| MoE, decoding, MLX experts | `moe_gate_up_aff{4,8}`, `moe_down_comb{4,5,6,8}` | gate and up share each input load; down with the weighted combine fused in (routes added in slot order) |
 | prompts, linear layers | `gemm_tile` | bf16 8×8 simdgroup products, double-buffered tiles, float32 sums |
 | MoE, decoding | `moe_route`, `moe_gate_up`, `moe_down` | routing on the GPU (no host round trip); `exp_exact` (float-float, one rounding) instead of Metal's exp; tests compare it bit for bit with routing on the host |
 | MoE, prompts | `moe_gemm` | experts grouped: each expert's tokens in one tile job |
@@ -77,7 +84,9 @@ cargo run --release -p squatchserve-metal --example quantcheck -- ~/models/Qwen4
 ```
 bench <model dir> speed [prompt tokens] [tokens] [drafts]   # TTFT, prompt reading, writing speed
 bench <model dir> chat "<message>" [tokens]                 # one greedy reply (SQUATCHSERVE_MTP_DRAFTS=n to draft)
-bench <model dir> breakdown [prompt tokens]                 # time per part of the model
+bench <model dir> breakdown [prompt tokens]                 # GPU time per part of the model
+bench <model dir> trace                                     # one token's dispatches, by barrier-separated step
+bench <model dir> gen <chat|code> <temp> <top_p> <drafts> [tokens] [seeds]   # sampled replies via Engine::generate
 SQUATCHSERVE_METAL_PROFILE=1 bench <model dir> profile [n]  # GPU time per kernel
 ```
 
@@ -98,8 +107,13 @@ attention kernel (tests flip `MetalBackend::attn_simple` instead);
   `gemm_tile` and `moe_gemm` take 65% of it (not yet measured against the
   GPU's peak), and `delta_rule` is sequential over tokens (a chunked
   version is the next step).
-- Writing is bound by reading the 4-bit weights (`gemv_affine` is ~57% of
-  GPU time per token).
+- Writing takes about 10.4 ms of GPU time per token against a 5.3 ms
+  floor at the measured 586 GB/s: most matrices are small (1–8 MB), so
+  each costs latency more than bandwidth. Per part: hyper-connections
+  2.3 ms, DeltaNet 2.9, experts 2.4, attention 1.2, head 0.9, shared
+  expert 0.7.
+- Checking MTP drafts: a pass over 2 rows costs about 1.8× one row, so
+  drafting gains on code and repetitive text but not on chat replies.
 - MTP output is identical to plain greedy decoding only because every
   kernel treats rows independently when checking up to 4 tokens (3
   drafts; the server's limit): the matrix-vector kernels take up to 32

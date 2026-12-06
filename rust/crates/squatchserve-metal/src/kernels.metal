@@ -425,7 +425,8 @@ kernel void gemv_affine(device ushort* y [[buffer(0)]], device const ushort* x [
     gemv_row(wl, xs, k, nn, k, ys, m, row, lane, I[10], I + 11, F);
 }
 
-// Decoding with MLX affine 4- or 8-bit weights (up to 8 input rows).
+// Decoding with MLX affine 4- or 8-bit weights (NT = 1, 2, 4 or 8 input rows
+// per threadgroup; grid.y covers the rest, up to GEMV_MAX_ROWS).
 // Each simdgroup takes 4 output rows at once, so every input value it loads
 // serves 4 rows, and the 4 rows' weight words are in flight together. SK
 // simdgroups split the inputs (blocks of 256: simdgroup s takes blocks s,

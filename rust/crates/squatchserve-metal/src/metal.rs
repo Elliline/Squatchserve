@@ -746,7 +746,19 @@ impl MetalBackend {
                     while sk < 16 && groups * sk * 32 < 40960 && sk * 2 <= k / 256 {
                         sk *= 2;
                     }
-                    let g = self.gemv_rows.max(1).min(16 / sk).min(groups);
+                    // threads per threadgroup within every variant's limit
+                    // (the smallest, so the split `sk` is the same whatever
+                    // the row count: rows stay bit-identical)
+                    let lim = ["gemv_aff4_1", "gemv_aff4_2", "gemv_aff4_4", "gemv_aff4_8", "gemv_aff8_1", "gemv_aff8_2", "gemv_aff8_4", "gemv_aff8_8"]
+                        .iter()
+                        .filter_map(|nm| self.pipes.get(nm).map(|p| p.1 / 32))
+                        .min()
+                        .unwrap_or(1)
+                        .max(1);
+                    while sk > lim {
+                        sk /= 2;
+                    }
+                    let g = self.gemv_rows.max(1).min(16 / sk).min(lim / sk).min(groups).max(1);
                     let tgs = groups.div_ceil(g);
                     // rows per threadgroup: the smallest variant that fits (a
                     // wider one keeps registers for rows it doesn't have);
@@ -821,6 +833,12 @@ fn kernel_writes(src: &str) -> HashMap<String, u32> {
             }
             if let Some(close) = close {
                 let params = &tail[open + 1..close];
+                // a comment could hide or fake a parameter: refuse (no mask,
+                // so the backend won't start) rather than guess
+                if params.contains("//") || params.contains("/*") {
+                    rest = &after[name_end..];
+                    continue;
+                }
                 let mut mask = 0u32;
                 let mut has_attr = false;
                 for prm in params.split(',') {
@@ -829,9 +847,11 @@ fn kernel_writes(src: &str) -> HashMap<String, u32> {
                         has_attr = true;
                         let num: String = prm[b + 9..].chars().take_while(|c| c.is_ascii_digit()).collect();
                         if let Ok(i) = num.parse::<u32>() {
-                            let is_device = prm.starts_with("device ");
-                            let is_const = prm[..b].contains("const");
-                            if is_device && !is_const && i < 32 {
+                            // read-only only when plainly `device const` /
+                            // `const device` / `constant`; anything else
+                            // counts as written (a needless barrier at worst)
+                            let ro = prm.starts_with("device const ") || prm.starts_with("const device ") || prm.starts_with("constant ");
+                            if !ro && i < 32 {
                                 mask |= 1 << i;
                             }
                         }
