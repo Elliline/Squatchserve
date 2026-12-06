@@ -35,6 +35,15 @@ const POOL_LIMIT: u64 = 6 << 30;
 /// Submit a batch once it holds this many dispatches (keeps the GPU busy
 /// during long prompts without waiting).
 const BATCH_DISPATCHES: usize = 384;
+/// ... or after EARLY_DISPATCHES once the batch holds EARLY_GROUPS
+/// workgroups (big work: reading a prompt). Long batches of big dispatches
+/// ran slower than short ones (RADV, Strix Halo): reading 2,048 tokens took
+/// 2.41 s with batches of 384 and 1.78 s like this (time to first token
+/// 0.48 -> 0.31 s). Writing (small dispatches) keeps long batches: short
+/// batches all the time cost ~4% of writing speed in submits. Measured:
+/// 1,000-16,000 groups give the same prompt time; 64,000 is slower.
+const EARLY_DISPATCHES: usize = 4;
+const EARLY_GROUPS: u64 = 4096;
 
 /// Everything owned by the Vulkan device. Kept alive by every buffer (through
 /// its chunk), so the device outlives the last tensor.
@@ -196,6 +205,8 @@ struct Stream {
     pool: vk::CommandPool,
     cur: Option<vk::CommandBuffer>,
     dispatches: usize,
+    /// workgroups recorded in the current batch
+    groups: u64,
     in_flight: Vec<Batch>,
     spare: Vec<Batch>,
     /// Staging arena: host-visible chunks bump-allocated, reset after a full wait.
@@ -459,6 +470,7 @@ impl Gpu {
                     pool: cpool,
                     cur: None,
                     dispatches: 0,
+                    groups: 0,
                     in_flight: Vec::new(),
                     spare: Vec::new(),
                     stage: Vec::new(),
@@ -610,6 +622,7 @@ impl Gpu {
         }
         s.in_flight.push(b);
         s.dispatches = 0;
+        s.groups = 0;
         Ok(())
     }
 
@@ -747,7 +760,8 @@ impl Gpu {
         }
         s.launches += 1;
         s.dispatches += 1;
-        if s.dispatches >= BATCH_DISPATCHES {
+        s.groups += groups.0 as u64 * groups.1 as u64 * groups.2 as u64;
+        if s.dispatches >= BATCH_DISPATCHES || (s.dispatches >= EARLY_DISPATCHES && s.groups >= EARLY_GROUPS) {
             self.submit(&mut s)?;
         }
         Ok(())
