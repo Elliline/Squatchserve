@@ -1,5 +1,5 @@
 {
- "_comment": "Quality baselines of the lossy weight formats (squatchserve_core::quality), per backend, measured on Halo on 2026-12-06 against each backend's own exact model. 'llama-q4_k_m' is llama.cpp's Qwen4-35B-A3B-UD-Q4_K_M (Vulkan build, llama-perplexity -c 1024 --kl-divergence-base), scored against the same exact model. A format that scores worse than its line here fails the backend's quality test. Each text records the SHA-256 prefix of the tokens it was scored on (llama.cpp's, from SQUATCHSERVE_QUALITY_LLAMA); scores on other tokens are not compared.",
+ "_comment": "Quality baselines of the lossy weight formats (squatchserve_core::quality), per backend, measured on Halo on 2026-12-06 (rocm, vulkan) and Sparky on 2026-12-06 (cuda, merge-dec6) against each backend's own exact model. 'llama-q4_k_m' is llama.cpp's Qwen4-35B-A3B-UD-Q4_K_M (Vulkan build, llama-perplexity -c 1024 --kl-divergence-base), scored against the same exact model. A format that scores worse than its line here fails the backend's quality test. Each text records the SHA-256 prefix of the tokens it was scored on (llama.cpp's, from SQUATCHSERVE_QUALITY_LLAMA); scores on other tokens are not compared.",
  "rocm": {
   "bf16": {
    "texts": {
@@ -196,6 +196,48 @@
      "ppl": 1.6085980091427423,
      "kl": 0.01604741907754786,
      "top1": 0.9673842139595564,
+     "scored": 1533,
+     "tokens": "3f8aed8e4a6e3260"
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  }
+ },
+ "cuda": {
+  "bf16": {
+   "texts": {
+    "prose": {
+     "ppl": 4.779801607634923,
+     "kl": 0.0,
+     "top1": 1.0,
+     "scored": 1022,
+     "tokens": "828023311739ed10"
+    },
+    "code": {
+     "ppl": 1.608306760997382,
+     "kl": 0.0,
+     "top1": 1.0,
+     "scored": 1533,
+     "tokens": "3f8aed8e4a6e3260"
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  },
+  "fp8": {
+   "texts": {
+    "prose": {
+     "ppl": 4.6782528336358835,
+     "kl": 0.04274894494601245,
+     "top1": 0.9158512720156555,
+     "scored": 1022,
+     "tokens": "828023311739ed10"
+    },
+    "code": {
+     "ppl": 1.6129960324188928,
+     "kl": 0.013813659610630313,
+     "top1": 0.9686888454011742,
      "scored": 1533,
      "tokens": "3f8aed8e4a6e3260"
     }

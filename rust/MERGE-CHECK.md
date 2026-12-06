@@ -145,7 +145,14 @@ Expected, per backend:
 - `mtp_rollback_restores_state`: 18/18 cases exact. **This now runs
   through the merged `forward_verify` + `rollback` (DnCkpt::Replay)
   instead of Halo's own Generator**, so it is the key check of the merged
-  rollback on Halo.
+  rollback on Halo. Watch for: the replay rebuilds the delta rule's
+  inputs with the composed ops (`linear`, `deltanet_gates`,
+  `conv1d_causal`, `delta_rule`), while plain decoding may use the
+  backend's own fused `deltanet`. Where the two round differently, a
+  rollback is off in the last bit. On CUDA (test-only replay, Sparky
+  2026-12-06) exactly this showed up in 3 of 36 cases: one head of layer 38
+  after a 4-row verify. With `invariant_rows() = 2` Halo verifies at most 2
+  rows; if step 5 raises it, rerun this test.
 - `mtp_drafting_matches_plain_greedy`: "same as plain for 96 of 96
   tokens" for 1 draft on both prompts, and at least one rejected draft.
 - `quality_against_baselines`: no "worse than the baseline" lines; KL and
@@ -302,7 +309,12 @@ Expected:
   tokens" for 1, 2 and 3 drafts on the short and the 3,500-token prompt,
   on FP8 and on the 4-bit files. **This is the main check of the merged
   drafting on Metal** (it now goes through `MtpDecoder` and
-  `Model::rollback`'s replay instead of the Studio's own code).
+  `Model::rollback`'s replay instead of the Studio's own code). The replay
+  rebuilds the delta rule's inputs with the composed ops; if Metal's fused
+  `deltanet` rounds differently, 2-3 drafts would show "differs" here (on
+  CUDA the forced replay was off by one head in 3 of 36 cases at 4 rows).
+  If so, set Metal's `invariant_rows()` to the largest count that passes
+  and report it.
 - `concurrent_dispatch_matches_serial`: passes.
 - `mtp_sampled_drafting_matches_plain_sampling`: about 12 minutes; power
   check p well below 0.001; every p-value above the limit (0.001/36).
