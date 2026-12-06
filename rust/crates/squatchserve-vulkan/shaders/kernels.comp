@@ -515,6 +515,123 @@ float rbw(float x) {
     return uintBitsToFloat((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
 }
 
+
+#if defined(KERNEL_gemm_t128) || defined(KERNEL_gemm_t64)
+// Faster tiled product for prompts (same contract and arguments as `gemm`, plus
+// k % 16 == 0): a 128 (m) x BN (rows) tile per workgroup, k steps of 16, each
+// thread 8 m x RPT rows. 16-byte (bf16) / 8-byte (FP8) loads, prefetched into
+// registers while the previous step computes. bf16 x bf16 products are exact in
+// float32, so fma changes nothing but the (free) order of the sum.
+#ifdef KERNEL_gemm_t128
+#define BN 128u
+#define RPT 8
+#else
+#define BN 64u
+#define RPT 4
+#endif
+#define BM 128u
+#define BK 16u
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer V2 { uvec2 v[]; };
+layout(local_size_x = 256) in;
+shared float xs[BK][BN];
+shared float ws[BK][BM];
+shared uint xrow_s[BN], yrow_s[BN];
+void main() {
+    uint n = AU(4), mm = AU(5), k = AU(6), b0 = AU(7), b1 = AU(8);
+    bool fp8 = AU(12) != 0u;
+    uint64_t tiles = A(9), xrows = A(10), yrows = A(11);
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.x * BM;
+    uint start, count;
+    uint64_t W = A(2), S = A(3);
+    if (tiles == 0ul) {
+        start = gl_WorkGroupID.y * BN;
+        count = min(BN, n - start);
+    } else {
+        uint t = gl_WorkGroupID.y;
+        uint e = U32(tiles).v[3u * t];
+        start = U32(tiles).v[3u * t + 1u];
+        count = U32(tiles).v[3u * t + 2u];
+        W = U64(A(2)).v[e];
+        if (fp8) S = U64(A(3)).v[e];
+    }
+    if (tid < BN) {
+        uint s = start + min(tid, count - 1u);
+        xrow_s[tid] = xrows == 0ul ? s : U32(xrows).v[s];
+        yrow_s[tid] = yrows == 0ul ? s : U32(yrows).v[s];
+    }
+    uint sk = (k + b1 - 1u) / max(b1, 1u);
+    uint tx = tid % 16u, ty = tid / 16u;
+    // this thread's loads: row lr (of the X tile and of the W tile), k offset lk
+    uint lr = tid >> 1, lk = (tid & 1u) * 8u;
+    bool xload = lr < BN;
+    bool xok = lr < count;
+    uint mrow = m0 + lr;
+    bool wok = mrow < mm;
+    float acc[RPT][8];
+    [[unroll]] for (uint a = 0; a < RPT; a++) [[unroll]] for (uint b = 0; b < 8; b++) acc[a][b] = 0.0;
+    barrier();
+    uint xr = xload ? xrow_s[lr] : 0u;
+    uvec4 xq = uvec4(0), wq = uvec4(0);
+    float wsc = 0.0;
+    // first k step
+    {
+        if (xload && xok) xq = V4(A(1)).v[(xr * k + lk) >> 3];
+        if (wok) {
+            if (fp8) { wq.xy = V2(W).v[(mrow * k + lk) >> 3]; wsc = F32(S).v[(mrow / b0) * sk + lk / b1]; }
+            else wq = V4(W).v[(mrow * k + lk) >> 3];
+        }
+    }
+    for (uint k0 = 0; k0 < k; k0 += BK) {
+        // registers -> shared (transposed: [k][row])
+        float f[8];
+        if (xload) {
+            unpack8(xq, f);
+            [[unroll]] for (uint j = 0; j < 8; j++) xs[lk + j][lr] = f[j];
+        }
+        if (fp8) {
+            uint q[2] = uint[2](wq.x, wq.y);
+            [[unroll]] for (uint j = 0; j < 8; j++) f[j] = rb(fp8f((q[j >> 2] >> ((j & 3u) * 8u)) & 0xFFu) * wsc);
+        } else {
+            unpack8(wq, f);
+        }
+        [[unroll]] for (uint j = 0; j < 8; j++) ws[lk + j][lr] = wok ? f[j] : 0.0;
+        barrier();
+        // prefetch the next step while this one computes
+        uint kn = k0 + BK;
+        if (kn < k) {
+            if (xload && xok) xq = V4(A(1)).v[(xr * k + kn + lk) >> 3];
+            if (wok) {
+                if (fp8) { wq.xy = V2(W).v[(mrow * k + kn + lk) >> 3]; wsc = F32(S).v[(mrow / b0) * sk + (kn + lk) / b1]; }
+                else wq = V4(W).v[(mrow * k + kn + lk) >> 3];
+            }
+        }
+        [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+            float a[RPT], b[8];
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                a[i] = xs[kk][ty * 4u + i];
+#if RPT == 8
+                a[4 + i] = xs[kk][64u + ty * 4u + i];
+#endif
+                b[i] = ws[kk][tx * 4u + i];
+                b[4 + i] = ws[kk][64u + tx * 4u + i];
+            }
+            [[unroll]] for (uint i = 0; i < RPT; i++) [[unroll]] for (uint j = 0; j < 8; j++) acc[i][j] = fma(a[i], b[j], acc[i][j]);
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0; i < RPT; i++) {
+        uint r = (i < 4 ? 0u : 64u) + ty * 4u + (i & 3u);
+        if (r >= count) continue;
+        uint yo = yrow_s[r] * mm;
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            uint mcol = m0 + (j < 4 ? 0u : 64u) + tx * 4u + (j & 3u);
+            if (mcol < mm) st(A(0), yo + mcol, acc[i][j]);
+        }
+    }
+}
+#endif
+
 #if defined(KERNEL_gemv_n1) || defined(KERNEL_gemv_n2) || defined(KERNEL_gemv_n4) || defined(KERNEL_gemv_n8)
 #if defined(KERNEL_gemv_n1)
 #define NMAX 1
@@ -923,6 +1040,6 @@ void main() {
  && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
  && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
  && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
- && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed)
+ && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64)
 #error "compile with -DKERNEL_<name>"
 #endif

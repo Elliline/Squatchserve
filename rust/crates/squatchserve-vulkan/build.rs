@@ -13,7 +13,7 @@ pub const KERNELS: &[&str] = &[
     "embedding", "strided_cols", "tile_cols", "gather_rows", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention",
     "index_scores", "fp8_route_gemv", "gemm", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2", "gemv_n4", "gemv_n8",
-    "fp8_gemv", "attention_combine", "moe_route", "moe_combine_fixed",
+    "fp8_gemv", "attention_combine", "moe_route", "moe_combine_fixed", "gemm_t128", "gemm_t64",
 ];
 
 fn main() {

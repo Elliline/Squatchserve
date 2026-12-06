@@ -185,12 +185,19 @@ impl VulkanBackend {
         if ty == 0 {
             return Ok(());
         }
-        if ty > 65535 {
+        // The 128-wide kernels need k % 16 == 0 (and FP8 blocks of whole steps).
+        let fast = k.is_multiple_of(16) && (!fp8 || block[1].is_multiple_of(16));
+        let (name, gx, gy) = match (fast, grouped.is_some()) {
+            (true, false) => ("gemm_t128", m.div_ceil(128), n.div_ceil(128)),
+            (true, true) => ("gemm_t64", m.div_ceil(128), ty),
+            (false, _) => ("gemm", m.div_ceil(64), ty),
+        };
+        if gy > 65535 {
             return Err(Error::backend("gemm: too many rows for one dispatch"));
         }
         self.launch(
-            "gemm",
-            (m.div_ceil(64) as u32, ty as u32, 1),
+            name,
+            (gx as u32, gy as u32, 1),
             &[
                 Arg::P(y),
                 Arg::P(x),
