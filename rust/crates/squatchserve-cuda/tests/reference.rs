@@ -98,10 +98,12 @@ fn nvfp4_within_4bit_tolerance() {
     let dir = std::env::var_os("SQUATCHSERVE_NVFP4_DIR").expect("set SQUATCHSERVE_NVFP4_DIR to the NVFP4 snapshot folder");
     let backend = squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU");
     let report = run_suite(Arc::new(backend), dir.as_ref(), None, &mut std::io::stderr()).unwrap();
-    eprintln!("{}", report.summary());
+    // the summary's RESULT line applies the bf16 rule; this test's rule follows
+    eprintln!("{}", report.summary().replace("RESULT:", "bf16-rule result (not this test's rule):"));
     for p in &report.prompts {
         assert!(p.prompt_ids_match, "{}: prompt tokens differ", p.id);
         assert!(p.mismatches.is_empty(), "{}: a clear-choice token differs: {:?}", p.id, p.mismatches);
         assert!(p.max_logit_diff <= 8.0, "{}: logits off by {}", p.id, p.max_logit_diff);
     }
+    eprintln!("NVFP4 4-bit tolerance: PASS (no clear-choice token differs, logits within 8)");
 }

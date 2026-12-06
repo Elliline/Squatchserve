@@ -316,12 +316,12 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 50] = [
+const FUNCS: [&str; 51] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
-    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4",
+    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
 ];
 
 impl CudaBackend {
@@ -674,12 +674,20 @@ impl CudaBackend {
             }
             (Some(self.upload_u32(&keys)?), Some(self.upload_u32(&off)?))
         };
+        self.attn_launch(out, q, gate, kc, vc, &pos, &lens, kb.as_ref(), ob.as_ref(), heads, kv_heads, hd, scale)
+    }
+
+    /// attn_split + attn_merge over the keys each query sees: `lens[i]` of
+    /// them, listed in `kb` from `ob[i]` (or all of 0..=pos when `kb` is None).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_launch(&self, out: u64, q: u64, gate: u64, kc: &Tensor, vc: &Tensor, pos: &[u32], lens: &[usize], kb: Option<&CudaBuf>, ob: Option<&CudaBuf>, heads: usize, kv_heads: usize, hd: usize, scale: f32) -> Result<()> {
+        let n = pos.len();
         // keys per split: fixed for small batches (batch invariance), bigger for prompts
         let chunk = if n <= SMALL_N { 64 } else { 512 };
         let splits = lens.iter().map(|l| l.div_ceil(chunk)).max().unwrap_or(1).max(1);
-        let pb = self.upload_u32(&pos)?;
+        let pb = self.upload_u32(pos)?;
         let part = self.alloc_raw(n * heads * splits * (hd + 2) * 4, true)?;
-        let (kp, op) = (kb.as_ref().map_or(0, |b| b.ptr), ob.as_ref().map_or(0, |b| b.ptr));
+        let (kp, op) = (kb.map_or(0, |b| b.ptr), ob.map_or(0, |b| b.ptr));
         self.launch3(
             "attn_split",
             (kv_heads as u32, splits as u32, n as u32),
@@ -1712,4 +1720,66 @@ impl Backend for CudaBackend {
         self.attn_into(self.ptr(&out)?, self.ptr(q)?, self.ptr(gate)?, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)?;
         Ok(out)
     }
+
+    /// The indexer's selection on the GPU (idx_select): the same key lists
+    /// as the host default, without copying the scores back.
+    fn attention_indexed(
+        &self,
+        q: &Tensor,
+        gate: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        positions: &[u32],
+        scores: &Tensor,
+        budget_groups: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        let _g = self.enter()?;
+        check_same_shape(q, gate, "attention_indexed")?;
+        let (n, qc) = shape2(q);
+        let (sn, ldm) = shape2(scores);
+        if qc != heads * head_dim || positions.len() != n || sn != n || scores.dtype != DType::F32 {
+            return Err(Error::backend("attention_indexed: shapes don't fit"));
+        }
+        if hd_ok(head_dim, heads, kv_heads).is_err() || group_size == 0 || budget_groups == 0 {
+            return Err(Error::backend("attention_indexed: unsupported sizes"));
+        }
+        let mut lens = Vec::with_capacity(n);
+        let mut off = vec![0u32];
+        for &p in positions {
+            let p = p as usize;
+            let cg = (p + 1) / group_size;
+            if p >= k_cache.rows() || cg > ldm {
+                return Err(Error::backend("attention_indexed: key outside the cache or the scores"));
+            }
+            let len = if cg <= budget_groups { p + 1 } else { budget_groups * group_size + (p + 1 - cg * group_size) };
+            lens.push(len);
+            let next = *off.last().unwrap_or(&0) as usize + len;
+            off.push(u32::try_from(next).map_err(|_| Error::backend("attention_indexed: too many keys"))?);
+        }
+        let total = *off.last().unwrap_or(&0) as usize;
+        let ob = self.upload_u32(&off)?;
+        let pb = self.upload_u32(positions)?;
+        let kb = self.alloc_raw(total.max(1) * 4, true)?;
+        self.launch(
+            "idx_select",
+            (n as u32, 1),
+            256,
+            &[Arg::P(kb.ptr), Arg::P(ob.ptr), Arg::P(self.ptr(scores)?), Arg::P(pb.ptr), Arg::I(ldm as i32), Arg::I(budget_groups as i32), Arg::I(group_size as i32)],
+        )?;
+        let out = self.act(&[n, qc])?;
+        self.attn_launch(self.ptr(&out)?, self.ptr(q)?, self.ptr(gate)?, k_cache, v_cache, positions, &lens, Some(&kb), Some(&ob), heads, kv_heads, head_dim, scale)?;
+        Ok(out)
+    }
+}
+
+fn hd_ok(hd: usize, heads: usize, kv_heads: usize) -> Result<()> {
+    if hd % 32 != 0 || hd > 512 || kv_heads == 0 || heads % kv_heads != 0 || heads / kv_heads > 32 {
+        return Err(Error::backend("attention: head size must be a multiple of 32 (at most 512), at most 32 query heads per key head"));
+    }
+    Ok(())
 }

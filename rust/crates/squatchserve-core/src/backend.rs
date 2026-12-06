@@ -467,6 +467,32 @@ pub trait Backend: Send + Sync {
     ) -> Result<Tensor> {
         crate::fused::attention_gated(self, q, gate, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)
     }
+
+    /// Sparse gated attention: query i (at `positions[i]`) keeps the
+    /// `budget_groups` finished groups with the highest `scores[i]` (from
+    /// `index_scores`, `[n, ldm]`; equal scores: lower group first, by
+    /// `f32::total_cmp`), or every finished group if it has no more than
+    /// that, plus its unfinished tail; then `attention_gated`. See
+    /// `fused::select_groups` (the default, on the host).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_indexed(
+        &self,
+        q: &Tensor,
+        gate: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        positions: &[u32],
+        scores: &Tensor,
+        budget_groups: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        let queries = crate::fused::select_groups(&self.to_host_f32(scores)?, scores.cols(), positions, budget_groups, group_size)?;
+        self.attention_gated(q, gate, k_cache, v_cache, &queries, heads, kv_heads, head_dim, group_size, scale)
+    }
 }
 
 /// Checks shared by backends.

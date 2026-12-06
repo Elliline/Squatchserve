@@ -13,7 +13,7 @@
 //! the composition (the CUDA backend does for long prompts).
 
 use crate::backend::*;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// One hyper-connection read (`Backend::hc_read`).
 pub struct HcParams<'a> {
@@ -254,6 +254,31 @@ pub fn attn_project<B: Backend + ?Sized>(
 
 /// `rb(attention(..) · rb(sigmoid(gate)))`.
 #[allow(clippy::too_many_arguments)]
+/// The indexer's choice of keys (see `Backend::attention_indexed`):
+/// `scores` is `[n, ldm]` on the host.
+pub fn select_groups(scores: &[f32], ldm: usize, positions: &[u32], budget_groups: usize, group_size: usize) -> Result<Vec<AttnQuery>> {
+    let complete = |p: usize| (p + 1) / group_size;
+    if group_size == 0 || budget_groups == 0 || scores.len() != positions.len() * ldm || positions.iter().any(|&p| complete(p as usize) > ldm) {
+        return Err(Error::backend("attention_indexed: scores don't cover the queries"));
+    }
+    Ok(positions
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let cg = complete(p as usize);
+            if cg <= budget_groups {
+                return AttnQuery { pos: p as usize, keys: KeySelection::Causal };
+            }
+            let row = &scores[i * ldm..i * ldm + cg];
+            let mut order: Vec<u32> = (0..cg as u32).collect();
+            // highest score first; equal scores: lower group first
+            order.select_nth_unstable_by(budget_groups - 1, |&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+            order.truncate(budget_groups);
+            AttnQuery { pos: p as usize, keys: KeySelection::Groups(std::sync::Arc::new(order)) }
+        })
+        .collect())
+}
+
 pub fn attention_gated<B: Backend + ?Sized>(
     be: &B,
     q: &Tensor,

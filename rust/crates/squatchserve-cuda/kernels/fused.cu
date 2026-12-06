@@ -458,6 +458,64 @@ __global__ void attn_prep(bf16* q_out, bf16* gate_out, bf16* iq_out, const bf16*
 // keys is null, positions 0..pos[i]. Split s takes keys [s*chunk, (s+1)*chunk) of that list;
 // how many splits a query uses depends only on its own key count (batch invariant).
 // part[((i*heads + h)*splits + s) * (hd+2)]: acc[hd], m, l (online softmax, float32).
+// ---- indexer key selection (Backend::attention_indexed) ----
+// One block of 256 per query. Group g's sort key is (score in total order,
+// then lower g first) packed into 64 bits, so keys are distinct; the
+// budget-th largest is found bit by bit (count(K >= T) >= budget), and the
+// chosen groups are written in increasing order, each expanded to its gs
+// positions, followed by the unfinished tail: the same list the host
+// builds (selected_keys in backend.rs).
+__device__ __forceinline__ unsigned long long idx_key(float s, uint32_t g) {
+    uint32_t b = __float_as_uint(s);
+    uint32_t o = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ((unsigned long long)o << 32) | (0xFFFFFFFFu - g);
+}
+__device__ __forceinline__ uint32_t block_sum256(uint32_t v, uint32_t* sh) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    uint32_t t = 0;
+    for (int w = 0; w < 8; w++) t += sh[w];
+    return t;
+}
+__global__ void idx_select(uint32_t* keys, const uint32_t* off, const float* scores, const uint32_t* pos, int ldm, int budget, int gs) {
+    __shared__ uint32_t sh[8];
+    int i = blockIdx.x, tid = threadIdx.x;
+    uint32_t p = pos[i], base = off[i];
+    uint32_t cg = (p + 1) / gs;
+    const float* row = scores + (size_t)i * ldm;
+    if (cg <= (uint32_t)budget) {
+        for (uint32_t k = tid; k <= p; k += 256) keys[base + k] = k;
+        return;
+    }
+    unsigned long long T = 0;
+    for (int bit = 63; bit >= 0; bit--) {
+        unsigned long long cand = T | (1ull << bit);
+        uint32_t c = 0;
+        for (uint32_t g = tid; g < cg; g += 256) c += idx_key(row[g], g) >= cand;
+        if (block_sum256(c, sh) >= (uint32_t)budget) T = cand;
+    }
+    __shared__ uint32_t wpre[8];
+    uint32_t run = 0;
+    int lane = tid & 31, warp = tid >> 5;
+    for (uint32_t g0 = 0; g0 < cg; g0 += 256) {
+        uint32_t g = g0 + tid;
+        bool f = g < cg && idx_key(row[g], g) >= T;
+        uint32_t bal = __ballot_sync(0xffffffffu, f);
+        __syncthreads();
+        if (lane == 0) wpre[warp] = __popc(bal);
+        __syncthreads();
+        uint32_t before = run;
+        for (int w = 0; w < warp; w++) before += wpre[w];
+        before += __popc(bal & ((1u << lane) - 1u));
+        if (f)
+            for (int j = 0; j < gs; j++) keys[base + (size_t)before * gs + j] = g * gs + j;
+        for (int w = 0; w < 8; w++) run += wpre[w];
+    }
+    for (uint32_t k = cg * gs + tid; k <= p; k += 256) keys[base + (size_t)budget * gs + (k - cg * gs)] = k;
+}
+
 __global__ void attn_split(float* part, const bf16* q, const bf16* kc, const bf16* vc, const uint32_t* keys, const uint32_t* off, const uint32_t* pos,
                            int heads, int kv_heads, int hd, float scale, int chunk, int splits) {
     int kh = blockIdx.x, s = blockIdx.y, i = blockIdx.z;

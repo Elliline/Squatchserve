@@ -300,6 +300,8 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         strict.lenient = rows > 8;
         fx.compare_all(&mut strict, rows, "")?;
     }
+    strict.lenient = false;
+    indexed_large(&mut strict, "")?;
     c.out.append(&mut strict.out);
     c.lenient = true;
     let fx = FusedSet::new(&mut c)?;
@@ -308,12 +310,34 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     }
     // NVFP4 experts (the fused MoE op; 1 and 3 rows take the decode
     // kernels, 12 the grouped ones on CUDA)
+    indexed_large(&mut c, " vs ref")?;
     let m4 = nvfp4_moe(&mut c)?;
     for rows in [1usize, 3, 12] {
         let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
         c.compare(&format!("moe nvfp4 {rows} rows vs ref"), c.a.moe(&xa, &m4[0].params()), c.b.moe(&xb, &m4[1].params()), true);
     }
     Ok(c.out)
+}
+
+/// The indexer's selection at real sizes: budget 512 groups of 4, queries
+/// between positions 1,900 and 2,800 (some under the budget, most over),
+/// one head of 128; scores on a coarse grid so ties are common.
+fn indexed_large(c: &mut Ctx, sfx: &str) -> Result<()> {
+    let (len, ldm, rows) = (2816usize, 704usize, 40usize);
+    let (ka, kb) = c.bf(&[len, 128], 1.0)?;
+    let (va, vb) = c.bf(&[len, 128], 1.0)?;
+    let (qa, qb) = c.bf(&[rows, 128], 1.0)?;
+    let (ga, gb) = c.bf(&[rows, 128], 1.0)?;
+    let pos: Vec<u32> = (0..rows as u32).map(|i| 1900 + i * 23).collect();
+    let sc: Vec<f32> = (0..rows * ldm).map(|_| ((c.rng.next_u64() % 64) as f32 - 31.5) * 0.25).collect();
+    let (sa, sb) = (c.a.upload(HostData::F32(&sc), &[rows, ldm])?, c.b.upload(HostData::F32(&sc), &[rows, ldm])?);
+    c.compare(
+        &format!("attention_indexed {rows} rows, budget 512{sfx}"),
+        c.a.attention_indexed(&qa, &ga, &ka, &va, &pos, &sa, 512, 1, 1, 128, 4, 0.088),
+        c.b.attention_indexed(&qb, &gb, &kb, &vb, &pos, &sb, 512, 1, 1, 128, 4, 0.088),
+        true,
+    );
+    Ok(())
 }
 
 /// An MoE block with 8 NVFP4 experts (inter 512, top 3) for both backends.
@@ -673,6 +697,23 @@ impl FusedSet {
             &format!("attention_gated {rows} rows{sfx}"),
             c.a.attention_gated(&ra.0, &ra.1, &ca.0, &ca.1, &queries, 4, 2, 256, 4, 0.0625),
             c.b.attention_gated(&rb.0, &rb.1, &cb.0, &cb.1, &queries, 4, 2, 256, 4, 0.0625),
+            true,
+        );
+        // the indexer's selection: budget 2 groups of 4; scores on a coarse
+        // grid (ties) with some -0/+0, so the tie rule is exercised
+        let ldm = 8usize;
+        let sc: Vec<f32> = (0..rows * ldm)
+            .map(|_| match c.rng.next_u64() % 6 {
+                0 => 0.0,
+                1 => -0.0,
+                r => (r as f32 - 3.5) * 0.5,
+            })
+            .collect();
+        let (sa, sb) = (c.a.upload(HostData::F32(&sc), &[rows, ldm])?, c.b.upload(HostData::F32(&sc), &[rows, ldm])?);
+        c.compare(
+            &format!("attention_indexed {rows} rows{sfx}"),
+            c.a.attention_indexed(&ra.0, &ra.1, &ca.0, &ca.1, &pos, &sa, 2, 4, 2, 256, 4, 0.0625),
+            c.b.attention_indexed(&rb.0, &rb.1, &cb.0, &cb.1, &pos, &sb, 2, 4, 2, 256, 4, 0.0625),
             true,
         );
         Ok(())

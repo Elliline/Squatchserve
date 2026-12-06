@@ -1065,23 +1065,14 @@ impl Model {
         let budget_groups = c.indexer_budget / gs;
         let complete = |t: usize| (t + 1) / gs;
         let max_complete = complete(p0 + n - 1);
-        let mut queries: Vec<AttnQuery> = positions.iter().map(|&p| AttnQuery { pos: p as usize, keys: KeySelection::Causal }).collect();
-        if max_complete > budget_groups {
-            let scores = be.to_host_f32(&be.index_scores(&iq, idx_comp, max_complete, hi, di)?)?;
-            for (i, q) in queries.iter_mut().enumerate() {
-                let cg = complete(q.pos);
-                if cg <= budget_groups {
-                    continue;
-                }
-                let row = &scores[i * max_complete..i * max_complete + cg];
-                let mut order: Vec<u32> = (0..cg as u32).collect();
-                // highest score first; equal scores: lower group first
-                order.select_nth_unstable_by(budget_groups - 1, |&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
-                order.truncate(budget_groups);
-                q.keys = KeySelection::Groups(Arc::new(order));
-            }
-        }
-        let att = be.attention_gated(&q, &gate, kc, vc, &queries, h, hkv, hd, gs, 1.0 / (hd as f32).sqrt())?;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let att = if max_complete > budget_groups {
+            let scores = be.index_scores(&iq, idx_comp, max_complete, hi, di)?;
+            be.attention_indexed(&q, &gate, kc, vc, positions, &scores, budget_groups, h, hkv, hd, gs, scale)?
+        } else {
+            let queries: Vec<AttnQuery> = positions.iter().map(|&p| AttnQuery { pos: p as usize, keys: KeySelection::Causal }).collect();
+            be.attention_gated(&q, &gate, kc, vc, &queries, h, hkv, hd, gs, scale)?
+        };
         self.dump(&format!("layer{li}.attn.gated"), &att);
         be.linear(&att, &w.o)
     }
