@@ -68,6 +68,18 @@ impl Ctx<'_> {
         Ok((wa, wb))
     }
 
+    /// A random NVFP4 weight `[m, k]` for both backends.
+    fn fp4(&mut self, m: usize, k: usize) -> Result<(LinearWeight, LinearWeight)> {
+        let bytes: Vec<u8> = (0..m * k / 2).map(|_| self.rng.next_u64() as u8).collect();
+        // positive E4M3 scales between 0.5 and 4.5 (codes 0x30..0x4F)
+        let sc: Vec<u8> = (0..m * k / 16).map(|_| 0x30 + (self.rng.next_u64() % 32) as u8).collect();
+        let global = (self.rng.next_f64() * 0.002 + 0.001) as f32;
+        let mk = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Nvfp4 { w: be.upload(HostData::U8(&bytes), &[m, k / 2])?, scale: be.upload(HostData::U8(&sc), &[m, k / 16])?, global })
+        };
+        Ok((mk(self.a)?, mk(self.b)?))
+    }
+
     fn compare(&mut self, op: &str, ta: Result<Tensor>, tb: Result<Tensor>, bf16: bool) {
         let r = (|| -> Result<OpResult> {
             let (ta, tb) = (ta?, tb?);
@@ -294,7 +306,49 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     for rows in [1usize, 3, 12] {
         fx.compare_all(&mut c, rows, " vs ref")?;
     }
+    // NVFP4 experts (the fused MoE op; 1 and 3 rows take the decode
+    // kernels, 12 the grouped ones on CUDA)
+    let m4 = nvfp4_moe(&mut c)?;
+    for rows in [1usize, 3, 12] {
+        let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
+        c.compare(&format!("moe nvfp4 {rows} rows vs ref"), c.a.moe(&xa, &m4[0].params()), c.b.moe(&xb, &m4[1].params()), true);
+    }
     Ok(c.out)
+}
+
+/// An MoE block with 8 NVFP4 experts (inter 512, top 3) for both backends.
+fn nvfp4_moe(c: &mut Ctx) -> Result<[MoeW; 2]> {
+    let (d, inter) = (FD_D, 512usize);
+    let lin = |c: &mut Ctx, m: usize, k: usize| -> Result<(LinearWeight, LinearWeight)> {
+        let (a, b) = c.bf(&[m, k], 0.05)?;
+        Ok((LinearWeight::Bf16(a), LinearWeight::Bf16(b)))
+    };
+    let (ra, rb) = lin(c, 8, d)?;
+    let mut ea = Vec::new();
+    let mut eb = Vec::new();
+    for _ in 0..8 {
+        let (g1, g2) = c.fp4(inter, d)?;
+        let (u1, u2) = c.fp4(inter, d)?;
+        let (d1, d2) = c.fp4(d, inter)?;
+        ea.push(Expert { gate: g1, up: u1, down: d1 });
+        eb.push(Expert { gate: g2, up: u2, down: d2 });
+    }
+    let (esa, esb) = (c.a.prepare_experts(ea)?, c.b.prepare_experts(eb)?);
+    let mut sa = Vec::new();
+    let mut sb = Vec::new();
+    for (m, k) in [(inter, d), (inter, d), (d, inter), (1, d)] {
+        let (x, y) = lin(c, m, k)?;
+        sa.push(x);
+        sb.push(y);
+    }
+    let arr4 = |v: Vec<LinearWeight>| -> [LinearWeight; 4] { v.try_into().map_err(|_| ()).expect("4 weights") };
+    Ok([MoeW { router: ra, experts: esa, sh: arr4(sa) }, MoeW { router: rb, experts: esb, sh: arr4(sb) }])
+}
+
+impl MoeW {
+    fn params(&self) -> crate::fused::MoeParams<'_> {
+        crate::fused::MoeParams { router: &self.router, experts: &self.experts, sh_gate: &self.sh[0], sh_up: &self.sh[1], sh_down: &self.sh[2], sh_gate_w: &self.sh[3], top_k: 3, normalize: true }
+    }
 }
 
 /// A backend that forwards every primitive op to another one but keeps the
@@ -727,6 +781,10 @@ pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResul
         Ok(t)
     })();
     exact("attention_gated".into(), gated_all, gated_one, &mut out);
+    let m4 = nvfp4_moe(&mut c)?;
+    let (x4, _) = c.bf(&[rows, d], 1.0)?;
+    let p4 = m4[0].params();
+    exact("moe nvfp4".into(), b.moe(&x4, &p4), one_by_one(&x4, &mut |r| b.moe(r, &p4)), &mut out);
     Ok(out)
 }
 

@@ -109,6 +109,14 @@ pub enum LinearWeight {
     /// `rb(fp8_to_f32(w[o,i]) * scale[o/b0, i/b1])` — exactly the bf16 value
     /// the reference gets when it dequantizes the checkpoint at load time.
     Fp8Block { w: Tensor, scale: Tensor, block: [usize; 2] },
+    /// NVFP4 (NVIDIA ModelOpt): `w [out, in/2]` packs two E2M1 values per
+    /// byte (low nibble = even column), `scale [out, in/16]` holds FP8 E4M3
+    /// scales for each 16 columns, `global` is the matrix's float32 scale.
+    /// The effective weight is
+    /// `rb(e2m1(w[o,i]) * (fp8_to_f32(scale[o, i/16]) * global))` — the
+    /// bf16 value of ModelOpt's dequantization. Activations stay bf16
+    /// (weight-only: no activation quantization).
+    Nvfp4 { w: Tensor, scale: Tensor, global: f32 },
 }
 
 impl LinearWeight {
@@ -116,12 +124,14 @@ impl LinearWeight {
         match self {
             LinearWeight::Bf16(t) => t.shape[0],
             LinearWeight::Fp8Block { w, .. } => w.shape[0],
+            LinearWeight::Nvfp4 { w, .. } => w.shape[0],
         }
     }
     pub fn in_features(&self) -> usize {
         match self {
             LinearWeight::Bf16(t) => t.shape[1],
             LinearWeight::Fp8Block { w, .. } => w.shape[1],
+            LinearWeight::Nvfp4 { w, .. } => 2 * w.shape[1],
         }
     }
 }

@@ -11,6 +11,7 @@
 //! op for op, so the bf16 rounding points match (see `backend.rs`).
 
 use crate::backend::*;
+use crate::numerics::{bf16_to_f32, quantize_fp8_block};
 use crate::config::{LayerKind, Qwen4Config};
 use crate::error::{Error, Result};
 use crate::ple::NgramTable;
@@ -192,7 +193,9 @@ impl Loader<'_> {
             DType::F32 => v.dtype, // F32 or BF16 accepted (converted)
             DType::U8 => StDtype::F8E4M3,
         };
-        if v.dtype != want {
+        // raw bytes: FP8 values, or packed FP4 pairs
+        let bytes_ok = dtype == DType::U8 && v.dtype == StDtype::U8;
+        if v.dtype != want && !bytes_ok {
             return Err(Error::model(format!("tensor {name} is {:?}, expected {:?}", v.dtype, want)));
         }
         v.shape = shape.to_vec();
@@ -204,6 +207,9 @@ impl Loader<'_> {
         let wname = format!("{prefix}.weight");
         let sname = format!("{prefix}.weight_scale_inv");
         let v = self.ck.get(&wname)?;
+        if v.dtype == StDtype::U8 {
+            return self.nvfp4(prefix, out, inp);
+        }
         if v.shape != [out, inp] {
             return Err(Error::model(format!("tensor {wname} has shape {:?}, expected [{out}, {inp}]", v.shape)));
         }
@@ -224,6 +230,30 @@ impl Loader<'_> {
             }
             other => Err(Error::model(format!("{wname} has unsupported dtype {other:?}"))),
         }
+    }
+
+    /// An NVFP4 linear weight (ModelOpt): packed `weight [out, in/2]`,
+    /// `weight_scale [out, in/16]` (E4M3), `weight_scale_2` (float32).
+    /// `input_scale` (for 4-bit activations) is not used: activations stay bf16.
+    fn nvfp4(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        let wname = format!("{prefix}.weight");
+        if inp % 32 != 0 {
+            return Err(Error::model(format!("{wname}: NVFP4 needs the input size to be a multiple of 32")));
+        }
+        let sname = format!("{prefix}.weight_scale");
+        let sv = self.ck.get(&sname)?;
+        if sv.dtype != StDtype::F8E4M3 || sv.shape != [out, inp / 16] {
+            return Err(Error::model(format!("{sname} is {:?} {:?}, expected F8_E4M3 [{out}, {}]", sv.dtype, sv.shape, inp / 16)));
+        }
+        let g = self.ck.get(&format!("{prefix}.weight_scale_2"))?;
+        if g.numel() != 1 {
+            return Err(Error::model(format!("{prefix}.weight_scale_2 is not a single number")));
+        }
+        let global = g.to_f32()?[0];
+        if !(global.is_finite() && global > 0.0) {
+            return Err(Error::model(format!("{prefix}.weight_scale_2 is {global}")));
+        }
+        Ok(LinearWeight::Nvfp4 { w: self.tensor(&wname, &[out, inp / 2], DType::U8)?, scale: self.tensor(&sname, &[out, inp / 16], DType::U8)?, global })
     }
 
     fn norm(&self, name: &str, len: usize) -> Result<Tensor> {
@@ -278,7 +308,11 @@ impl Loader<'_> {
         let c = self.cfg;
         let d = c.hidden_size;
         let mut experts = Vec::with_capacity(c.num_experts);
-        for e in 0..c.num_experts {
+        let fused = format!("{p}.experts.gate_up_proj");
+        if !self.ck.contains(&format!("{p}.experts.0.gate_proj.weight")) && self.ck.contains(&fused) {
+            experts = self.fused_experts_as_fp8(p)?;
+        }
+        for e in experts.len()..c.num_experts {
             let ep = format!("{p}.experts.{e}");
             experts.push(Expert {
                 gate: self.linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d)?,
@@ -294,6 +328,48 @@ impl Loader<'_> {
             sh_down: self.linear(&format!("{p}.shared_expert.down_proj"), d, c.shared_intermediate)?,
             sh_gate_w: self.linear(&format!("{p}.shared_expert_gate"), 1, d)?,
         })
+    }
+
+    /// Experts stored fused in bf16 (`experts.gate_up_proj [E, 2I, D]`,
+    /// gate rows first, and `experts.down_proj [E, D, I]`; the NVFP4 build
+    /// keeps its MTP head's experts this way), quantized to FP8 blocks so
+    /// they run on the FP8 expert kernels. Only the draft head uses this:
+    /// its guesses are checked, so the quantization can't change output.
+    fn fused_experts_as_fp8(&self, p: &str) -> Result<Vec<Expert>> {
+        let c = self.cfg;
+        let (d, inter, ne) = (c.hidden_size, c.moe_intermediate, c.num_experts);
+        let block = c.fp8_block.unwrap_or([128, 128]);
+        let gu = self.ck.get_checked(&format!("{p}.experts.gate_up_proj"), StDtype::BF16, &[ne, 2 * inter, d])?;
+        let dn = self.ck.get_checked(&format!("{p}.experts.down_proj"), StDtype::BF16, &[ne, d, inter])?;
+        let bf = |b: &[u8]| -> Vec<f32> { b.chunks_exact(2).map(|x| bf16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect() };
+        let (gub, dnb) = (gu.bytes(), dn.bytes());
+        type Q = (Vec<u8>, Vec<f32>);
+        // quantize on all cores (16 experts per thread), upload in order
+        let parts: Vec<(Q, Q, Q)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..ne)
+                .collect::<Vec<_>>()
+                .chunks(16)
+                .map(|es| {
+                    let es = es.to_vec();
+                    sc.spawn(move || {
+                        es.into_iter()
+                            .map(|e| {
+                                let g = bf(&gub[e * 2 * inter * d * 2..(e * 2 * inter + inter) * d * 2]);
+                                let u = bf(&gub[(e * 2 * inter + inter) * d * 2..(e + 1) * 2 * inter * d * 2]);
+                                let w = bf(&dnb[e * d * inter * 2..(e + 1) * d * inter * 2]);
+                                (quantize_fp8_block(&g, inter, d, block), quantize_fp8_block(&u, inter, d, block), quantize_fp8_block(&w, d, inter, block))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().expect("expert conversion thread")).collect()
+        });
+        let up = |(w, s): &Q, rows: usize, cols: usize| -> Result<LinearWeight> {
+            let sshape = [rows.div_ceil(block[0]), cols.div_ceil(block[1])];
+            Ok(LinearWeight::Fp8Block { w: self.be.upload(HostData::U8(w), &[rows, cols])?, scale: self.be.upload(HostData::F32(s), &sshape)?, block })
+        };
+        parts.iter().map(|(g, u, w)| Ok(Expert { gate: up(g, inter, d)?, up: up(u, inter, d)?, down: up(w, d, inter)? })).collect()
     }
 
     fn ple(&self, layer: usize, ple_index: usize) -> Result<PleWeights> {

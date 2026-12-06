@@ -733,6 +733,230 @@ __global__ void __launch_bounds__(128) moe_gg_down(bf16* y, const bf16* a, const
     }
 }
 
+// ---------------------------------------------------------------- NVFP4 experts
+//
+// Weight-only NVFP4 (ModelOpt): w[o, i] = rb(e2m1(nibble) * (fp8(scale[o, i/16]) * global)),
+// low nibble first. Same structure and sum order as the FP8 kernels above.
+
+// E2M1 nibble -> float, built from bits (a table in constant memory
+// serializes when lanes read different entries):
+// magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6; bit 3 is the sign.
+__device__ __forceinline__ float e2m1f(uint32_t n) {
+    uint32_t m = n & 7u;
+    uint32_t bits = m >= 2u ? (((m >> 1) + 126u) << 23) | ((m & 1u) << 22) : (m ? 0x3F000000u : 0u);
+    return __uint_as_float(bits | ((n & 8u) << 28));
+}
+
+// 16 FP4 values (8 bytes) times 16 bf16 activations; sc = fp8(scale) * global.
+__device__ __forceinline__ float fp4_dot16(uint2 wv, float sc, const bf16* x, float acc) {
+    const uint32_t ws[2] = {wv.x, wv.y};
+    uint4 xa = *(const uint4*)x, xb = *(const uint4*)(x + 8);
+    float xf[16];
+    unpack8(xa, xf);
+    unpack8(xb, xf + 8);
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+#pragma unroll
+        for (int e = 0; e < 8; e++) acc = fmaf(xf[8 * q + e], rb(e2m1f(ws[q] >> (4 * e)) * sc), acc);
+    }
+    return acc;
+}
+
+// gate and up for each route, then SwiGLU:
+//   a[r, row] = rb( rb(silu(rb(gate_e . x))) * rb(up_e . x) ),  e = expert[r], token r / k.
+// grid (inter / 8, routes); one warp per row. NVFP4 weights; K multiple of 1024.
+__global__ void __launch_bounds__(256) moe_gateup_fp4(bf16* a, const bf16* x, int ldx, const int* expert, int k,
+                                                     const uint64_t* gw, const uint64_t* gs, const uint64_t* uw, const uint64_t* us,
+                                                     const float* gglob, const float* uglob, int inter, int K) {
+    int r = blockIdx.y;
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= inter) return;
+    int e = expert[r];
+    const uint8_t* g = (const uint8_t*)gw[e] + (size_t)row * (K / 2);
+    const uint8_t* u = (const uint8_t*)uw[e] + (size_t)row * (K / 2);
+    const uint8_t* gsc = (const uint8_t*)gs[e] + (size_t)row * (K / 16);
+    const uint8_t* usc = (const uint8_t*)us[e] + (size_t)row * (K / 16);
+    float g2 = gglob[e], u2 = uglob[e];
+    const bf16* xr = x + (size_t)(r / k) * ldx;
+    float ag = 0.0f, au = 0.0f;
+    // 32 values (16 bytes) per lane per step, two scale groups
+    for (int c = lane * 32; c < K; c += 1024) {
+        uint4 gv = __ldg((const uint4*)(g + c / 2));
+        uint4 uv = __ldg((const uint4*)(u + c / 2));
+        ag = fp4_dot16(make_uint2(gv.x, gv.y), fp8_e4m3(gsc[c / 16]) * g2, xr + c, ag);
+        ag = fp4_dot16(make_uint2(gv.z, gv.w), fp8_e4m3(gsc[c / 16 + 1]) * g2, xr + c + 16, ag);
+        au = fp4_dot16(make_uint2(uv.x, uv.y), fp8_e4m3(usc[c / 16]) * u2, xr + c, au);
+        au = fp4_dot16(make_uint2(uv.z, uv.w), fp8_e4m3(usc[c / 16 + 1]) * u2, xr + c + 16, au);
+    }
+    ag = warp_sum(ag);
+    au = warp_sum(au);
+    if (lane == 0) a[(size_t)r * inter + row] = f2b(rb(silu_f(rb(ag))) * rb(au));
+}
+
+// down for each route, the weighted sum over the token's routes (slot order), the shared
+// expert, and the final add:
+//   routed = rb( sum_j rb( rb(down_e . a[t*k+j]) * w[t*k+j] ) )
+//   sh     = rb( rb(sh_down . rb(rb(silu(gsh)) * ush)) * sg )
+//   y[t,i] = rb( routed + sh )
+// One warp per (t, i). inter multiple of 512.
+__global__ void __launch_bounds__(256) moe_down_fp4(bf16* y, const bf16* a, const int* expert, const float* weight, int k,
+                                                   const uint64_t* dw, const uint64_t* ds, const float* dglob, int D, int inter,
+                                                   const bf16* sh_down, const bf16* gsh, const bf16* ush, int ldsh, const bf16* sg, int ldsg, int n) {
+    size_t wid = (blockIdx.x * (size_t)blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (wid >= (size_t)n * D) return;
+    int t = wid / D, i = wid % D;
+    float routed = 0.0f;
+    for (int j = 0; j < k; j++) {
+        int r = t * k + j;
+        int e = expert[r];
+        const uint8_t* w = (const uint8_t*)dw[e] + (size_t)i * (inter / 2);
+        const uint8_t* sc = (const uint8_t*)ds[e] + (size_t)i * (inter / 16);
+        float d2 = dglob[e];
+        float acc = 0.0f;
+        for (int c = lane * 16; c < inter; c += 512) acc = fp4_dot16(__ldg((const uint2*)(w + c / 2)), fp8_e4m3(sc[c / 16]) * d2, a + (size_t)r * inter + c, acc);
+        acc = warp_sum(acc);
+        routed += rb(rb(acc) * weight[r]);
+    }
+    // shared expert (bf16 weights), SwiGLU formed on the fly
+    float acc = 0.0f;
+    const bf16* wr = sh_down + (size_t)i * inter;
+    for (int c = lane * 8; c < inter; c += 256) {
+        float wf[8], gf[8], uf[8];
+        unpack8(__ldg((const uint4*)(wr + c)), wf);
+        unpack8(*(const uint4*)(gsh + (size_t)t * ldsh + c), gf);
+        unpack8(*(const uint4*)(ush + (size_t)t * ldsh + c), uf);
+#pragma unroll
+        for (int e = 0; e < 8; e++) acc = fmaf(rb(rb(silu_f(gf[e])) * uf[e]), wf[e], acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        float sh = rb(rb(acc) * b2f(sg[(size_t)t * ldsg]));
+        y[(size_t)t * D + i] = f2b(rb(routed) + sh);
+    }
+}
+
+// 16 FP4 values (8 bytes) -> 16 bf16 (rb(e2m1 * sc)) into shared memory.
+__device__ __forceinline__ void fp4x16_to_smem(bf16* dst, uint2 v, float sc) {
+    const uint32_t ws[2] = {v.x, v.y};
+#pragma unroll
+    for (int q = 0; q < 2; q++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) dst[8 * q + e] = f2b(e2m1f(ws[q] >> (4 * e)) * sc);
+}
+
+// gate+up+SwiGLU for every tile. grid (inter / GG_BN, max tiles), 128 threads.
+// a[pos, c] = rb( rb(silu(rb(gate_e . x_tok))) * rb(up_e . x_tok) ), pos = sorted position.
+__global__ void __launch_bounds__(128) moe_gg_gateup_fp4(bf16* a, const bf16* x, int ldx, const int* sorted, int k,
+                                                    const int* tile_expert, const int* tile_row0, const int* tile_rows, const int* ntiles,
+                                                    const uint64_t* gw, const uint64_t* gs, const uint64_t* uw, const uint64_t* us,
+                                                    const float* gglob, const float* uglob, int inter, int K) {
+    using namespace nvcuda;
+    int t = blockIdx.y;
+    if (t >= ntiles[0]) return;
+    int e = tile_expert[t], row0 = tile_row0[t], rows = tile_rows[t];
+    int n0 = blockIdx.x * GG_BN;
+    __shared__ __align__(32) bf16 As[GG_BM * GG_LD];
+    __shared__ __align__(32) bf16 Bg[GG_BN * GG_LD];
+    __shared__ __align__(32) bf16 Bu[GG_BN * GG_LD];
+    __shared__ __align__(32) float Cs[2][GG_BM * GG_BN];
+    __shared__ int tok[GG_BM];
+    int tid = threadIdx.x, warp = tid >> 5;
+    if (tid < GG_BM) tok[tid] = tid < rows ? sorted[row0 + tid] / k : -1;
+    __syncthreads();
+    const uint8_t* G = (const uint8_t*)gw[e];
+    const uint8_t* U = (const uint8_t*)uw[e];
+    const uint8_t* GS = (const uint8_t*)gs[e];
+    const uint8_t* US = (const uint8_t*)us[e];
+    float g2 = gglob[e], u2 = uglob[e];
+    int wr = (warp >> 1) * 16, wc = (warp & 1) * 32;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> cg[2], cu[2];
+    for (int j = 0; j < 2; j++) { wmma::fill_fragment(cg[j], 0.0f); wmma::fill_fragment(cu[j], 0.0f); }
+    // loaders: A 32x32 bf16 = 128 x uint4 (8 bf16); B 64x32 fp4 = 128 x 8 bytes
+    int ar = tid >> 2, ac = (tid & 3) * 8;
+    int br = tid >> 1, bc = (tid & 1) * 16;
+    for (int k0 = 0; k0 < K; k0 += GG_BK) {
+        int tk = tok[ar];
+        uint4 av = tk >= 0 ? *(const uint4*)(x + (size_t)tk * ldx + k0 + ac) : make_uint4(0, 0, 0, 0);
+        *(uint4*)(As + ar * GG_LD + ac) = av;
+        int row = n0 + br;
+        size_t off = ((size_t)row * K + k0 + bc) / 2, so = ((size_t)row * K + k0 + bc) / 16;
+        fp4x16_to_smem(Bg + br * GG_LD + bc, __ldg((const uint2*)(G + off)), fp8_e4m3(GS[so]) * g2);
+        fp4x16_to_smem(Bu + br * GG_LD + bc, __ldg((const uint2*)(U + off)), fp8_e4m3(US[so]) * u2);
+        __syncthreads();
+        for (int kk = 0; kk < GG_BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, As + wr * GG_LD + kk, GG_LD);
+            for (int j = 0; j < 2; j++) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, Bg + (wc + 16 * j) * GG_LD + kk, GG_LD);
+                wmma::mma_sync(cg[j], fa, fb, cg[j]);
+                wmma::load_matrix_sync(fb, Bu + (wc + 16 * j) * GG_LD + kk, GG_LD);
+                wmma::mma_sync(cu[j], fa, fb, cu[j]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int j = 0; j < 2; j++) {
+        wmma::store_matrix_sync(Cs[0] + wr * GG_BN + wc + 16 * j, cg[j], GG_BN, wmma::mem_row_major);
+        wmma::store_matrix_sync(Cs[1] + wr * GG_BN + wc + 16 * j, cu[j], GG_BN, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (int i = tid; i < GG_BM * GG_BN; i += blockDim.x) {
+        int r = i / GG_BN, c = i % GG_BN;
+        if (r < rows) a[(size_t)(row0 + r) * inter + n0 + c] = f2b(rb(silu_f(rb(Cs[0][i]))) * rb(Cs[1][i]));
+    }
+}
+
+// down for every tile: y[route, c] = rb(down_e . a[pos]) (rows of y by route index).
+// grid (D / GG_BN, max tiles), 128 threads.
+__global__ void __launch_bounds__(128) moe_gg_down_fp4(bf16* y, const bf16* a, const int* sorted,
+                                                  const int* tile_expert, const int* tile_row0, const int* tile_rows, const int* ntiles,
+                                                  const uint64_t* dw, const uint64_t* ds, const float* dglob, int D, int inter) {
+    using namespace nvcuda;
+    int t = blockIdx.y;
+    if (t >= ntiles[0]) return;
+    int e = tile_expert[t], row0 = tile_row0[t], rows = tile_rows[t];
+    int n0 = blockIdx.x * GG_BN;
+    __shared__ __align__(32) bf16 As[GG_BM * GG_LD];
+    __shared__ __align__(32) bf16 Bs[GG_BN * GG_LD];
+    __shared__ __align__(32) float Cs[GG_BM * GG_BN];
+    int tid = threadIdx.x, warp = tid >> 5;
+    const uint8_t* W = (const uint8_t*)dw[e];
+    const uint8_t* WS = (const uint8_t*)ds[e];
+    float d2 = dglob[e];
+    int wr = (warp >> 1) * 16, wc = (warp & 1) * 32;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> cacc[2];
+    for (int j = 0; j < 2; j++) wmma::fill_fragment(cacc[j], 0.0f);
+    int ar = tid >> 2, ac = (tid & 3) * 8;
+    int br = tid >> 1, bc = (tid & 1) * 16;
+    for (int k0 = 0; k0 < inter; k0 += GG_BK) {
+        uint4 av = ar < rows ? *(const uint4*)(a + (size_t)(row0 + ar) * inter + k0 + ac) : make_uint4(0, 0, 0, 0);
+        *(uint4*)(As + ar * GG_LD + ac) = av;
+        int row = n0 + br;
+        size_t col = (size_t)row * inter + k0 + bc;
+        fp4x16_to_smem(Bs + br * GG_LD + bc, __ldg((const uint2*)(W + col / 2)), fp8_e4m3(WS[col / 16]) * d2);
+        __syncthreads();
+        for (int kk = 0; kk < GG_BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, As + wr * GG_LD + kk, GG_LD);
+            for (int j = 0; j < 2; j++) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, Bs + (wc + 16 * j) * GG_LD + kk, GG_LD);
+                wmma::mma_sync(cacc[j], fa, fb, cacc[j]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int j = 0; j < 2; j++) wmma::store_matrix_sync(Cs + wr * GG_BN + wc + 16 * j, cacc[j], GG_BN, wmma::mem_row_major);
+    __syncthreads();
+    for (int i = tid; i < GG_BM * GG_BN; i += blockDim.x) {
+        int r = i / GG_BN, c = i % GG_BN;
+        if (r < rows) y[(size_t)sorted[row0 + r] * D + n0 + c] = f2b(Cs[i]);
+    }
+}
+
 // out[t, i] = rb( sum_j rb(y[t*k + j, i] * w[t*k + j]) ), slot order.
 __global__ void moe_combine_k(bf16* out, const bf16* y, const float* w, int n, int D, int k) {
     size_t total = (size_t)n * D;

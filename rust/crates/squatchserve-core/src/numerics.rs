@@ -41,6 +41,72 @@ pub fn round_bf16_f64(x: f64) -> f64 {
     round_bf16(x as f32) as f64
 }
 
+/// E2M1 (FP4) values: bit 3 is the sign, bits 0-2 index the magnitudes.
+pub const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+
+/// The effective bf16 weight of NVFP4 column `i` of a packed row
+/// (`LinearWeight::Nvfp4`).
+pub fn nvfp4_weight(packed: &[u8], scales: &[u8], global: f32, i: usize) -> f32 {
+    let b = packed[i / 2];
+    let nib = if i % 2 == 0 { b & 0xF } else { b >> 4 };
+    round_bf16(E2M1[nib as usize] * (fp8_e4m3_to_f32(scales[i / 16]) * global))
+}
+
+/// The nearest E4M3 value (ties to even), saturating at ±448; NaN stays NaN.
+pub fn f32_to_fp8_e4m3(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7F;
+    }
+    let sign: u8 = if v.is_sign_negative() { 0x80 } else { 0 };
+    let a = v.abs();
+    if a >= 464.0 {
+        return sign | 0x7E; // beyond halfway to the next step: saturate
+    }
+    let code = if a < 0.015625 {
+        // subnormals (and 0): steps of 2^-9; code q is q * 2^-9 (q = 8 is 2^-6)
+        let q = a * 512.0; // exact: a power-of-two scaling
+        let f = q.floor();
+        let frac = q - f;
+        (if frac > 0.5 || (frac == 0.5 && f as u32 % 2 == 1) { f + 1.0 } else { f }) as u8
+    } else {
+        // normals: round the f32 mantissa to 3 bits, ties to even
+        let bits = a.to_bits();
+        let lsb = (bits >> 20) & 1;
+        let bits = bits + 0x7FFFF + lsb;
+        let e = ((bits >> 23) as i32) - 127 + 7;
+        let m = (bits >> 20) & 7;
+        if e > 15 || (e == 15 && m == 7) {
+            0x7E
+        } else {
+            ((e as u32) << 3 | m) as u8
+        }
+    };
+    sign | code
+}
+
+/// FP8 block quantization of a row-major `[rows, cols]` matrix: per block
+/// of `block` the scale is amax / 448. Returns (E4M3 bytes, float32 scales
+/// `[ceil(rows/b0), ceil(cols/b1)]`).
+pub fn quantize_fp8_block(v: &[f32], rows: usize, cols: usize, block: [usize; 2]) -> (Vec<u8>, Vec<f32>) {
+    let (b0, b1) = (block[0], block[1]);
+    let (sr, sc) = (rows.div_ceil(b0), cols.div_ceil(b1));
+    let mut scales = vec![1.0f32; sr * sc];
+    for (bi, s) in scales.iter_mut().enumerate() {
+        let (r0, c0) = ((bi / sc) * b0, (bi % sc) * b1);
+        let mut amax = 0.0f32;
+        for r in r0..(r0 + b0).min(rows) {
+            for &x in &v[r * cols + c0..r * cols + (c0 + b1).min(cols)] {
+                amax = amax.max(x.abs());
+            }
+        }
+        if amax > 0.0 {
+            *s = amax / 448.0;
+        }
+    }
+    let q = v.iter().enumerate().map(|(i, &x)| f32_to_fp8_e4m3(x / scales[(i / cols / b0) * sc + (i % cols) / b1])).collect();
+    (q, scales)
+}
+
 /// FP8 E4M3 ("float8_e4m3fn": no infinities, 0x7F/0xFF are NaN) -> float32.
 /// Exact: every E4M3 value is representable in bfloat16 and float32.
 #[inline(always)]
@@ -132,5 +198,27 @@ mod tests {
                 assert_eq!(round_bf16(v), v);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fp8_encode_tests {
+    use super::*;
+    #[test]
+    fn encode_matches_the_nearest_value() {
+        // every value round-trips, and midpoints go to the even code
+        for c in 0u8..=0x7E {
+            let v = fp8_e4m3_to_f32(c);
+            assert_eq!(f32_to_fp8_e4m3(v), c, "{v}");
+            assert_eq!(f32_to_fp8_e4m3(-v), c | 0x80, "-{v}");
+            if c < 0x7E {
+                let mid = (v + fp8_e4m3_to_f32(c + 1)) / 2.0;
+                let want = if c % 2 == 0 { c } else { c + 1 };
+                assert_eq!(f32_to_fp8_e4m3(mid), want, "midpoint after {v}");
+                let near = mid - (fp8_e4m3_to_f32(c + 1) - v) / 8.0;
+                assert_eq!(f32_to_fp8_e4m3(near), c, "just below the midpoint after {v}");
+            }
+        }
+        assert_eq!(f32_to_fp8_e4m3(1000.0), 0x7E);
     }
 }

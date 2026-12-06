@@ -162,6 +162,66 @@ struct PackedExperts {
     block: [usize; 2],
 }
 
+/// NVFP4 experts: pointer tables like PackedExperts (scales are E4M3
+/// bytes, one per 16 columns) plus each matrix's global scale.
+struct PackedFp4 {
+    gate_w: CudaBuf,
+    gate_s: CudaBuf,
+    up_w: CudaBuf,
+    up_s: CudaBuf,
+    down_w: CudaBuf,
+    down_s: CudaBuf,
+    gate_g: CudaBuf,
+    up_g: CudaBuf,
+    down_g: CudaBuf,
+    inter: usize,
+    hidden: usize,
+}
+
+/// Packed experts in either format.
+#[derive(Clone, Copy)]
+enum Packed<'a> {
+    Fp8(&'a PackedExperts),
+    Fp4(&'a PackedFp4),
+}
+
+impl<'a> Packed<'a> {
+    fn of(set: &'a ExpertSet) -> Option<Packed<'a>> {
+        let p = set.packed.as_ref()?;
+        if let Some(q) = p.downcast_ref::<PackedExperts>() {
+            return Some(Packed::Fp8(q));
+        }
+        p.downcast_ref::<PackedFp4>().map(Packed::Fp4)
+    }
+    fn inter(&self) -> usize {
+        match self {
+            Packed::Fp8(q) => q.inter,
+            Packed::Fp4(q) => q.inter,
+        }
+    }
+    fn hidden(&self) -> usize {
+        match self {
+            Packed::Fp8(q) => q.hidden,
+            Packed::Fp4(q) => q.hidden,
+        }
+    }
+    /// The decode kernels' shape needs.
+    fn small_ok(&self) -> bool {
+        match self {
+            Packed::Fp8(q) => q.inter % 512 == 0 && q.block[1] % 16 == 0,
+            Packed::Fp4(q) => q.inter % 16 == 0 && q.hidden % 32 == 0,
+        }
+    }
+    /// The grouped kernels' shape needs.
+    fn grouped_ok(&self) -> bool {
+        let base = self.inter() % 64 == 0 && self.hidden() % 64 == 0;
+        match self {
+            Packed::Fp8(q) => base && q.block[1] % 16 == 0,
+            Packed::Fp4(_) => base,
+        }
+    }
+}
+
 /// Pinned host memory for uploads: each upload is copied here and sent with
 /// an async copy on the stream. When the ring wraps, the stream is drained
 /// first, so a region is never rewritten while its copy is still queued.
@@ -256,12 +316,12 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 46] = [
+const FUNCS: [&str; 50] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
-    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final",
+    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4",
 ];
 
 impl CudaBackend {
@@ -531,6 +591,7 @@ impl CudaBackend {
                 self.dequant(w, scale, *block, tmp.ptr)?;
                 self.gemm(x, n, k, tmp.ptr, m, y)
             }
+            LinearWeight::Nvfp4 { .. } => Err(Error::backend("the CUDA backend runs NVFP4 only for MoE experts (dense NVFP4 layers aren't supported)")),
         }
     }
 
@@ -649,10 +710,9 @@ impl CudaBackend {
 
     /// Routed experts for prompts: GPU routing, routes sorted by expert on
     /// the GPU, two grouped tensor-core GEMMs (kernels/fused.cu), combine.
-    fn moe_grouped(&self, x: &Tensor, p: &fused::MoeParams, pe: &PackedExperts) -> Result<Tensor> {
+    fn moe_grouped(&self, x: &Tensor, p: &fused::MoeParams, pe: Packed) -> Result<Tensor> {
         let (n, d) = shape2(x);
-        let (ne, k, inter) = (p.router.out_features(), p.top_k, pe.inter);
-        let b = pe.block;
+        let (ne, k, inter) = (p.router.out_features(), p.top_k, pe.inter());
         let r = n * k;
         let logits = self.act(&[n, ne])?;
         self.linear_into(self.ptr(x)?, n, p.router, self.ptr(&logits)?)?;
@@ -678,51 +738,27 @@ impl CudaBackend {
             &[Arg::P(sorted.ptr), Arg::P(te.ptr), Arg::P(t0.ptr), Arg::P(tr.ptr), Arg::P(nt.ptr), Arg::P(eb.ptr), Arg::I(r as i32), Arg::I(ne as i32)],
         )?;
         let a = self.alloc_raw(r * inter * 2, true)?;
-        self.launch(
-            "moe_gg_gateup",
-            ((inter / 64) as u32, max_tiles as u32),
-            128,
-            &[
-                Arg::P(a.ptr),
-                Arg::P(self.ptr(x)?),
-                Arg::I(d as i32),
-                Arg::P(sorted.ptr),
-                Arg::I(k as i32),
-                Arg::P(te.ptr),
-                Arg::P(t0.ptr),
-                Arg::P(tr.ptr),
-                Arg::P(nt.ptr),
-                Arg::P(pe.gate_w.ptr),
-                Arg::P(pe.gate_s.ptr),
-                Arg::P(pe.up_w.ptr),
-                Arg::P(pe.up_s.ptr),
-                Arg::I(inter as i32),
-                Arg::I(d as i32),
-                Arg::I(b[0] as i32),
-                Arg::I(b[1] as i32),
-            ],
-        )?;
+        let head = [Arg::P(a.ptr), Arg::P(self.ptr(x)?), Arg::I(d as i32), Arg::P(sorted.ptr), Arg::I(k as i32), Arg::P(te.ptr), Arg::P(t0.ptr), Arg::P(tr.ptr), Arg::P(nt.ptr)];
+        let (gname, gtail): (&'static str, Vec<Arg>) = match pe {
+            Packed::Fp8(q) => (
+                "moe_gg_gateup",
+                vec![Arg::P(q.gate_w.ptr), Arg::P(q.gate_s.ptr), Arg::P(q.up_w.ptr), Arg::P(q.up_s.ptr), Arg::I(inter as i32), Arg::I(d as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)],
+            ),
+            Packed::Fp4(q) => (
+                "moe_gg_gateup_fp4",
+                vec![Arg::P(q.gate_w.ptr), Arg::P(q.gate_s.ptr), Arg::P(q.up_w.ptr), Arg::P(q.up_s.ptr), Arg::P(q.gate_g.ptr), Arg::P(q.up_g.ptr), Arg::I(inter as i32), Arg::I(d as i32)],
+            ),
+        };
+        let gargs: Vec<Arg> = head.into_iter().chain(gtail).collect();
+        self.launch(gname, ((inter / 64) as u32, max_tiles as u32), 128, &gargs)?;
         let y = self.alloc_raw(r * d * 2, true)?;
-        self.launch(
-            "moe_gg_down",
-            ((d / 64) as u32, max_tiles as u32),
-            128,
-            &[
-                Arg::P(y.ptr),
-                Arg::P(a.ptr),
-                Arg::P(sorted.ptr),
-                Arg::P(te.ptr),
-                Arg::P(t0.ptr),
-                Arg::P(tr.ptr),
-                Arg::P(nt.ptr),
-                Arg::P(pe.down_w.ptr),
-                Arg::P(pe.down_s.ptr),
-                Arg::I(d as i32),
-                Arg::I(inter as i32),
-                Arg::I(b[0] as i32),
-                Arg::I(b[1] as i32),
-            ],
-        )?;
+        let dhead = [Arg::P(y.ptr), Arg::P(a.ptr), Arg::P(sorted.ptr), Arg::P(te.ptr), Arg::P(t0.ptr), Arg::P(tr.ptr), Arg::P(nt.ptr)];
+        let (dname, dtail): (&'static str, Vec<Arg>) = match pe {
+            Packed::Fp8(q) => ("moe_gg_down", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)]),
+            Packed::Fp4(q) => ("moe_gg_down_fp4", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::P(q.down_g.ptr), Arg::I(d as i32), Arg::I(inter as i32)]),
+        };
+        let dargs: Vec<Arg> = dhead.into_iter().chain(dtail).collect();
+        self.launch(dname, ((d / 64) as u32, max_tiles as u32), 128, &dargs)?;
         let out = self.act(&[n, d])?;
         self.launch("moe_combine_k", Self::grid_for(n * d), 256, &[Arg::P(self.ptr(&out)?), Arg::P(y.ptr), Arg::P(wb.ptr), Arg::I(n as i32), Arg::I(d as i32), Arg::I(k as i32)])?;
         Ok(out)
@@ -806,6 +842,41 @@ impl CudaBackend {
         Ok(out)
     }
 
+    /// Pointer tables for NVFP4 experts (see PackedFp4).
+    fn prepare_fp4(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        let mut cols: [Vec<u64>; 6] = Default::default();
+        let mut glob: [Vec<f32>; 3] = Default::default();
+        let (inter, hidden) = (experts[0].gate.out_features(), experts[0].gate.in_features());
+        for e in &experts {
+            if e.gate.out_features() != inter || e.up.out_features() != inter || e.gate.in_features() != hidden || e.down.in_features() != inter || e.down.out_features() != hidden {
+                return Err(Error::backend("NVFP4 experts of different shapes"));
+            }
+            for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
+                if let LinearWeight::Nvfp4 { w, scale, global } = lw {
+                    cols[2 * i].push(self.ptr(w)?);
+                    cols[2 * i + 1].push(self.ptr(scale)?);
+                    glob[i].push(*global);
+                }
+            }
+        }
+        let up = |v: &Vec<u64>| -> Result<CudaBuf> { self.upload_bytes(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(), false) };
+        let upf = |v: &Vec<f32>| -> Result<CudaBuf> { self.upload_bytes(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(), false) };
+        let packed = PackedFp4 {
+            gate_w: up(&cols[0])?,
+            gate_s: up(&cols[1])?,
+            up_w: up(&cols[2])?,
+            up_s: up(&cols[3])?,
+            down_w: up(&cols[4])?,
+            down_s: up(&cols[5])?,
+            gate_g: upf(&glob[0])?,
+            up_g: upf(&glob[1])?,
+            down_g: upf(&glob[2])?,
+            inter,
+            hidden,
+        };
+        Ok(ExpertSet { experts: Arc::new(experts), packed: Some(Arc::new(packed) as Arc<dyn std::any::Any + Send + Sync>) })
+    }
+
     /// Small-batch hyper-connection read (see fused::hc_read).
     fn hc_read_small(&self, hs: &Tensor, p: &squatchserve_core::fused::HcParams, down: &Tensor, up: &Tensor, inject: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>)> {
         let (n, c) = shape2(hs);
@@ -885,7 +956,7 @@ impl Backend for CudaBackend {
         let _g = self.enter()?;
         let v = &w.view;
         let bytes: std::borrow::Cow<[u8]> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
             (StDtype::BF16, DType::F32) => std::borrow::Cow::Owned(v.to_f32()?.iter().flat_map(|x| x.to_le_bytes()).collect()),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };
@@ -941,6 +1012,9 @@ impl Backend for CudaBackend {
 
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
         let _g = self.enter()?;
+        if !experts.is_empty() && experts.iter().all(|e| [&e.gate, &e.up, &e.down].iter().all(|w| matches!(w, LinearWeight::Nvfp4 { .. }))) {
+            return self.prepare_fp4(experts);
+        }
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
         let mut all_fp8 = true;
@@ -954,7 +1028,7 @@ impl Backend for CudaBackend {
                             meta = Some((w.shape[0], w.shape[1], *block));
                         }
                     }
-                    LinearWeight::Bf16(_) => all_fp8 = false,
+                    LinearWeight::Bf16(_) | LinearWeight::Nvfp4 { .. } => all_fp8 = false,
                 }
             }
         }
@@ -1269,7 +1343,7 @@ impl Backend for CudaBackend {
             .packed
             .as_ref()
             .and_then(|p| p.downcast_ref::<PackedExperts>())
-            .ok_or_else(|| Error::backend("the CUDA backend needs FP8 experts (Qwen's official FP8 checkpoint)"))?;
+            .ok_or_else(|| Error::backend("this CUDA path needs FP8 experts (Qwen's official FP8 checkpoint); NVFP4 experts run through the fused MoE op"))?;
         if pe.hidden != d {
             return Err(Error::backend("moe: hidden size doesn't match the experts"));
         }
@@ -1451,7 +1525,7 @@ impl Backend for CudaBackend {
 
     fn moe(&self, x: &Tensor, p: &fused::MoeParams) -> Result<Tensor> {
         let (n, d) = shape2(x);
-        let pe = p.experts.packed.as_ref().and_then(|q| q.downcast_ref::<PackedExperts>());
+        let pe = Packed::of(p.experts);
         let ne = p.router.out_features();
         let k = p.top_k;
         let shared = [p.router, p.sh_gate, p.sh_up, p.sh_gate_w, p.sh_down].map(bf16_ptr);
@@ -1460,7 +1534,7 @@ impl Backend for CudaBackend {
             && ne <= 1024
             && (1..=32).contains(&k)
             && shared.iter().all(Option::is_some)
-            && pe.is_some_and(|pe| pe.hidden == d && pe.inter % 512 == 0 && pe.block[1] % 16 == 0 && pe.inter == p.sh_gate.out_features())
+            && pe.is_some_and(|pe| pe.hidden() == d && pe.small_ok() && pe.inter() == p.sh_gate.out_features())
             && p.experts.experts.len() == ne;
         if !small_ok {
             let grouped_ok = n > SMALL_N
@@ -1468,7 +1542,7 @@ impl Backend for CudaBackend {
                 && (1..=32).contains(&k)
                 && bf16_ptr(p.router).is_some()
                 && p.experts.experts.len() == ne
-                && pe.is_some_and(|pe| pe.hidden == d && pe.inter % 64 == 0 && d % 64 == 0 && pe.block[1] % 16 == 0);
+                && pe.is_some_and(|pe| pe.hidden() == d && pe.grouped_ok());
             if grouped_ok {
                 let routed = {
                     let _g = self.enter()?;
@@ -1500,46 +1574,30 @@ impl Backend for CudaBackend {
             256,
             &[Arg::P(eb.ptr), Arg::P(wb.ptr), Arg::P(self.ptr(&logits)?), Arg::I(ne as i32), Arg::I(n as i32), Arg::I(ne as i32), Arg::I(k as i32), Arg::I(p.normalize as i32)],
         )?;
-        let inter = pe.inter;
+        let inter = pe.inter();
         let a = self.alloc_raw(n * k * inter * 2, true)?;
-        let b = pe.block;
-        self.launch(
-            "moe_gateup_fp8",
-            (inter.div_ceil(8) as u32, (n * k) as u32),
-            256,
-            &[
-                Arg::P(a.ptr),
-                Arg::P(self.ptr(x)?),
-                Arg::I(d as i32),
-                Arg::P(eb.ptr),
-                Arg::I(k as i32),
-                Arg::P(pe.gate_w.ptr),
-                Arg::P(pe.gate_s.ptr),
-                Arg::P(pe.up_w.ptr),
-                Arg::P(pe.up_s.ptr),
-                Arg::I(inter as i32),
-                Arg::I(d as i32),
-                Arg::I(b[0] as i32),
-                Arg::I(b[1] as i32),
-            ],
-        )?;
+        let head = [Arg::P(a.ptr), Arg::P(self.ptr(x)?), Arg::I(d as i32), Arg::P(eb.ptr), Arg::I(k as i32)];
+        let (gu_name, gu_tail): (&'static str, Vec<Arg>) = match pe {
+            Packed::Fp8(q) => (
+                "moe_gateup_fp8",
+                vec![Arg::P(q.gate_w.ptr), Arg::P(q.gate_s.ptr), Arg::P(q.up_w.ptr), Arg::P(q.up_s.ptr), Arg::I(inter as i32), Arg::I(d as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)],
+            ),
+            Packed::Fp4(q) => (
+                "moe_gateup_fp4",
+                vec![Arg::P(q.gate_w.ptr), Arg::P(q.gate_s.ptr), Arg::P(q.up_w.ptr), Arg::P(q.up_s.ptr), Arg::P(q.gate_g.ptr), Arg::P(q.up_g.ptr), Arg::I(inter as i32), Arg::I(d as i32)],
+            ),
+        };
+        let gu_args: Vec<Arg> = head.into_iter().chain(gu_tail).collect();
+        self.launch(gu_name, (inter.div_ceil(8) as u32, (n * k) as u32), 256, &gu_args)?;
         let y = self.act(&[n, d])?;
-        self.launch(
-            "moe_down_fp8",
-            ((n * d * 32).div_ceil(256) as u32, 1),
-            256,
-            &[
-                Arg::P(self.ptr(&y)?),
-                Arg::P(a.ptr),
-                Arg::P(eb.ptr),
-                Arg::P(wb.ptr),
-                Arg::I(k as i32),
-                Arg::P(pe.down_w.ptr),
-                Arg::P(pe.down_s.ptr),
-                Arg::I(d as i32),
-                Arg::I(inter as i32),
-                Arg::I(b[0] as i32),
-                Arg::I(b[1] as i32),
+        let (dn_name, dn_w): (&'static str, Vec<Arg>) = match pe {
+            Packed::Fp8(q) => ("moe_down_fp8", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)]),
+            Packed::Fp4(q) => ("moe_down_fp4", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::P(q.down_g.ptr), Arg::I(d as i32), Arg::I(inter as i32)]),
+        };
+        let dn_args: Vec<Arg> = [Arg::P(self.ptr(&y)?), Arg::P(a.ptr), Arg::P(eb.ptr), Arg::P(wb.ptr), Arg::I(k as i32)]
+            .into_iter()
+            .chain(dn_w)
+            .chain([
                 Arg::P(self.ptr(shared[4].unwrap())?),
                 Arg::P(self.ptr(&gsh)?),
                 Arg::P(self.ptr(&ush)?),
@@ -1547,8 +1605,9 @@ impl Backend for CudaBackend {
                 Arg::P(self.ptr(&sg)?),
                 Arg::I(1),
                 Arg::I(n as i32),
-            ],
-        )?;
+            ])
+            .collect();
+        self.launch(dn_name, ((n * d * 32).div_ceil(256) as u32, 1), 256, &dn_args)?;
         Ok(y)
     }
 

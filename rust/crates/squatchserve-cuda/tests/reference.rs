@@ -85,3 +85,23 @@ fn mtp_matches_greedy() {
         }
     }
 }
+
+/// NVFP4 weights (RadixArk/Qwen4-35B-A3B-NVFP4, experts in 4 bits) can't
+/// match the bf16 reference as closely as FP8 does, so they are held to a
+/// 4-bit tolerance: no clear-choice token may differ (differences only
+/// where the reference's own top two were close) and logits stay within 8
+/// of the reference. See ~/reports/cuda-speed-night1.md for the numbers.
+///   SQUATCHSERVE_NVFP4_DIR=<snapshot folder> cargo test -p squatchserve-cuda --release -- --ignored nvfp4
+#[test]
+#[ignore = "needs an NVIDIA GPU and the NVFP4 model (SQUATCHSERVE_NVFP4_DIR)"]
+fn nvfp4_within_4bit_tolerance() {
+    let dir = std::env::var_os("SQUATCHSERVE_NVFP4_DIR").expect("set SQUATCHSERVE_NVFP4_DIR to the NVFP4 snapshot folder");
+    let backend = squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU");
+    let report = run_suite(Arc::new(backend), dir.as_ref(), None, &mut std::io::stderr()).unwrap();
+    eprintln!("{}", report.summary());
+    for p in &report.prompts {
+        assert!(p.prompt_ids_match, "{}: prompt tokens differ", p.id);
+        assert!(p.mismatches.is_empty(), "{}: a clear-choice token differs: {:?}", p.id, p.mismatches);
+        assert!(p.max_logit_diff <= 8.0, "{}: logits off by {}", p.id, p.max_logit_diff);
+    }
+}

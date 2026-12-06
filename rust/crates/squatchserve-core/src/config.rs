@@ -154,17 +154,27 @@ impl Qwen4Config {
             None => None,
             Some(q) => {
                 let method = q.get("quant_method").and_then(Value::as_str).unwrap_or("");
-                if method != "fp8" {
-                    return Err(Error::model(format!("unsupported quantization {method:?} (this build reads Qwen's official FP8 checkpoint)")));
+                if method == "modelopt" {
+                    // NVIDIA ModelOpt: NVFP4 experts (read per tensor, see
+                    // LinearWeight::Nvfp4), everything else bf16 or FP8 tables
+                    let algo = q.get("quant_algo").and_then(Value::as_str).unwrap_or("");
+                    if algo != "MIXED_PRECISION" && algo != "NVFP4" {
+                        return Err(Error::model(format!("unsupported ModelOpt quantization {algo:?} (NVFP4 is supported)")));
+                    }
+                    None
+                } else {
+                    if method != "fp8" {
+                        return Err(Error::model(format!("unsupported quantization {method:?} (this build reads Qwen's official FP8 checkpoint or a ModelOpt NVFP4 one)")));
+                    }
+                    let b = q.get("weight_block_size").and_then(Value::as_array).ok_or_else(|| Error::model("fp8 without weight_block_size"))?;
+                    if b.len() != 2 {
+                        return Err(Error::model("bad weight_block_size"));
+                    }
+                    Some([
+                        b[0].as_i64().filter(|v| *v > 0).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
+                        b[1].as_i64().filter(|v| *v > 0).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
+                    ])
                 }
-                let b = q.get("weight_block_size").and_then(Value::as_array).ok_or_else(|| Error::model("fp8 without weight_block_size"))?;
-                if b.len() != 2 {
-                    return Err(Error::model("bad weight_block_size"));
-                }
-                Some([
-                    b[0].as_i64().filter(|v| *v > 0).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
-                    b[1].as_i64().filter(|v| *v > 0).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
-                ])
             }
         };
 
