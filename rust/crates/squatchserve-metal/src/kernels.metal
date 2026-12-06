@@ -12,6 +12,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// a*b + c must stay two roundings where the contract says so (e.g. the MLX
+// dequantization rb(scale·q + bias)): no fused multiply-add contraction.
+#pragma METAL fp contract(off)
+
 #define IP constant int* I [[buffer(20)]]
 #define FP constant float* F [[buffer(21)]]
 
@@ -54,6 +58,10 @@ struct WBf16 {
     device const ushort* w;
     int k;
     inline float at(int o, int c) const { return b2f(w[(ulong)o * k + c]); }
+    inline void load8(int o, int c, thread float* v) const {
+        device const ushort* p = w + (ulong)o * k + c;
+        for (int i = 0; i < 8; i++) v[i] = b2f(p[i]);
+    }
 };
 
 // FP8 E4M3 [m, k] with float32 block scales [ceil(m/b0), ceil(k/b1)].
@@ -63,6 +71,12 @@ struct WFp8 {
     device const float* s;
     int k, b0, b1, sc;
     inline float at(int o, int c) const { return rb(fp8_e4m3(w[(ulong)o * k + c]) * s[(o / b0) * sc + c / b1]); }
+    // 8 values from c (c % 8 == 0, b1 % 8 == 0: one scale)
+    inline void load8(int o, int c, thread float* v) const {
+        device const uchar* p = w + (ulong)o * k + c;
+        float sv = s[(o / b0) * sc + c / b1];
+        for (int i = 0; i < 8; i++) v[i] = rb(fp8_e4m3(p[i]) * sv);
+    }
 };
 
 // MLX affine quantization: `bits` per value packed little-endian into uint32
@@ -83,6 +97,20 @@ struct WAffine {
         int g = (o * (k / gs)) + c / gs;
         return rb(b2f(s[g]) * float(q) + b2f(bz[g]));
     }
+    // 8 values from c (c % 8 == 0, gs % 8 == 0: one group). 8 values are
+    // `bits` bytes: read them from at most two 32-bit words.
+    inline void load8(int o, int c, thread float* v) const {
+        ulong bitpos = ((ulong)o * k + c) * bits;
+        ulong word = bitpos >> 5;
+        uint sh = uint(bitpos & 31);
+        ulong two = (ulong)w[word];
+        if (sh + 8 * bits > 32) two |= (ulong)w[word + 1] << 32;
+        two >>= sh;
+        int g = (o * (k / gs)) + c / gs;
+        float sv = b2f(s[g]), bv = b2f(bz[g]);
+        uint mask = (1u << bits) - 1u;
+        for (int i = 0; i < 8; i++) v[i] = rb(sv * float(uint(two >> (i * bits)) & mask) + bv);
+    }
 };
 
 // ---------------------------------------------------------------- GEMM
@@ -96,28 +124,48 @@ struct WAffine {
 #define TK 32
 
 template <typename WL>
-inline void gemm_tile(WL wl, device const ushort* x, int x_cols, device const uint* xmap, int use_xmap,
+inline void gemm_tile_scalar(WL wl, device const ushort* x, int x_cols, device const uint* xmap, int use_xmap,
                       int row0, int nrows, int col0, int m, int k,
                       device ushort* y, int y_cols, device const uint* ymap, int use_ymap,
-                      threadgroup float* sh, uint tid, uint sg) {
+                      threadgroup float* sh, uint tid, uint sg, bool wl_vec8) {
     threadgroup float* Xs = sh;            // [TM][TK]
     threadgroup float* Ws = sh + TM * TK;  // [TN][TK]
     simdgroup_float8x8 acc[4][4];
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     int sr = sg / 2, sc = sg % 2;
+    // each thread fills 8 consecutive k of 2 rows of each tile per step
+    bool vec = (k % 8) == 0 && wl_vec8;
     for (int k0 = 0; k0 < k; k0 += TK) {
-        for (int e = tid; e < TM * TK; e += 128) {
-            int r = e / TK, c = e % TK;
-            float xv = 0.0f, wv = 0.0f;
-            if (r < nrows && k0 + c < k) {
-                int xr = use_xmap ? int(xmap[row0 + r]) : row0 + r;
-                xv = b2f(x[(ulong)xr * x_cols + k0 + c]);
+        if (vec) {
+            for (int e = tid; e < TM * TK / 8; e += 128) {
+                int r = e / (TK / 8), c = (e % (TK / 8)) * 8;
+                float xv[8], wv[8];
+                if (r < nrows && k0 + c < k) {
+                    int xr = use_xmap ? int(xmap[row0 + r]) : row0 + r;
+                    device const ushort* xp = x + (ulong)xr * x_cols + k0 + c;
+                    for (int i = 0; i < 8; i++) xv[i] = b2f(xp[i]);
+                } else {
+                    for (int i = 0; i < 8; i++) xv[i] = 0.0f;
+                }
+                int o = col0 + r;
+                if (o < m && k0 + c < k) wl.load8(o, k0 + c, wv);
+                else for (int i = 0; i < 8; i++) wv[i] = 0.0f;
+                for (int i = 0; i < 8; i++) { Xs[r * TK + c + i] = xv[i]; Ws[r * TK + c + i] = wv[i]; }
             }
-            int o = col0 + r;
-            if (o < m && k0 + c < k) wv = wl.at(o, k0 + c);
-            Xs[e] = xv;
-            Ws[e] = wv;
+        } else {
+            for (int e = tid; e < TM * TK; e += 128) {
+                int r = e / TK, c = e % TK;
+                float xv = 0.0f, wv = 0.0f;
+                if (r < nrows && k0 + c < k) {
+                    int xr = use_xmap ? int(xmap[row0 + r]) : row0 + r;
+                    xv = b2f(x[(ulong)xr * x_cols + k0 + c]);
+                }
+                int o = col0 + r;
+                if (o < m && k0 + c < k) wv = wl.at(o, k0 + c);
+                Xs[e] = xv;
+                Ws[e] = wv;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int kk = 0; kk < TK; kk += 8) {
@@ -142,6 +190,90 @@ inline void gemm_tile(WL wl, device const ushort* x, int x_cols, device const ui
     }
 }
 
+// Fast tile (k % 8 == 0 and 8-wide weight reads allowed): bf16 tiles in
+// threadgroup memory, bf16 x bf16 -> float32 simdgroup products (exact
+// products, float32 sums), double-buffered so the next tile's loads overlap
+// this tile's products.
+template <typename WL>
+inline void gemm_tile(WL wl, device const ushort* x, int x_cols, device const uint* xmap, int use_xmap,
+                      int row0, int nrows, int col0, int m, int k,
+                      device ushort* y, int y_cols, device const uint* ymap, int use_ymap,
+                      threadgroup float* sh, uint tid, uint sg, bool wl_vec8) {
+    if (!wl_vec8 || (k % 8) != 0) {
+        gemm_tile_scalar(wl, x, x_cols, xmap, use_xmap, row0, nrows, col0, m, k, y, y_cols, ymap, use_ymap, sh, tid, sg, false);
+        return;
+    }
+    threadgroup bfloat* buf = (threadgroup bfloat*)sh;  // [2][Xs | Ws], each TM*TK
+    const int T = TM * TK;
+    simdgroup_float8x8 acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    int sr = sg / 2, sc = sg % 2;
+    // this thread's two rows and 8 columns of each tile
+    int lr0 = tid / 4, lc = (tid % 4) * 8;
+    int xr[2];
+    for (int h = 0; h < 2; h++) {
+        int r = lr0 + h * 32;
+        xr[h] = r < nrows ? (use_xmap ? int(xmap[row0 + r]) : row0 + r) : -1;
+    }
+    float xv[2][8], wv[2][8];
+    auto fetch = [&](int k0) {
+        for (int h = 0; h < 2; h++) {
+            int c = k0 + lc;
+            if (xr[h] >= 0 && c < k) {
+                device const ushort* xp = x + (ulong)xr[h] * x_cols + c;
+                for (int i = 0; i < 8; i++) xv[h][i] = b2f(xp[i]);
+            } else {
+                for (int i = 0; i < 8; i++) xv[h][i] = 0.0f;
+            }
+            int o = col0 + lr0 + h * 32;
+            if (o < m && c < k) wl.load8(o, c, wv[h]);
+            else for (int i = 0; i < 8; i++) wv[h][i] = 0.0f;
+        }
+    };
+    auto stash = [&](int b) {
+        threadgroup bfloat* Xs = buf + b * 2 * T;
+        threadgroup bfloat* Ws = Xs + T;
+        for (int h = 0; h < 2; h++) {
+            int r = lr0 + h * 32;
+            for (int i = 0; i < 8; i++) {
+                Xs[r * TK + lc + i] = bfloat(xv[h][i]);
+                Ws[r * TK + lc + i] = bfloat(wv[h][i]);
+            }
+        }
+    };
+    fetch(0);
+    stash(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int b = 0;
+    for (int k0 = 0; k0 < k; k0 += TK) {
+        bool more = k0 + TK < k;
+        if (more) fetch(k0 + TK);  // global loads in flight during the products
+        threadgroup bfloat* Xs = buf + b * 2 * T;
+        threadgroup bfloat* Ws = Xs + T;
+        for (int kk = 0; kk < TK; kk += 8) {
+            simdgroup_bfloat8x8 a[4], bm[4];
+            for (int i = 0; i < 4; i++) simdgroup_load(a[i], Xs + (sr * 32 + i * 8) * TK + kk, TK);
+            for (int j = 0; j < 4; j++) simdgroup_load(bm[j], Ws + (sc * 32 + j * 8) * TK + kk, TK, ulong2(0, 0), true);
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        }
+        if (more) stash(b ^ 1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        b ^= 1;
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) simdgroup_store(acc[i][j], sh + (sr * 32 + i * 8) * TN + sc * 32 + j * 8, TN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = tid; e < TM * TN; e += 128) {
+        int r = e / TN, c = e % TN;
+        if (r < nrows && col0 + c < m) {
+            int yr = use_ymap ? int(ymap[row0 + r]) : row0 + r;
+            y[(ulong)yr * y_cols + col0 + c] = f2b(sh[e]);
+        }
+    }
+}
+
 // I: n, m, k
 kernel void gemm_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP,
                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -149,7 +281,7 @@ kernel void gemm_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[b
     int n = I[0], m = I[1], k = I[2];
     WBf16 wl = {w, k};
     int row0 = tg.y * TM;
-    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg);
+    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg, I[15] != 0);
 }
 
 // I: n, m, k, b0, b1
@@ -160,7 +292,7 @@ kernel void gemm_fp8(device ushort* y [[buffer(0)]], device const ushort* x [[bu
     int n = I[0], m = I[1], k = I[2];
     WFp8 wl = {w, s, k, I[3], I[4], (k + I[4] - 1) / I[4]};
     int row0 = tg.y * TM;
-    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg);
+    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg, I[15] != 0);
 }
 
 // I: n, m, k, bits, group
@@ -171,20 +303,27 @@ kernel void gemm_affine(device ushort* y [[buffer(0)]], device const ushort* x [
     int n = I[0], m = I[1], k = I[2];
     WAffine wl = {w, s, bz, k, I[3], I[4]};
     int row0 = tg.y * TM;
-    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg);
+    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg, I[15] != 0);
 }
 
 // ---------------------------------------------------------------- GEMV (few rows)
 
 // One simdgroup per output row, up to 8 input rows at once (decoding).
 #define GV_MAXN 8
+// Each lane takes 8 consecutive inputs per step (k % 8 == 0).
 template <typename WL>
 inline void gemv_row(WL wl, device const ushort* x, int x_stride, int n, int k, device ushort* y, int y_stride, int row, uint lane) {
     float acc[GV_MAXN];
     for (int t = 0; t < GV_MAXN; t++) acc[t] = 0.0f;
-    for (int c = lane; c < k; c += 32) {
-        float wv = wl.at(row, c);
-        for (int t = 0; t < n; t++) acc[t] += b2f(x[(ulong)t * x_stride + c]) * wv;
+    float wv[8];
+    for (int c = lane * 8; c < k; c += 256) {
+        wl.load8(row, c, wv);
+        for (int t = 0; t < n; t++) {
+            device const ushort* xr = x + (ulong)t * x_stride + c;
+            float a = 0.0f;
+            for (int i = 0; i < 8; i++) a += b2f(xr[i]) * wv[i];
+            acc[t] += a;
+        }
     }
     for (int t = 0; t < n; t++) {
         float v = simd_sum(acc[t]);
@@ -193,33 +332,28 @@ inline void gemv_row(WL wl, device const ushort* x, int x_stride, int n, int k, 
 }
 
 // I: n, m, k
-kernel void gemv_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP,
-                      uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    int n = I[0], m = I[1], k = I[2];
-    int row = tg * 8 + sg;
-    if (row >= m) return;
+// Grid (ceil(m/8), ceil(n/8)): 8 output rows per threadgroup, 8 tokens per grid row.
+#define GEMV_ARGS uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+#define GEMV_SETUP int n = I[0], m = I[1], k = I[2]; int row = tg.x * 8 + sg; if (row >= m) return; \
+    int t0 = tg.y * GV_MAXN; int nn = min(GV_MAXN, n - t0); device const ushort* xs = x + (ulong)t0 * k; device ushort* ys = y + (ulong)t0 * m;
+kernel void gemv_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP, GEMV_ARGS) {
+    GEMV_SETUP
     WBf16 wl = {w, k};
-    gemv_row(wl, x, k, n, k, y, m, row, lane);
+    gemv_row(wl, xs, k, nn, k, ys, m, row, lane);
 }
 
 kernel void gemv_fp8(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uchar* w [[buffer(2)]],
-                     device const float* s [[buffer(3)]], IP,
-                     uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    int n = I[0], m = I[1], k = I[2];
-    int row = tg * 8 + sg;
-    if (row >= m) return;
+                     device const float* s [[buffer(3)]], IP, GEMV_ARGS) {
+    GEMV_SETUP
     WFp8 wl = {w, s, k, I[3], I[4], (k + I[4] - 1) / I[4]};
-    gemv_row(wl, x, k, n, k, y, m, row, lane);
+    gemv_row(wl, xs, k, nn, k, ys, m, row, lane);
 }
 
 kernel void gemv_affine(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* w [[buffer(2)]],
-                        device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP,
-                        uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    int n = I[0], m = I[1], k = I[2];
-    int row = tg * 8 + sg;
-    if (row >= m) return;
+                        device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP, GEMV_ARGS) {
+    GEMV_SETUP
     WAffine wl = {w, s, bz, k, I[3], I[4]};
-    gemv_row(wl, x, k, n, k, y, m, row, lane);
+    gemv_row(wl, xs, k, nn, k, ys, m, row, lane);
 }
 
 // ---------------------------------------------------------------- MoE
@@ -254,10 +388,15 @@ inline WAffine aff_of(device const ExpertAffine& e, int which, int inter, int hi
 template <typename WL>
 inline void gate_up_row(WL g, WL u, device const ushort* xr, int k, uint lane, thread float& ag, thread float& au, int row) {
     float a1 = 0.0f, a2 = 0.0f;
-    for (int c = lane; c < k; c += 32) {
-        float xv = b2f(xr[c]);
-        a1 += xv * g.at(row, c);
-        a2 += xv * u.at(row, c);
+    float gv[8], uv[8];
+    for (int c = lane * 8; c < k; c += 256) {
+        g.load8(row, c, gv);
+        u.load8(row, c, uv);
+        for (int i = 0; i < 8; i++) {
+            float xv = b2f(xr[c + i]);
+            a1 += xv * gv[i];
+            a2 += xv * uv[i];
+        }
     }
     ag = simd_sum(a1);
     au = simd_sum(a2);
@@ -309,9 +448,9 @@ kernel void moe_gemm(device ushort* y [[buffer(0)]], device const ushort* x [[bu
     int m = which == 2 ? hidden : inter, k = which == 2 ? inter : hidden;
     int use_map = which == 2 ? 0 : 1;
     if (I[7] == 0)
-        gemm_tile(fp8_of(ef[e], which, inter, hidden, I[2], I[3]), x, k, rtok, use_map, start, cnt, tg.y * TN, m, k, y, m, rtok, 0, sh, tid, sg);
+        gemm_tile(fp8_of(ef[e], which, inter, hidden, I[2], I[3]), x, k, rtok, use_map, start, cnt, tg.y * TN, m, k, y, m, rtok, 0, sh, tid, sg, I[15] != 0);
     else
-        gemm_tile(aff_of(ea[e], which, inter, hidden, I[4], I[5], I[6]), x, k, rtok, use_map, start, cnt, tg.y * TN, m, k, y, m, rtok, 0, sh, tid, sg);
+        gemm_tile(aff_of(ea[e], which, inter, hidden, I[4], I[5], I[6]), x, k, rtok, use_map, start, cnt, tg.y * TN, m, k, y, m, rtok, 0, sh, tid, sg, I[15] != 0);
 }
 
 // out[t] = rb( sum over the token's routes (slot order) of rb(y[r] * w[r]) ). I: n, d
@@ -653,6 +792,84 @@ kernel void attention(device ushort* out [[buffer(0)]], device const ushort* q [
     }
 }
 
+// Split version for few queries (decoding): grid (n*heads, splits). Split s
+// takes keys [a + s*chunk, a + (s+1)*chunk) of the query's list and writes
+// its partial softmax (max, sum, sum of p·v) to `part`; attention_merge
+// combines the splits. I: heads, kv_heads, hd, splits. F: scale
+kernel void attention_part(device float* part [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* kc [[buffer(2)]],
+                           device const ushort* vc [[buffer(3)]], device const uint* keys [[buffer(4)]], device const uint* off [[buffer(5)]], IP, FP,
+                           uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    int heads = I[0], kv_heads = I[1], hd = I[2], splits = I[3];
+    float scale = F[0];
+    int i = tg.x / heads, h = tg.x % heads, sp = tg.y;
+    int kh = h / (heads / kv_heads);
+    int per = hd / 32;
+    ulong qcols = (ulong)heads * hd, kcols = (ulong)kv_heads * hd;
+    float qv[MAX_PER], acc[MAX_PER];
+    for (int e = 0; e < per; e++) { qv[e] = b2f(q[i * qcols + h * hd + lane * per + e]); acc[e] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    uint a0 = off[i], b0 = off[i + 1];
+    uint chunk = (b0 - a0 + splits - 1) / splits;
+    uint a = a0 + sp * chunk, b = min(b0, a + chunk);
+    for (uint kk = a + sg; kk < b; kk += ATT_SG) {
+        ulong p = keys[kk];
+        device const ushort* kr = kc + p * kcols + kh * hd + lane * per;
+        float d = 0.0f;
+        for (int e = 0; e < per; e++) d += qv[e] * b2f(kr[e]);
+        d = simd_sum(d) * scale;
+        float mn = max(m, d);
+        float corr = precise::exp(m - mn), w = precise::exp(d - mn);
+        device const ushort* vr = vc + p * kcols + kh * hd + lane * per;
+        for (int e = 0; e < per; e++) acc[e] = acc[e] * corr + w * b2f(vr[e]);
+        l = l * corr + w;
+        m = mn;
+    }
+    threadgroup float sm[ATT_SG], sl[ATT_SG];
+    threadgroup float sacc[ATT_SG * 512];
+    if (lane == 0) { sm[sg] = m; sl[sg] = l; }
+    for (int e = 0; e < per; e++) sacc[sg * 512 + lane * per + e] = acc[e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float M = -INFINITY;
+        for (int w = 0; w < ATT_SG; w++) M = max(M, sm[w]);
+        float L = 0.0f;
+        float o[MAX_PER];
+        for (int e = 0; e < per; e++) o[e] = 0.0f;
+        for (int w = 0; w < ATT_SG; w++) {
+            if (sl[w] == 0.0f) continue;
+            float f = precise::exp(sm[w] - M);
+            L += sl[w] * f;
+            for (int e = 0; e < per; e++) o[e] += sacc[w * 512 + lane * per + e] * f;
+        }
+        device float* dst = part + ((ulong)tg.x * splits + sp) * (hd + 2);
+        if (lane == 0) { dst[0] = M; dst[1] = L; }
+        for (int e = 0; e < per; e++) dst[2 + lane * per + e] = o[e];
+    }
+}
+
+// One simdgroup per (query, head): out = rb(sum_s o_s e^(m_s - M) / sum_s l_s e^(m_s - M)).
+// I: heads, kv_heads, hd, splits
+kernel void attention_merge(device ushort* out [[buffer(0)]], device const float* part [[buffer(1)]], IP,
+                            uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    int hd = I[2], splits = I[3];
+    device const float* src = part + (ulong)tg * splits * (hd + 2);
+    float M = -INFINITY;
+    for (int s = 0; s < splits; s++) if (src[s * (hd + 2) + 1] > 0.0f) M = max(M, src[s * (hd + 2)]);
+    float L = 0.0f;
+    for (int s = 0; s < splits; s++) {
+        float l = src[s * (hd + 2) + 1];
+        if (l > 0.0f) L += l * precise::exp(src[s * (hd + 2)] - M);
+    }
+    for (int e = lane; e < hd; e += 32) {
+        float o = 0.0f;
+        for (int s = 0; s < splits; s++) {
+            float l = src[s * (hd + 2) + 1];
+            if (l > 0.0f) o += src[s * (hd + 2) + 2 + e] * precise::exp(src[s * (hd + 2)] - M);
+        }
+        out[(ulong)tg * hd + e] = f2b(o / L);
+    }
+}
+
 // s[i, g] = sum_h relu(q_ih . k_g) / sqrt(d). One simdgroup per (i, g). I: n, groups, heads, d
 kernel void index_scores(device float* out [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* keys [[buffer(2)]], IP,
                          uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -692,3 +909,4 @@ kernel void ple_gate(device ushort* out [[buffer(0)]], device const ushort* k [[
     float sgm = rb(sigmoid_f(a));
     for (int i = tid; i < d; i += nt) out[base + i] = f2b(sgm * b2f(value[(ulong)row * d + i]));
 }
+

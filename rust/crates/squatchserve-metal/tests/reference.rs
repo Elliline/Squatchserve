@@ -37,3 +37,38 @@ fn mlx_quantized_ops_match_the_cpu_backend() {
     eprintln!("{}", squatchserve_core::conformance::report(&results));
     assert!(results.iter().all(|r| r.ok), "some Metal affine ops differ from the CPU backend");
 }
+
+/// Long key lists take the split (flash-decoding) path; compare with the CPU.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn long_attention_matches_the_cpu_backend() {
+    use squatchserve_core::backend::*;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let (h, hkv, hd, cap) = (16usize, 2usize, 256usize, 3000usize);
+    let mut seed = 7u64;
+    let mut rnd = |n: usize| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                squatchserve_core::numerics::f32_to_bf16_bits(((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 4.0)
+            })
+            .collect()
+    };
+    let (k, v, q) = (rnd(cap * hkv * hd), rnd(cap * hkv * hd), rnd(2 * h * hd));
+    let groups: Vec<u32> = (0..700u32).filter(|g| g % 3 != 1).collect();
+    let queries = vec![
+        AttnQuery { pos: 2047, keys: KeySelection::Causal },
+        AttnQuery { pos: 2999, keys: KeySelection::Groups(Arc::new(groups)) },
+    ];
+    let run = |be: &dyn Backend| -> Vec<f32> {
+        let kt = be.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
+        let vt = be.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
+        let qt = be.upload(HostData::Bf16(&q), &[2, h * hd]).unwrap();
+        let o = be.attention(&qt, &kt, &vt, &queries, h, hkv, hd, 4, 0.0625).unwrap();
+        be.to_host_f32(&o).unwrap()
+    };
+    let (a, b) = (run(&gpu), run(&cpu));
+    let off = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > (x.abs().max(y.abs()) * (1.0 / 128.0)).max(1e-3)).count();
+    assert!(off * 200 <= a.len(), "{off} of {} values differ", a.len());
+}

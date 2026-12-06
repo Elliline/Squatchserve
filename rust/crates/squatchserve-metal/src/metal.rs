@@ -18,7 +18,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 1] = ["ple_gate"];
+const EXTRA_KERNELS: [&str; 3] = ["ple_gate", "attention_part", "attention_merge"];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
 const CHUNK: usize = 256 << 20;
@@ -30,9 +30,9 @@ const POOL_LIMIT: usize = 4 << 30;
 /// Largest host array passed inline with `setBytes` (Metal's limit is 4 KB).
 const INLINE_BYTES: usize = 4096;
 /// Rows at or below which `linear` uses the matrix-vector kernels.
-const GEMV_MAX_ROWS: usize = 8;
+const GEMV_MAX_ROWS: usize = 32;
 /// MoE routes at or below which experts are read route by route (decoding).
-const MOE_GEMV_MAX_ROUTES: usize = 64;
+const MOE_GEMV_MAX_ROUTES: usize = 256;
 
 unsafe extern "C" {
     fn getpagesize() -> i32;
@@ -160,6 +160,8 @@ struct Rec {
     inflight: Vec<Obj>,
     /// GPU seconds of finished command buffers (for the speed report).
     gpu_seconds: f64,
+    /// Profiling (SQUATCHSERVE_METAL_PROFILE=1): GPU seconds and calls per kernel.
+    profile: Option<HashMap<String, (f64, u64)>>,
 }
 
 /// Packed per-layer expert table for the MoE kernels.
@@ -255,7 +257,10 @@ impl MetalBackend {
                     device,
                     queue,
                     pipes,
-                    rec: Mutex::new(Rec::default()),
+                    rec: Mutex::new(Rec {
+                        profile: std::env::var_os("SQUATCHSERVE_METAL_PROFILE").map(|_| HashMap::new()),
+                        ..Rec::default()
+                    }),
                     pool,
                     chunks: Mutex::new(HashMap::new()),
                     device_name,
@@ -265,6 +270,16 @@ impl MetalBackend {
                 })
             }
         })
+    }
+
+    /// The profile (kernel, GPU seconds, calls), largest first, and reset it.
+    pub fn take_profile(&self) -> Vec<(String, f64, u64)> {
+        let mut v: Vec<(String, f64, u64)> = match self.rec.lock() {
+            Ok(mut r) => r.profile.as_mut().map(|p| p.drain().map(|(k, (t, c))| (k, t, c)).collect()).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v
     }
 
     /// GPU seconds spent in finished command buffers since the last call.
@@ -484,6 +499,17 @@ impl MetalBackend {
             msg!(enc, self.s.dispatch_threadgroups, MTLSize::new(grid.0, grid.1, 1) => MTLSize, MTLSize::new(threads, 1, 1) => MTLSize; ());
         }
         drop(staging); // back to the pool, tagged with this command buffer
+        if r.profile.is_some() {
+            // one command buffer per dispatch, so its GPU time is this kernel's
+            let before = r.gpu_seconds;
+            self.sync(r)?;
+            let dt = r.gpu_seconds - before;
+            if let Some(p) = r.profile.as_mut() {
+                let e = p.entry(name.to_string()).or_insert((0.0, 0));
+                e.0 += dt;
+                e.1 += 1;
+            }
+        }
         r.dispatches += 1;
         self.dispatch_count.fetch_add(1, Ordering::Relaxed);
         if r.dispatches >= COMMIT_EVERY {
@@ -506,22 +532,31 @@ impl MetalBackend {
         let (n, k) = (x.rows(), x.cols());
         let m = w.out_features();
         let (ni, mi, ki) = (i32_of(n, "rows")?, i32_of(m, "outputs")?, i32_of(k, "inputs")?);
-        let small = n <= GEMV_MAX_ROWS;
-        let grid = if small { (m.div_ceil(8), 1) } else { (m.div_ceil(64), n.div_ceil(64)) };
+        // the matrix-vector kernels read 8 inputs at a time (and FP8 scales per 8)
+        let vec_ok = k % 8 == 0 && match w {
+            LinearWeight::Fp8Block { block, .. } => block[1] % 8 == 0,
+            // 8 values of 2..=6 or 8 bits always lie within two 32-bit words; 7 bits may not
+            LinearWeight::Affine { group, bits, .. } => group % 8 == 0 && *bits != 7,
+            LinearWeight::Bf16(_) => true,
+        };
+        let small = n <= GEMV_MAX_ROWS && vec_ok;
+        let grid = if small { (m.div_ceil(8), n.div_ceil(8)) } else { (m.div_ceil(64), n.div_ceil(64)) };
+        // I[15]: the tile kernels may read 8 inputs at a time
+        let v8 = vec_ok as i32;
         let threads = if small { 256 } else { 128 };
         match w {
             LinearWeight::Bf16(t) => {
                 if t.dtype != DType::BF16 {
                     return Err(Error::backend("linear: bf16 weight has the wrong dtype"));
                 }
-                self.dispatch(r, if small { "gemv_bf16" } else { "gemm_bf16" }, &[B::T(y), B::T(x), B::T(t)], &[ni, mi, ki], &[], grid, threads, &[])
+                self.dispatch(r, if small { "gemv_bf16" } else { "gemm_bf16" }, &[B::T(y), B::T(x), B::T(t)], &[ni, mi, ki, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v8], &[], grid, threads, &[])
             }
             LinearWeight::Fp8Block { w: wt, scale, block } => {
                 if wt.dtype != DType::U8 || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || block[0] == 0 || block[1] == 0 {
                     return Err(Error::backend("linear: FP8 weight or scales have the wrong shape"));
                 }
                 let (b0, b1) = (i32_of(block[0], "block")?, i32_of(block[1], "block")?);
-                self.dispatch(r, if small { "gemv_fp8" } else { "gemm_fp8" }, &[B::T(y), B::T(x), B::T(wt), B::T(scale)], &[ni, mi, ki, b0, b1], &[], grid, threads, &[])
+                self.dispatch(r, if small { "gemv_fp8" } else { "gemm_fp8" }, &[B::T(y), B::T(x), B::T(wt), B::T(scale)], &[ni, mi, ki, b0, b1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v8], &[], grid, threads, &[])
             }
             LinearWeight::Affine { w: wt, scales, biases, bits, group, .. } => {
                 check_affine(wt, scales, biases, *bits, *group, m, k)?;
@@ -531,7 +566,7 @@ impl MetalBackend {
                 }
                 let (bi, gi) = (i32_of(*bits, "bits")?, i32_of(*group, "group")?);
                 let name = if small { "gemv_affine" } else { "gemm_affine" };
-                self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi], &[], grid, threads, &[])
+                self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v8], &[], grid, threads, &[])
             }
         }
     }
@@ -577,16 +612,20 @@ impl MetalBackend {
             Ok(())
         };
         let bad = || Error::backend("experts of one layer differ in shape or format");
+        // the MoE kernels read 8 inputs at a time
+        if inter % 8 != 0 || hidden % 8 != 0 {
+            return Err(Error::backend("expert sizes must be multiples of 8"));
+        }
         let (kind, q) = match &first.gate {
-            LinearWeight::Fp8Block { block, .. } => (0, [i32_of(block[0], "block")?, i32_of(block[1], "block")?, 0]),
-            LinearWeight::Affine { bits, group, .. } => {
+            LinearWeight::Fp8Block { block, .. } if block[1] % 8 == 0 && block[0] > 0 => (0, [i32_of(block[0], "block")?, i32_of(block[1], "block")?, 0]),
+            LinearWeight::Affine { bits, group, .. } if *group % 8 == 0 && *bits != 7 => {
                 let bits_d = match &first.down {
-                    LinearWeight::Affine { bits, .. } => *bits,
+                    LinearWeight::Affine { bits, group: gd, .. } if *bits != 7 && gd == group => *bits,
                     _ => return Err(bad()),
                 };
                 (1, [i32_of(*bits, "bits")?, i32_of(bits_d, "bits")?, i32_of(*group, "group")?])
             }
-            LinearWeight::Bf16(_) => return Err(Error::backend("bf16 experts are not packed")),
+            _ => return Err(Error::backend("these experts are not in a form the Metal MoE kernels read")),
         };
         for e in experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
@@ -1075,11 +1114,32 @@ impl Backend for MetalBackend {
         }
         let out = self.act(&[n, qc])?;
         let mut r = self.lock()?;
+        let longest = off.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0) as usize;
+        let ints = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?];
+        // few queries over many keys (decoding): split each query's keys so the
+        // whole GPU works on it, then merge the partial softmaxes
+        let splits = if n * heads < 256 && longest >= 512 { longest.div_ceil(256).min(32) } else { 1 };
+        if splits > 1 {
+            let part = self.alloc(n * heads * splits * (head_dim + 2) * 4, false)?;
+            let iv = [ints[0], ints[1], ints[2], splits as i32];
+            self.dispatch(
+                &mut r,
+                "attention_part",
+                &[B::M(&part), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&keys)), B::H(bytes_of(&off))],
+                &iv,
+                &[scale],
+                (n * heads, splits),
+                256,
+                &[],
+            )?;
+            self.dispatch(&mut r, "attention_merge", &[B::T(&out), B::M(&part)], &iv, &[], (n * heads, 1), 32, &[])?;
+            return Ok(out);
+        }
         self.dispatch(
             &mut r,
             "attention",
             &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&keys)), B::H(bytes_of(&off))],
-            &[i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?],
+            &ints,
             &[scale],
             (n * heads, 1),
             256,
@@ -1133,11 +1193,12 @@ impl Backend for MetalBackend {
         }
         // the kernels read `I` as [inter, hidden, b0, b1, bits_gu, bits_d, gs, kind, which]
         let (inter_i, d_i) = (i32_of(inter, "inter")?, i32_of(d, "hidden")?);
-        let ints = |which: i32| -> [i32; 9] {
+        // I[15] = 1: packing checked that 8-wide reads are safe
+        let ints = |which: i32| -> [i32; 16] {
             if pe.kind == 0 {
-                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which]
+                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which, 0, 0, 0, 0, 0, 0, 1]
             } else {
-                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which]
+                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which, 0, 0, 0, 0, 0, 0, 1]
             }
         };
         // y_row[i]: the row of Y holding route i's expert output

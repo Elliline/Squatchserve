@@ -120,6 +120,28 @@ fn main() {
             let info = squatchserve_core::backend::Backend::info(backend.as_ref());
             println!("GPU memory in use: {:.1} GB of {:.1} GB", (info.memory_total.unwrap_or(0) - info.memory_free.unwrap_or(0)) as f64 / 1e9, info.memory_total.unwrap_or(0) as f64 / 1e9);
         }
+        "profile" => {
+            // per-kernel GPU time (run with SQUATCHSERVE_METAL_PROFILE=1)
+            let np = num(3, 2048);
+            let ids = prompt_ids(&engine, np);
+            let mut st = engine.model.new_state(np + 64).unwrap();
+            let logits = engine.prefill(&mut st, &ids, None).unwrap();
+            let show = |title: &str, per: usize| {
+                let p = backend.take_profile();
+                let total: f64 = p.iter().map(|x| x.1).sum();
+                println!("{title}: GPU {:.1} ms", total * 1e3 / per as f64);
+                for (k, t, c) in p.iter().take(14) {
+                    println!("  {k:<18} {:>9.2} ms {:>5.1}%  {:>7} calls", t * 1e3 / per as f64, 100.0 * t / total, c / per as u64);
+                }
+            };
+            show(&format!("prompt {np} tokens"), 1);
+            let mut id = argmax(&logits);
+            for _ in 0..16 {
+                let l = engine.model.forward(&mut st, &[id], None).unwrap();
+                id = argmax(&l);
+            }
+            show("decode, per token", 16);
+        }
         "breakdown" => {
             let np = num(3, 2048);
             let ids = prompt_ids(&engine, np);
