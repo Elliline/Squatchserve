@@ -108,6 +108,11 @@ impl Default for LoadOptions {
     }
 }
 
+/// With `WeightFormat::Q4`, the last this many layers (and the MTP head)
+/// keep their experts in FP8, as llama.cpp's UD-Q4_K_M keeps them at 5-6 bits:
+/// the layers nearest the output cost the most accuracy at 4 bits.
+pub const Q4_FP8_LAYERS: usize = 8;
+
 /// Storage for the checkpoint's bf16 matrices. Only `Bf16` is exact (what
 /// the reference suite checks); the others trade accuracy for speed, since
 /// writing a token reads every active weight once. The MoE router and the
@@ -122,8 +127,12 @@ pub enum WeightFormat {
     Fp8,
     /// int8, one float32 scale per 128 columns: 8.25 bits a weight.
     Q8,
-    /// int4, one float32 scale per 32 columns: 5 bits a weight; the routed
-    /// experts (FP8 in the checkpoint) are converted to int4 too.
+    /// The 4-bit profile (like llama.cpp's Q4_K_M, a mix): the routed
+    /// experts' gate and up projections in int4 with one float32 scale per 32
+    /// columns (5 bits a weight, scales fitted per group), except in the last
+    /// `Q4_FP8_LAYERS` layers; the experts' down projections as stored (FP8);
+    /// the dense weights in int8 (as `Q8`). The experts' gate and up are most
+    /// of the model; the rest is what costs the most accuracy at 4 bits.
     Q4,
 }
 
@@ -145,10 +154,18 @@ impl WeightFormat {
             WeightFormat::Q4 => "q4",
         }
     }
-    /// (bits, group) of the integer formats.
+    /// (bits, group) of the dense weights in the integer formats.
     pub fn quant(&self) -> Option<(u32, usize)> {
         match self {
-            WeightFormat::Q8 => Some((8, 128)),
+            WeightFormat::Q8 | WeightFormat::Q4 => Some((8, 128)),
+            _ => None,
+        }
+    }
+
+    /// (bits, group) of the routed experts' gate and up projections, when
+    /// they are converted (FP8 in the checkpoint) to integers.
+    pub fn expert_quant(&self) -> Option<(u32, usize)> {
+        match self {
             WeightFormat::Q4 => Some((4, 32)),
             _ => None,
         }
@@ -156,8 +173,9 @@ impl WeightFormat {
 }
 
 /// Symmetric integer quantization of a row-major bf16 matrix (see
-/// `LinearWeight::Quant`): per group, scale = largest |w| / qmax and
-/// q = round(w / scale) (qmax 127 or 7). Returns (bytes, scales).
+/// `LinearWeight::Quant`): per group, 8 bits: scale = largest |w| / 127 and
+/// q = round(w / scale); 4 bits: levels -8..7 with a fitted scale (`fit_int4`).
+/// Returns (bytes, scales).
 pub fn quantize_int(bf16: &[u8], m: usize, k: usize, bits: u32, group: usize) -> (Vec<u8>, Vec<f32>) {
     quantize_int_with(|i| crate::numerics::bf16_to_f32(u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]])), m, k, bits, group)
 }
@@ -195,13 +213,26 @@ fn quantize_int_with(w: impl Fn(usize) -> f32 + Sync, m: usize, k: usize, bits: 
             sc.spawn(move || {
                 for (rl, (qrow, srow)) in qs.chunks_mut(row_bytes).zip(ss.chunks_mut(gpr)).enumerate() {
                     let r = ti * per + rl;
+                    let mut xs = vec![0f32; group];
+                    let mut lv = vec![0i32; group];
                     for (g, sv) in srow.iter_mut().enumerate() {
                         let cols = g * group..(g + 1) * group;
-                        let amax = cols.clone().map(|c| w(r * k + c).abs()).fold(0f32, f32::max);
-                        let scale = if amax > 0.0 && amax.is_finite() { amax / qmax } else { 1.0 };
+                        for (j, c) in cols.clone().enumerate() {
+                            xs[j] = w(r * k + c);
+                        }
+                        let scale = if bits == 4 {
+                            fit_int4(&xs, &mut lv)
+                        } else {
+                            let amax = xs.iter().map(|x| x.abs()).fold(0f32, f32::max);
+                            let scale = if amax > 0.0 && amax.is_finite() { amax / qmax } else { 1.0 };
+                            for (l, &x) in lv.iter_mut().zip(&xs) {
+                                *l = (x / scale).round().clamp(-qmax, qmax) as i32;
+                            }
+                            scale
+                        };
                         *sv = scale;
-                        for c in cols {
-                            let v = (w(r * k + c) / scale).round().clamp(-qmax, qmax) as i32;
+                        for (j, c) in cols.enumerate() {
+                            let v = lv[j];
                             if bits == 8 {
                                 qrow[c] = v as i8 as u8;
                             } else {
@@ -215,6 +246,43 @@ fn quantize_int_with(w: impl Fn(usize) -> f32 + Sync, m: usize, k: usize, bits: 
         }
     });
     (q, scales)
+}
+
+/// One group of 4-bit weights: levels -8..7 and a scale, chosen to make
+/// the x²-weighted squared error small (as llama.cpp's make_qx_quants):
+/// try scales around (signed extreme) / -8, round, refit the scale by least
+/// squares, keep the best. Returns the scale; the levels go to `lv`.
+fn fit_int4(xs: &[f32], lv: &mut [i32]) -> f32 {
+    let mut ext = 0f32;
+    for &x in xs {
+        if x.abs() > ext.abs() {
+            ext = x;
+        }
+    }
+    if ext == 0.0 || !ext.is_finite() {
+        lv.iter_mut().for_each(|l| *l = 0);
+        return 1.0;
+    }
+    let wts: Vec<f64> = xs.iter().map(|&x| (x as f64) * (x as f64)).collect();
+    let mut best = (f64::NEG_INFINITY, 0f64);
+    let mut l = vec![0i32; xs.len()];
+    // (step -10 is plain rounding with scale |extreme| / 7, so the result is
+    // never worse than that)
+    for step in -10..=9 {
+        let iscale = -(8.0 + 0.1 * step as f64) / ext as f64;
+        let (mut sumlx, mut suml2) = (0f64, 0f64);
+        for (j, &x) in xs.iter().enumerate() {
+            l[j] = (iscale * x as f64).round().clamp(-8.0, 7.0) as i32;
+            sumlx += wts[j] * x as f64 * l[j] as f64;
+            suml2 += wts[j] * (l[j] * l[j]) as f64;
+        }
+        // with the least-squares scale sumlx/suml2, the error falls by sumlx²/suml2
+        if suml2 > 0.0 && sumlx * sumlx / suml2 > best.0 {
+            best = (sumlx * sumlx / suml2, sumlx / suml2);
+            lv.copy_from_slice(&l);
+        }
+    }
+    best.1 as f32
 }
 
 /// FP8 E4M3 with one scale per `block` (rows x columns) of a row-major
@@ -361,10 +429,10 @@ impl Loader<'_> {
     }
 
     /// A routed expert's linear: as `linear`, and with `WeightFormat::Q4` the
-    /// checkpoint's FP8 experts become int4 too (8 -> 5 bits a weight).
-    fn expert_linear(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
-        if self.weights == WeightFormat::Q4 {
-            let (bits, group) = (4, 32);
+    /// checkpoint's FP8 gate and up projections become int4 (8 -> 5 bits a
+    /// weight) unless `keep` (down projections, and the last layers' experts).
+    fn expert_linear(&self, prefix: &str, out: usize, inp: usize, keep: bool) -> Result<LinearWeight> {
+        if let Some((bits, group)) = self.weights.expert_quant().filter(|_| !keep) {
             let v = self.ck.get(&format!("{prefix}.weight"))?;
             if v.dtype == StDtype::F8E4M3 {
                 let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{prefix} is FP8 but config.json has no FP8 block size")))?;
@@ -374,7 +442,7 @@ impl Loader<'_> {
                     let scale: Vec<f32> = sv.bytes().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
                     let (q, sc) = quantize_int_fp8(v.bytes(), &scale, out, inp, block, bits, group);
                     return Ok(LinearWeight::Quant {
-                        w: self.be.upload(HostData::U8(&q), &[out, inp / 2])?,
+                        w: self.be.upload(HostData::U8(&q), &[out, inp * bits as usize / 8])?,
                         scale: self.be.upload(HostData::F32(&sc), &[out, inp / group])?,
                         bits,
                         group,
@@ -461,16 +529,17 @@ impl Loader<'_> {
         })
     }
 
-    fn moe(&self, p: &str) -> Result<MoeWeights> {
+    /// `small`: the 4-bit format may convert these experts' gate and up.
+    fn moe(&self, p: &str, small: bool) -> Result<MoeWeights> {
         let c = self.cfg;
         let d = c.hidden_size;
         let mut experts = Vec::with_capacity(c.num_experts);
         for e in 0..c.num_experts {
             let ep = format!("{p}.experts.{e}");
             experts.push(Expert {
-                gate: self.expert_linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d)?,
-                up: self.expert_linear(&format!("{ep}.up_proj"), c.moe_intermediate, d)?,
-                down: self.expert_linear(&format!("{ep}.down_proj"), d, c.moe_intermediate)?,
+                gate: self.expert_linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d, !small)?,
+                up: self.expert_linear(&format!("{ep}.up_proj"), c.moe_intermediate, d, !small)?,
+                down: self.expert_linear(&format!("{ep}.down_proj"), d, c.moe_intermediate, true)?,
             });
         }
         Ok(MoeWeights {
@@ -638,7 +707,8 @@ impl Model {
                 attn_hc: l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
                 mixer,
                 mlp_hc: l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
-                moe: l.moe(&format!("{p}.mlp"))?,
+                // the last Q4_FP8_LAYERS layers keep their experts as stored
+                moe: l.moe(&format!("{p}.mlp"), i + Q4_FP8_LAYERS < cfg.num_layers)?,
                 ple,
             });
         }
@@ -652,7 +722,7 @@ impl Model {
                     l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
                     l.attention(&format!("{p}.self_attn"))?,
                     l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
-                    l.moe(&format!("{p}.mlp"))?,
+                    l.moe(&format!("{p}.mlp"), false)?,
                 ));
             }
             Some(MtpWeights {
@@ -1268,17 +1338,31 @@ mod quant_tests {
         let (m, k) = (5usize, 256usize);
         let vals: Vec<f32> = (0..m * k).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 300.0 * if i % 64 == 0 { 9.0 } else { 1.0 }).collect();
         let bytes: Vec<u8> = vals.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect();
-        for (bits, group, qmax) in [(8u32, 128usize, 127i32), (4, 32, 7)] {
+        for (bits, group) in [(8u32, 128usize), (4, 32)] {
             let (q, sc) = quantize_int(&bytes, m, k, bits, group);
             assert_eq!(q.len(), m * k * bits as usize / 8);
             assert_eq!(sc.len(), m * k / group);
             for r in 0..m {
-                for c in 0..k {
-                    let w = bf16_to_f32(f32_to_bf16_bits(vals[r * k + c]));
-                    let qv = LinearWeight::quant_value(&q, bits, k, r, c);
-                    assert!(qv.abs() <= qmax, "q {qv} out of range");
-                    let s = sc[r * (k / group) + c / group];
-                    assert!((qv as f32 * s - w).abs() <= s * 0.5 + 1e-6, "bits {bits} r {r} c {c}: {} vs {w}", qv as f32 * s);
+                for g in 0..k / group {
+                    let s = sc[r * (k / group) + g];
+                    // x²-weighted squared error, and the same with plain rounding (scale amax / qmax)
+                    let ws: Vec<f32> = (g * group..(g + 1) * group).map(|c| bf16_to_f32(f32_to_bf16_bits(vals[r * k + c]))).collect();
+                    let qmax = if bits == 8 { 127.0f32 } else { 7.0 };
+                    let plain = ws.iter().map(|w| w.abs()).fold(0f32, f32::max) / qmax;
+                    let (mut err, mut err_plain) = (0f64, 0f64);
+                    for (j, &w) in ws.iter().enumerate() {
+                        let qv = LinearWeight::quant_value(&q, bits, k, r, g * group + j);
+                        if bits == 8 {
+                            assert!(qv.abs() <= 127, "q {qv} out of range");
+                            assert!((qv as f32 * s - w).abs() <= s * 0.5 + 1e-6, "bits 8 r {r}: {} vs {w}", qv as f32 * s);
+                        } else {
+                            assert!((-8..=7).contains(&qv), "q {qv} out of range");
+                        }
+                        let wt = (w as f64) * (w as f64);
+                        err += wt * ((qv as f32 * s - w) as f64).powi(2);
+                        err_plain += wt * ((((w / plain).round().clamp(-qmax, qmax)) * plain - w) as f64).powi(2);
+                    }
+                    assert!(err <= err_plain * (1.0 + 1e-6) + 1e-12, "bits {bits} r {r} g {g}: error {err} > plain rounding's {err_plain}");
                 }
             }
         }

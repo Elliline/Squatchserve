@@ -1,0 +1,187 @@
+{
+ "_comment": "Quality baselines of the lossy weight formats (squatchserve_core::quality), per backend, measured on Halo on 2026-12-06 against each backend's own exact model. 'llama-q4_k_m' is llama.cpp's Qwen4-35B-A3B-UD-Q4_K_M (Vulkan build, llama-perplexity -c 1024 --kl-divergence-base), scored against the same exact model. A format that scores worse than its line here fails the backend's quality test.",
+ "rocm": {
+  "bf16": {
+   "texts": {
+    "prose": {
+     "ppl": 4.750729148221875,
+     "kl": 0.0,
+     "top1": 1.0,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.59886458840523,
+     "kl": 0.0,
+     "top1": 1.0,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  },
+  "llama-q4_k_m": {
+   "texts": {
+    "prose": {
+     "ppl": 4.666566716398674,
+     "kl": 0.04734706016087378,
+     "top1": 0.9041095890410958,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.6070232158466629,
+     "kl": 0.0165250209467909,
+     "top1": 0.9628180039138943,
+     "scored": 1533
+    }
+   },
+   "facts": 0,
+   "facts_of": 0
+  },
+  "fp8": {
+   "texts": {
+    "prose": {
+     "ppl": 4.801768663181744,
+     "kl": 0.03924856243069878,
+     "top1": 0.9070450097847358,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.60824983198008,
+     "kl": 0.01527346550927785,
+     "top1": 0.9699934768427919,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  },
+  "q8": {
+   "texts": {
+    "prose": {
+     "ppl": 4.732352527378019,
+     "kl": 0.03330648207597762,
+     "top1": 0.9217221135029354,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.6167897893164285,
+     "kl": 0.010777454397474209,
+     "top1": 0.9804305283757339,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  },
+  "q4": {
+   "texts": {
+    "prose": {
+     "ppl": 4.829277471166679,
+     "kl": 0.052786397273662786,
+     "top1": 0.9050880626223092,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.610611132496043,
+     "kl": 0.016542167331744767,
+     "top1": 0.9673842139595564,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  }
+ },
+ "vulkan": {
+  "bf16": {
+   "texts": {
+    "prose": {
+     "ppl": 4.764932846425512,
+     "kl": 0.0,
+     "top1": 1.0,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.6081775254822044,
+     "kl": 0.0,
+     "top1": 1.0,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  },
+  "llama-q4_k_m": {
+   "texts": {
+    "prose": {
+     "ppl": 4.666566716398674,
+     "kl": 0.04510897003477651,
+     "top1": 0.9080234833659491,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.6070232158466629,
+     "kl": 0.014764092814193414,
+     "top1": 0.9673842139595564,
+     "scored": 1533
+    }
+   },
+   "facts": 0,
+   "facts_of": 0
+  },
+  "fp8": {
+   "texts": {
+    "prose": {
+     "ppl": 4.734199280786221,
+     "kl": 0.042097361932960355,
+     "top1": 0.9001956947162426,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.6218414702093054,
+     "kl": 0.015405877979476661,
+     "top1": 0.964122635355512,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  },
+  "q8": {
+   "texts": {
+    "prose": {
+     "ppl": 4.759650590441284,
+     "kl": 0.031704747482752156,
+     "top1": 0.9187866927592955,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.6001298863242763,
+     "kl": 0.00968404446816913,
+     "top1": 0.9726027397260274,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  },
+  "q4": {
+   "texts": {
+    "prose": {
+     "ppl": 4.830118429096961,
+     "kl": 0.053815664235915876,
+     "top1": 0.901174168297456,
+     "scored": 1022
+    },
+    "code": {
+     "ppl": 1.6085980091427423,
+     "kl": 0.01604741907754786,
+     "top1": 0.9673842139595564,
+     "scored": 1533
+    }
+   },
+   "facts": 5,
+   "facts_of": 5
+  }
+ }
+}

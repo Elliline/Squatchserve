@@ -21,6 +21,7 @@ pub mod json;
 pub mod model;
 pub mod numerics;
 pub mod profiler;
+pub mod quality;
 pub mod ple;
 pub mod reference;
 pub mod safetensors;

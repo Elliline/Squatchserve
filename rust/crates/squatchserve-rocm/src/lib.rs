@@ -151,8 +151,21 @@ struct PackedExperts {
     inter: usize,
     hidden: usize,
     block: [usize; 2],
-    /// (bits, group) for integer experts, (0, 0) for FP8
+    /// (bits, group) of the gate and up projections if integer, (0, 0) for FP8
     quant: (u32, usize),
+    /// the same for down (the 4-bit format keeps down in FP8)
+    down_quant: (u32, usize),
+}
+
+impl PackedExperts {
+    /// (bits, group) of projection `which` (0 gate, 1 up, 2 down)
+    fn quant_of(&self, which: usize) -> (u32, usize) {
+        if which == 2 { self.down_quant } else { self.quant }
+    }
+    /// matrix-core kernel kind (1 FP8, 4 int4) of a (bits, group)
+    fn kind(q: (u32, usize)) -> u32 {
+        if q.0 == 0 { 1 } else { q.0 }
+    }
 }
 
 /// Small per-call arrays (token ids, key lists, routes) go into a ring of
@@ -608,9 +621,8 @@ impl RocmBackend {
         let tiles = ntiles + 4;
         let a = self.alloc_raw(r * inter * 2, true)?;
         let y = self.alloc_raw(r * d * 2, true)?;
-        let kind = if pe.quant.0 == 0 { 1 } else { 4 };
-        self.wmma_gemm_n(a.ptr, self.ptr(x)?, pe.gate_w.ptr, pe.gate_s.ptr, Some((pe.up_w.ptr, pe.up_s.ptr)), r, inter, d, pe.block, kind, pe.quant.1, Some((tiles, toks.ptr, 0, max_tiles)), ntiles)?;
-        self.wmma_gemm_n(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, None, r, d, inter, pe.block, kind, pe.quant.1, Some((tiles, 0, order.ptr, max_tiles)), ntiles)?;
+        self.wmma_gemm_n(a.ptr, self.ptr(x)?, pe.gate_w.ptr, pe.gate_s.ptr, Some((pe.up_w.ptr, pe.up_s.ptr)), r, inter, d, pe.block, PackedExperts::kind(pe.quant), pe.quant.1, Some((tiles, toks.ptr, 0, max_tiles)), ntiles)?;
+        self.wmma_gemm_n(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, None, r, d, inter, pe.block, PackedExperts::kind(pe.down_quant), pe.down_quant.1, Some((tiles, 0, order.ptr, max_tiles)), ntiles)?;
         let out = self.act(&[n, d])?;
         self.launch(
             "moe_combine_fixed",
@@ -714,7 +726,8 @@ impl RocmBackend {
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
             _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
         };
-        if pe.quant.0 == 0 {
+        let q = pe.quant_of(which);
+        if q.0 == 0 {
             return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.ptr, st.ptr, m, k, pe.block);
         }
         if !x_cols.is_multiple_of(8) {
@@ -728,7 +741,7 @@ impl RocmBackend {
             "qgemv4_route",
             (m.div_ceil(r) as u32, routes as u32),
             256,
-            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.ptr), Arg::P(st.ptr), Arg::I(m as i32), Arg::I(k as i32), Arg::I(pe.quant.1 as i32), Arg::I(x_cols as i32), Arg::I(r as i32)],
+            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.ptr), Arg::P(st.ptr), Arg::I(m as i32), Arg::I(k as i32), Arg::I(q.1 as i32), Arg::I(x_cols as i32), Arg::I(r as i32)],
         )
     }
 
@@ -915,8 +928,10 @@ impl Backend for RocmBackend {
         let _g = self.enter()?;
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
-        // every projection FP8, or every one int4 with the same group
-        let mut kind: Option<(u32, usize)> = None;
+        // gate and up: both FP8 or both int4 with the same group, in every
+        // expert; down likewise (it may differ from gate and up)
+        let mut kind: [Option<(u32, usize)>; 2] = [None, None];
+        let mut fp8_block: Option<[usize; 2]> = None;
         let mut packable = true;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
@@ -924,6 +939,9 @@ impl Backend for RocmBackend {
                     LinearWeight::Fp8Block { w, scale, block } => {
                         if i == 0 && meta.is_none() {
                             meta = Some((w.shape[0], w.shape[1], *block));
+                        }
+                        if *fp8_block.get_or_insert(*block) != *block {
+                            packable = false;
                         }
                         ((0, 0), w, scale)
                     }
@@ -938,16 +956,18 @@ impl Backend for RocmBackend {
                         continue;
                     }
                 };
-                if *kind.get_or_insert(k) != k {
+                if *kind[(i == 2) as usize].get_or_insert(k) != k {
                     packable = false;
                 }
                 cols[2 * i].push(self.ptr(wt)?);
                 cols[2 * i + 1].push(self.ptr(sc)?);
             }
         }
-        let quant = kind.unwrap_or((0, 0));
+        let quant = kind[0].unwrap_or((0, 0));
+        let down_quant = kind[1].unwrap_or((0, 0));
+        let meta = meta.map(|(i, h, b)| (i, h, fp8_block.unwrap_or(b)));
         let packed = match (packable, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (quant.0 != 0 || block[1] % 4 == 0) => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && ((quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<RocmBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     self.upload_bytes(&bytes, false)
@@ -963,6 +983,7 @@ impl Backend for RocmBackend {
                     hidden,
                     block,
                     quant,
+                    down_quant,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -1387,7 +1408,7 @@ impl Backend for RocmBackend {
             self.expert_gemv(pe, 1, u.ptr, self.ptr(x)?, d, rowb.ptr, expb.ptr, r)?;
             self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
             self.expert_gemv(pe, 2, y.ptr, a.ptr, inter, identb.ptr, expb.ptr, r)?;
-        } else if d.is_multiple_of(16) && inter.is_multiple_of(16) && (pe.quant.0 != 0 || pe.block[1].is_multiple_of(16)) {
+        } else if d.is_multiple_of(16) && inter.is_multiple_of(16) && ((pe.quant.0 != 0 && pe.down_quant.0 != 0) || pe.block[1].is_multiple_of(16)) {
             // Prompt reading, grouped: sort the routes by expert; one tiled
             // GEMM launch per projection covers every used expert.
             let b = pe.block;
@@ -1417,13 +1438,13 @@ impl Backend for RocmBackend {
             let a = self.alloc_raw(r * inter * 2, true)?;
             let xp = self.ptr(x)?;
             let fp8 = pe.quant.0 == 0;
+            let fp8_down = pe.down_quant.0 == 0;
             let grouped_in = Some((tilesb.ptr, toksb.ptr, 0, nt));
             let grouped_out = Some((tilesb.ptr, 0, orderb.ptr, nt));
-            if use_wmma() && d.is_multiple_of(32) && inter.is_multiple_of(32) && (fp8 || pe.quant.0 == 4) {
+            if use_wmma() && d.is_multiple_of(32) && inter.is_multiple_of(32) {
                 // matrix cores: gate, up and swiglu in one launch, then down
-                let kind = if fp8 { 1 } else { 4 };
-                self.wmma_gemm(a.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, Some((pe.up_w.ptr, pe.up_s.ptr)), r, inter, d, b, kind, pe.quant.1, grouped_in)?;
-                self.wmma_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, None, r, d, inter, b, kind, pe.quant.1, grouped_out)?;
+                self.wmma_gemm(a.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, Some((pe.up_w.ptr, pe.up_s.ptr)), r, inter, d, b, PackedExperts::kind(pe.quant), pe.quant.1, grouped_in)?;
+                self.wmma_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, None, r, d, inter, b, PackedExperts::kind(pe.down_quant), pe.down_quant.1, grouped_out)?;
             } else {
                 // gate and up: rows in sorted order, read from the token rows of x
                 let g = self.alloc_raw(r * inter * 2, true)?;
@@ -1432,9 +1453,9 @@ impl Backend for RocmBackend {
                 self.tile_gemm(u.ptr, xp, pe.up_w.ptr, pe.up_s.ptr, r, inter, d, b, grouped_in, fp8, pe.quant)?;
                 self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
                 // down: sorted rows of a, written back to each route's own row of y
-                self.tile_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, r, d, inter, b, grouped_out, fp8, pe.quant)?;
+                self.tile_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, r, d, inter, b, grouped_out, fp8_down, pe.down_quant)?;
             }
-        } else if pe.quant.0 != 0 {
+        } else if pe.quant.0 != 0 || pe.down_quant.0 != 0 {
             return Err(Error::backend("moe: int4 experts need sizes that are multiples of 16"));
         } else {
             // Prompt reading: one expert at a time, expanded to bf16, rocBLAS.
@@ -1491,7 +1512,7 @@ impl Backend for RocmBackend {
         let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
         let r = n * top_k;
         if let Some(pe) = packed.filter(|pe| {
-            gpu_ok && r > ROUTE_GEMV_MAX && use_wmma() && pe.hidden == d && d.is_multiple_of(32) && pe.inter.is_multiple_of(32) && (pe.quant.0 == 0 || pe.quant.0 == 4)
+            gpu_ok && r > ROUTE_GEMV_MAX && use_wmma() && pe.hidden == d && d.is_multiple_of(32) && pe.inter.is_multiple_of(32)
         }) {
             return self.moe_prompt_gpu(x, logits, pe, top_k, normalize);
         }

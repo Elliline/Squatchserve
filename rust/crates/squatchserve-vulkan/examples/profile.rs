@@ -21,9 +21,14 @@ fn main() {
     let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false, weights: std::env::var("SQUATCHSERVE_WEIGHTS").ok().and_then(|w| squatchserve_core::model::WeightFormat::parse(&w)).unwrap_or_default() }).unwrap();
     let ids: Vec<u32> = (0..plen as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     let mut st = model.new_state(plen + 80).unwrap();
-    // warm-up
-    let mut w = model.new_state(16).unwrap();
-    model.forward(&mut w, &ids[..8], None).unwrap();
+    // warm-up: the whole prompt once (first-use work such as the matrix-unit
+    // weight checks, memory pools, and the GPU clock's ramp)
+    for _ in 0..2 {
+        let mut w = model.new_state(plen + 8).unwrap();
+        for c in ids.chunks(2048) {
+            model.forward(&mut w, c, None).unwrap();
+        }
+    }
     be.take_profile();
     let t = Instant::now();
     let mut logits = Vec::new();

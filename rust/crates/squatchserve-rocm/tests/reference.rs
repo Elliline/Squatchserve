@@ -25,3 +25,21 @@ fn ops_match_the_cpu_backend() {
     eprintln!("{}", squatchserve_core::conformance::report(&results));
     assert!(results.iter().all(|r| r.ok), "some ROCm ops differ from the CPU backend");
 }
+
+/// Lossy weight formats against the exact model (perplexity, KL, top-1,
+/// fact answers) and their recorded baselines; see squatchserve_core::quality.
+#[test]
+#[ignore = "needs the GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn quality_against_baselines() {
+    let backend = Arc::new(squatchserve_rocm::RocmBackend::new().expect("open the GPU"));
+    let (reports, worse) = squatchserve_core::quality::run_from_env(backend, &mut std::io::stderr()).unwrap();
+    for r in &reports {
+        eprintln!("{}", squatchserve_core::quality::line(r));
+        for (id, ok, text) in &r.facts {
+            if !ok {
+                eprintln!("  {} {id}: fact missing in {text:?}", r.mode);
+            }
+        }
+    }
+    assert!(worse.is_empty(), "worse than the baseline: {worse:#?}");
+}

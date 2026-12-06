@@ -75,8 +75,25 @@ struct PackedExperts {
     inter: usize,
     hidden: usize,
     block: [usize; 2],
-    /// (bits, group) for integer experts, (0, 0) for FP8
+    /// (bits, group) of the gate and up projections if integer, (0, 0) for FP8
     quant: (u32, usize),
+    /// the same for down (the 4-bit format keeps down in FP8)
+    down_quant: (u32, usize),
+}
+
+impl PackedExperts {
+    /// (bits, group) of projection `which` (0 gate, 1 up, 2 down)
+    fn quant_of(&self, which: usize) -> (u32, usize) {
+        if which == 2 { self.down_quant } else { self.quant }
+    }
+    /// (kind, scale group) for gemm_cm: FP8 blocks or integers
+    fn cm_kind(&self, q: (u32, usize)) -> (u32, usize) {
+        if q.0 == 0 { (1, self.block[1]) } else { q }
+    }
+    /// sizes fit the tiled kernels (k % 16, FP8 blocks / scale groups of whole steps)
+    fn tiled_ok(&self, q: (u32, usize)) -> bool {
+        if q.0 == 0 { self.block[1].is_multiple_of(16) } else { q.1.is_multiple_of(16) }
+    }
 }
 
 fn dsize(d: DType) -> usize {
@@ -226,7 +243,8 @@ impl VulkanBackend {
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
             _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
         };
-        if pe.quant.0 == 0 {
+        let q = pe.quant_of(which);
+        if q.0 == 0 {
             return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block);
         }
         if !x_cols.is_multiple_of(8) {
@@ -236,7 +254,7 @@ impl VulkanBackend {
         self.launch(
             "qgemv4_route",
             (m.div_ceil(r) as u32, routes as u32, 1),
-            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::P(st.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(pe.quant.1 as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::P(st.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(q.1 as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
         )
     }
 
@@ -397,13 +415,14 @@ impl VulkanBackend {
         let y = self.gpu.alloc(r * d * 2, true)?;
         let fp8 = pe.quant.0 == 0;
         let b = pe.block;
-        let grp = if fp8 { b[1] } else { pe.quant.1 };
-        if self.gpu.sh.coopmat && d.is_multiple_of(32) && inter.is_multiple_of(32) && grp.is_multiple_of(32) && grp > 0 {
-            let kind = if fp8 { 1 } else { pe.quant.0 };
+        let (kind, grp) = pe.cm_kind(pe.quant);
+        let (dkind, dgrp) = pe.cm_kind(pe.down_quant);
+        let cm_ok = |g: usize| g > 0 && g.is_multiple_of(32);
+        if self.gpu.sh.coopmat && d.is_multiple_of(32) && inter.is_multiple_of(32) && cm_ok(grp) && cm_ok(dgrp) {
             let xe = self.row_scale(self.ptr(x)?, n, d)?;
             self.gemm_cm(true, a.addr(), self.ptr(x)?, xe.addr(), pe.gu_w.addr(), pe.gu_s.addr(), r, inter, d, kind, grp, b[0], 0, Some((tiles, toks.addr(), ne as u64, max_tiles)), ntiles)?;
             let ae = self.row_scale(a.addr(), r, inter)?;
-            self.gemm_cm(false, y.addr(), a.addr(), ae.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, kind, grp, b[0], 0, Some((tiles, 0, order.addr(), max_tiles)), ntiles)?;
+            self.gemm_cm(false, y.addr(), a.addr(), ae.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, dkind, dgrp, b[0], 0, Some((tiles, 0, order.addr(), max_tiles)), ntiles)?;
         } else {
         // gate + up + swiglu: 64 output columns per workgroup
         self.launch(
@@ -428,7 +447,7 @@ impl VulkanBackend {
                 Arg::P(ntiles),
             ],
         )?;
-        self.gemm_n(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tiles, 0, order.addr(), max_tiles)), fp8, pe.quant, ntiles)?;
+        self.gemm_n(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tiles, 0, order.addr(), max_tiles)), pe.down_quant.0 == 0, pe.down_quant, ntiles)?;
         }
         let out = self.act(&[n, d])?;
         self.launch(
@@ -669,8 +688,10 @@ impl Backend for VulkanBackend {
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
-        // every projection FP8, or every one int4 with the same group
-        let mut kind: Option<(u32, usize)> = None;
+        // gate and up: both FP8 or both int4 with the same group, in every
+        // expert; down likewise (it may differ from gate and up)
+        let mut kind: [Option<(u32, usize)>; 2] = [None, None];
+        let mut fp8_block: Option<[usize; 2]> = None;
         let mut packable = true;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
@@ -678,6 +699,9 @@ impl Backend for VulkanBackend {
                     LinearWeight::Fp8Block { w, scale, block } => {
                         if i == 0 && meta.is_none() {
                             meta = Some((w.shape[0], w.shape[1], *block));
+                        }
+                        if *fp8_block.get_or_insert(*block) != *block {
+                            packable = false;
                         }
                         ((0, 0), w, scale)
                     }
@@ -692,16 +716,18 @@ impl Backend for VulkanBackend {
                         continue;
                     }
                 };
-                if *kind.get_or_insert(k) != k {
+                if *kind[(i == 2) as usize].get_or_insert(k) != k {
                     packable = false;
                 }
                 cols[2 * i].push(self.ptr(wt)?);
                 cols[2 * i + 1].push(self.ptr(sc)?);
             }
         }
-        let quant = kind.unwrap_or((0, 0));
+        let quant = kind[0].unwrap_or((0, 0));
+        let down_quant = kind[1].unwrap_or((0, 0));
+        let meta = meta.map(|(i, h, b)| (i, h, fp8_block.unwrap_or(b)));
         let packed = match (packable, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (quant.0 != 0 || block[1] % 4 == 0) => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && ((quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<VkBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     let b = self.gpu.alloc(bytes.len(), false)?;
@@ -721,6 +747,7 @@ impl Backend for VulkanBackend {
                     hidden,
                     block,
                     quant,
+                    down_quant,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -1158,7 +1185,7 @@ impl Backend for VulkanBackend {
             self.gemm(u.addr(), xp, pe.up_w.addr(), pe.up_s.addr(), r, inter, d, b, Some((tilesb, toksb, 0, nt)), fp8, pe.quant)?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
             // down: sorted rows of a, written back to each route's own row of y
-            self.gemm(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tilesb, 0, orderb, nt)), fp8, pe.quant)?;
+            self.gemm(y.addr(), a.addr(), pe.down_w.addr(), pe.down_s.addr(), r, d, inter, b, Some((tilesb, 0, orderb, nt)), pe.down_quant.0 == 0, pe.down_quant)?;
         }
         let offb = self.stage(&bytes_u32(&tok_off))?;
         let trb = self.stage(&bytes_u32(&tok_routes))?;
@@ -1193,7 +1220,7 @@ impl Backend for VulkanBackend {
             (n as u32, 1, 1),
             &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
         )?;
-        let fast = d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && (pe.quant.0 != 0 || pe.block[1].is_multiple_of(16)) && (pe.quant.0 == 0 || pe.quant.1.is_multiple_of(16));
+        let fast = d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && pe.tiled_ok(pe.quant) && pe.tiled_ok(pe.down_quant);
         if r > ROUTE_GEMV_MAX && fast && ne <= 1024 {
             // Prompt reading: group the routes by expert on the GPU too.
             return self.moe_prompt_gpu(x, &rt, n, ne, top_k, pe);
