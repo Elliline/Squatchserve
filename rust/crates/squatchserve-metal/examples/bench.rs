@@ -98,6 +98,7 @@ fn main() {
             let t0 = Instant::now();
             let logits = engine.prefill(&mut st, &ids, None).unwrap();
             let ttft = t0.elapsed().as_secs_f64();
+            let _ = backend.take_gpu_seconds();
             let t1 = Instant::now();
             let produced = if drafts == 0 {
                 let mut id = argmax(&logits);
@@ -111,6 +112,8 @@ fn main() {
                 unimplemented!("MTP drafting")
             };
             let secs = t1.elapsed().as_secs_f64();
+            let gpu = backend.take_gpu_seconds();
+            println!("writing: GPU busy {:.1} ms of {:.1} ms per token", gpu * 1e3 / produced as f64, secs * 1e3 / produced as f64);
             println!(
                 "prompt {np} tokens: read in {ttft:.2} s ({:.0} tokens/s); wrote {produced} tokens in {secs:.2} s = {:.1} tokens/s; peak memory {:.1} GB",
                 np as f64 / ttft,

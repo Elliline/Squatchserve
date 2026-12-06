@@ -385,6 +385,20 @@ pub trait Backend: Send + Sync {
     /// `linear`s and a `swiglu`. Tokens with no routes get zeros.
     fn moe_experts(&self, x: &Tensor, routes: &[Route], experts: &ExpertSet) -> Result<Tensor>;
 
+    /// Optional: routing and experts in one step, without reading the router
+    /// logits back to the host. `router_logits [n, experts]` (bf16). Must give
+    /// exactly what `model::route` (softmax in float32 with the sum in expert
+    /// order, top-`k` with ties to the lower expert index, optional
+    /// renormalization summed in slot order, weights rounded to bf16) followed
+    /// by `moe_experts` gives, with one allowance: `exp` may differ from the
+    /// host's `expf` in the last bit (the host's is not correctly rounded
+    /// either; Metal uses a correctly rounded one). `Ok(None)`: not offered
+    /// for this call, and the model routes on the host instead (the default).
+    fn moe_routed(&self, x: &Tensor, router_logits: &Tensor, k: usize, normalize: bool, experts: &ExpertSet) -> Result<Option<Tensor>> {
+        let _ = (x, router_logits, k, normalize, experts);
+        Ok(None)
+    }
+
     /// PLE gate (see `ple.rs`): `k, q [n, S·D]` (normed), `value [n, D]` ->
     /// `[n, S·D]`. Per stream s:
     /// `d = rb(rb(Σ_c rb(k·q)) / sqrt(D))` (float32 sum, then divide in float32),

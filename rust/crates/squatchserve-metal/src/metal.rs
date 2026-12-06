@@ -18,7 +18,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 3] = ["ple_gate", "attention_part", "attention_merge"];
+const EXTRA_KERNELS: [&str; 4] = ["ple_gate", "attention_part", "attention_merge", "moe_route"];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
 const CHUNK: usize = 256 << 20;
@@ -1313,6 +1313,80 @@ impl Backend for MetalBackend {
             n * d,
         )?;
         Ok(out)
+    }
+
+    /// Decoding: route on the GPU and read the experts route by route, with no
+    /// round trip to the host. Prompts (many routes) keep the host routing,
+    /// which sorts routes by expert for the grouped GEMM.
+    fn moe_routed(&self, x: &Tensor, router_logits: &Tensor, k: usize, normalize: bool, experts: &ExpertSet) -> Result<Option<Tensor>> {
+        self.check_bf16(&[x, router_logits], "moe")?;
+        let (n, d) = shape2(x);
+        let ne = experts.experts.len();
+        let Some(pe) = experts.packed.as_ref().and_then(|p| p.downcast_ref::<PackedExperts>()) else {
+            return Ok(None);
+        };
+        let rn = n * k;
+        if rn == 0 || rn > MOE_GEMV_MAX_ROUTES || k > 16 || k > ne || ne > 1024 || shape2(router_logits) != (n, ne) || pe.hidden != d {
+            return Ok(None);
+        }
+        let inter = pe.inter;
+        let (inter_i, d_i) = (i32_of(inter, "inter")?, i32_of(d, "hidden")?);
+        let ints = |which: i32| -> [i32; 16] {
+            if pe.kind == 0 {
+                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which, 0, 0, 0, 0, 0, 0, 1]
+            } else {
+                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which, 0, 0, 0, 0, 0, 0, 1]
+            }
+        };
+        // route i = token * k + slot: its token, and per-token offsets for the combine
+        let toks: Vec<u32> = (0..rn).map(|i| (i / k) as u32).collect();
+        let tok_off: Vec<u32> = (0..=n).map(|t| (t * k) as u32).collect();
+        let tok_routes: Vec<u32> = (0..rn as u32).collect();
+        let out = self.act(&[n, d])?;
+        let exps = self.alloc(rn * 4, false)?;
+        let wts = self.alloc(rn * 4, false)?;
+        let a = self.alloc(rn * inter * 2, false)?;
+        let y = self.alloc(rn * d * 2, false)?;
+        let mut r = self.lock()?;
+        self.dispatch(
+            &mut r,
+            "moe_route",
+            &[B::M(&exps), B::M(&wts), B::T(router_logits)],
+            &[i32_of(ne, "experts")?, k as i32, normalize as i32],
+            &[],
+            (n, 1),
+            32,
+            &[],
+        )?;
+        self.dispatch(
+            &mut r,
+            "moe_gate_up",
+            &[B::M(&a), B::T(x), B::H(bytes_of(&toks)), B::M(&exps), B::M(&pe.table), B::M(&pe.table)],
+            &ints(0),
+            &[],
+            (inter.div_ceil(8), rn),
+            256,
+            &pe.resources,
+        )?;
+        self.dispatch(
+            &mut r,
+            "moe_down",
+            &[B::M(&y), B::M(&a), B::H(&[]), B::M(&exps), B::M(&pe.table), B::M(&pe.table)],
+            &ints(2),
+            &[],
+            (d.div_ceil(8), rn),
+            256,
+            &pe.resources,
+        )?;
+        self.elementwise(
+            &mut r,
+            "moe_combine",
+            &[B::T(&out), B::M(&y), B::H(bytes_of(&tok_off)), B::H(bytes_of(&tok_routes)), B::M(&wts)],
+            &[i32_of(n, "rows")?, d_i],
+            &[],
+            n * d,
+        )?;
+        Ok(Some(out))
     }
 
     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {

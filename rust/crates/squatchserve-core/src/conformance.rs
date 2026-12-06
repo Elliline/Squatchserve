@@ -314,6 +314,19 @@ pub fn run_affine(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> R
         }
         c.compare(&format!("moe_experts affine {tokens} tokens"), c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb), true);
     }
+    // routing on the device (if the candidate offers it) against host routing;
+    // logits from a few values so equal probabilities (ties) are common
+    for (tokens, normalize) in [(1usize, true), (4, true), (4, false)] {
+        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
+        let vals = [-1.0f32, -0.5, 0.0, 0.5, 1.0, 1.25];
+        let lg: Vec<f32> = (0..tokens * 6).map(|_| vals[(c.rng.next_u64() % 6) as usize]).collect();
+        let lb = bf16_bits(&lg);
+        let la = c.a.upload(HostData::Bf16(&lb), &[tokens, 6])?;
+        let routes = crate::model::route(&lg, tokens, 6, 3, normalize);
+        if let Some(t) = c.a.moe_routed(&mxa, &la, 3, normalize, &esa)? {
+            c.compare(&format!("moe_routed {tokens} tokens (normalize {normalize})"), Ok(t), c.b.moe_experts(&mxb, &routes, &esb), true);
+        }
+    }
     Ok(c.out)
 }
 

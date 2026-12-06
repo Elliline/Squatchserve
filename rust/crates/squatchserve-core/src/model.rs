@@ -871,13 +871,21 @@ impl Model {
         let c = &self.cfg;
         let n = x.rows();
         let t = Instant::now();
-        let logits = be.to_host_f32(&be.linear(x, &w.router)?)?;
-        let routes = route(&logits, n, c.num_experts, c.experts_per_token, c.norm_topk_prob);
+        let router_logits = be.linear(x, &w.router)?;
+        // the backend may route on the device (no round trip to the host)
+        let on_device = be.moe_routed(x, &router_logits, c.experts_per_token, c.norm_topk_prob, &w.experts)?;
+        let routes = match on_device {
+            Some(_) => Vec::new(),
+            None => route(&be.to_host_f32(&router_logits)?, n, c.num_experts, c.experts_per_token, c.norm_topk_prob),
+        };
         if timed {
             tm.moe_router += t.elapsed().as_secs_f64();
         }
         let t = Instant::now();
-        let routed = be.moe_experts(x, &routes, &w.experts)?;
+        let routed = match on_device {
+            Some(r) => r,
+            None => be.moe_experts(x, &routes, &w.experts)?,
+        };
         self.dump(&format!("layer{li}.moe.routed"), &routed);
         if timed {
             be.synchronize()?;
