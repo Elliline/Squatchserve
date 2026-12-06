@@ -17,7 +17,7 @@ through the same kernels.
   backend wouldn't do).
 - **Weights are not copied.** The safetensors files are memory-mapped and
   the mappings are handed to Metal as buffers (`newBufferWithBytesNoCopy`):
-  loading takes under a second and the process stays at about 2.8 GB. The
+  loading takes about a second and the process stays at 3–5 GB. The
   20 GB n-gram table stays memory-mapped and is read 16 rows per token.
 - **One command buffer, one serial encoder**, untracked hazards with
   explicit barriers. Small integers go in buffer 20 (at most 16), floats in
