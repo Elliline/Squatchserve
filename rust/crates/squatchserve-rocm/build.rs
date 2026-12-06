@@ -20,6 +20,8 @@ fn main() {
     if !arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':' || c == '+') {
         panic!("SQUATCHSERVE_ROCM_ARCH {arch:?} doesn't look like a GPU target (e.g. gfx1151)");
     }
+    // the Rust side turns on the matrix-core (WMMA) kernels only for RDNA3 targets
+    println!("cargo:rustc-env=SQUATCHSERVE_ROCM_BUILT_ARCH={arch}");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("kernels.hsaco");
     let candidates: Vec<String> = match std::env::var("HIPCC") {
         Ok(h) => vec![h],

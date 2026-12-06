@@ -179,6 +179,8 @@ pub struct RocmBackend {
     pool: Arc<Pool>,
     lock: Mutex<()>,
     device_name: String,
+    /// Per-kernel times (SQUATCHSERVE_ROCM_PROFILE=1), see `take_profile`.
+    profile: Option<Mutex<HashMap<&'static str, (u64, f64)>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -203,10 +205,22 @@ const FUNCS: &[&str] = &[
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "fp8_gemv", "moe_route", "moe_combine_fixed", "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8",
     "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "gemm_t128", "gemm_t64", "qgemv4_route",
+    "wmma_bf16", "wmma_fp8", "wmma_q8", "wmma_q4", "wmma_fp8_dual", "wmma_q4_dual",
+    "moe_count", "moe_plan", "moe_scatter", "flash_attn",
 ];
+
+/// The matrix-core (WMMA) kernels exist for RDNA3 targets (gfx11xx; Halo is
+/// gfx1151). `SQUATCHSERVE_ROCM_WMMA=0` turns them off (for comparisons).
+fn use_wmma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env!("SQUATCHSERVE_ROCM_BUILT_ARCH").starts_with("gfx11") && std::env::var("SQUATCHSERVE_ROCM_WMMA").map_or(true, |v| v != "0"))
+}
 
 /// Largest batch the bf16 GEMV handles (more rows: rocBLAS).
 const GEMV_MAX_ROWS: usize = 8;
+/// Attention with more query rows than this runs on the matrix cores
+/// (`flash_attn`); fewer (decoding, MTP verification) use the decoding kernel.
+const FLASH_MIN_ROWS: usize = 16;
 /// Largest number of routes the FP8 GEMV path handles (more: grouped by expert).
 const ROUTE_GEMV_MAX: usize = 64;
 
@@ -278,7 +292,7 @@ impl RocmBackend {
             let mut ring: *mut c_void = std::ptr::null_mut();
             check(hipHostMalloc(&mut ring, STAGING_BYTES, 0), "pinned staging memory")?;
             let staging = Mutex::new(Staging { base: ring as usize, cap: STAGING_BYTES, off: 0 });
-            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name })
+            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())) })
         }
     }
 
@@ -386,10 +400,36 @@ impl RocmBackend {
         let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v.as_mut_ptr() as *mut c_void).collect();
         // SAFETY: argument types match the kernel signature (see kernels.hip); every
         // pointer argument is a live device allocation held by the caller.
+        let prof = self.profile.as_ref();
+        let t = prof.map(|_| {
+            // SAFETY: plain synchronization of this (selected) device.
+            unsafe { hipDeviceSynchronize() };
+            std::time::Instant::now()
+        });
         check(
             unsafe { hipModuleLaunchKernel(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
             name,
-        )
+        )?;
+        if let (Some(p), Some(t)) = (prof, t) {
+            // SAFETY: as above.
+            unsafe { hipDeviceSynchronize() };
+            let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
+            let e = p.entry(name).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += t.elapsed().as_secs_f64();
+        }
+        Ok(())
+    }
+
+    /// GPU time per kernel since the last call (needs
+    /// `SQUATCHSERVE_ROCM_PROFILE=1`, which waits after every launch):
+    /// (kernel, launches, seconds), largest first.
+    pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
+        let Some(p) = &self.profile else { return Vec::new() };
+        let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<_> = p.drain().map(|(k, (n, s))| (k, n, s)).collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2));
+        v
     }
 
     fn grid_for(n: usize) -> (u32, u32) {
@@ -472,6 +512,185 @@ impl RocmBackend {
                 Arg::I(quant.1 as i32),
             ],
         )
+    }
+
+    /// The matrix-core GEMM (`wmma_*` in kernels.hip). `kind`: 0 bf16, 1 FP8
+    /// blocks, 8 / 4 integers (`qgroup` columns per scale). `dual`: (w2, s2)
+    /// of the up projection, for gate+up+swiglu in one launch. `grouped`:
+    /// (tiles, xrows, yrows, tile count) with `w`/`s` per-expert pointer tables.
+    #[allow(clippy::too_many_arguments)]
+    fn wmma_gemm(&self, y: u64, x: u64, w: u64, s: u64, dual: Option<(u64, u64)>, n: usize, m: usize, k: usize, block: [usize; 2], kind: u32, qgroup: usize, grouped: Option<(u64, u64, u64, usize)>) -> Result<()> {
+        self.wmma_gemm_n(y, x, w, s, dual, n, m, k, block, kind, qgroup, grouped, 0)
+    }
+
+    /// `wmma_gemm` with the tile count read on the GPU from `ntiles` (a
+    /// device u32; 0 = all `grouped.3` tiles are real).
+    #[allow(clippy::too_many_arguments)]
+    fn wmma_gemm_n(&self, y: u64, x: u64, w: u64, s: u64, dual: Option<(u64, u64)>, n: usize, m: usize, k: usize, block: [usize; 2], kind: u32, qgroup: usize, grouped: Option<(u64, u64, u64, usize)>, ntiles: u64) -> Result<()> {
+        if !k.is_multiple_of(32) || (kind == 1 && !block[1].is_multiple_of(16)) || ((kind == 4 || kind == 8) && (qgroup == 0 || !qgroup.is_multiple_of(32) || !k.is_multiple_of(qgroup))) {
+            return Err(Error::backend("wmma gemm: k (and the weight's groups) must be multiples of 32"));
+        }
+        let name = match (kind, dual.is_some()) {
+            (0, false) => "wmma_bf16",
+            (1, false) => "wmma_fp8",
+            (8, false) => "wmma_q8",
+            (4, false) => "wmma_q4",
+            (1, true) => "wmma_fp8_dual",
+            (4, true) => "wmma_q4_dual",
+            _ => return Err(Error::backend("wmma gemm: no kernel for this weight format")),
+        };
+        let (tiles, xr, yr, nt) = grouped.unwrap_or((0, 0, 0, 0));
+        let gy = if grouped.is_some() { nt } else { n.div_ceil(64) };
+        if gy == 0 {
+            return Ok(());
+        }
+        if gy > 65535 {
+            return Err(Error::backend("wmma gemm: too many rows for one launch"));
+        }
+        let (w2, s2) = dual.unwrap_or((0, 0));
+        let gx = m.div_ceil(if dual.is_some() { 64 } else { 128 });
+        self.launch(
+            name,
+            (gx as u32, gy as u32),
+            256,
+            &[
+                Arg::P(y),
+                Arg::P(x),
+                Arg::P(w),
+                Arg::P(s),
+                Arg::P(w2),
+                Arg::P(s2),
+                Arg::I(n as i32),
+                Arg::I(m as i32),
+                Arg::I(k as i32),
+                Arg::I(block[0] as i32),
+                Arg::I(block[1] as i32),
+                Arg::I(qgroup as i32),
+                Arg::P(tiles),
+                Arg::P(xr),
+                Arg::P(yr),
+                Arg::P(ntiles),
+            ],
+        )
+    }
+
+    /// Prompt-sized MoE without a read-back: route on the GPU, group the
+    /// routes by expert on the GPU (moe_count / moe_plan / moe_scatter), then
+    /// gate+up+swiglu and down on the matrix cores over the tile list, and add
+    /// each token's routes in slot order.
+    fn moe_prompt_gpu(&self, x: &Tensor, logits: &Tensor, pe: &PackedExperts, top_k: usize, normalize: bool) -> Result<Tensor> {
+        const TILE: usize = 64;
+        let _g = self.enter()?;
+        let (n, d) = shape2(x);
+        let ne = logits.cols();
+        let r = n * top_k;
+        let inter = pe.inter;
+        let max_tiles = r.div_ceil(TILE) + ne;
+        if max_tiles > 65535 || r > i32::MAX as usize / 4 {
+            return Err(Error::backend("moe: too many routes for one launch"));
+        }
+        // routes: experts | weights | rows (r each); rank [r]; order [r]; toks [r]
+        let rt = self.alloc_raw(r * 12, true)?;
+        let rank = self.alloc_raw(r * 4, true)?;
+        let order = self.alloc_raw(r * 4, true)?;
+        let toks = self.alloc_raw(r * 4, true)?;
+        let plan = self.alloc_raw((2 * ne + 1 + 3 * max_tiles) * 4, true)?;
+        self.launch("moe_route", (n as u32, 1), 256, &[Arg::P(self.ptr(logits)?), Arg::P(rt.ptr), Arg::I(n as i32), Arg::I(ne as i32), Arg::I(top_k as i32), Arg::I(normalize as i32)])?;
+        // SAFETY: plan holds at least ne u32 counters.
+        check(unsafe { hipMemsetD8Async(plan.ptr, 0, ne * 4, std::ptr::null_mut()) }, "memset")?;
+        let rb = (r.div_ceil(256) as u32, 1);
+        self.launch("moe_count", rb, 256, &[Arg::P(rt.ptr), Arg::P(plan.ptr), Arg::P(rank.ptr), Arg::I(r as i32)])?;
+        self.launch("moe_plan", (1, 1), 1024, &[Arg::P(plan.ptr), Arg::I(ne as i32), Arg::I(TILE as i32), Arg::I(max_tiles as i32)])?;
+        self.launch("moe_scatter", rb, 256, &[Arg::P(rt.ptr), Arg::P(rank.ptr), Arg::P(plan.ptr), Arg::P(order.ptr), Arg::P(toks.ptr), Arg::I(r as i32), Arg::I(ne as i32)])?;
+        let ntiles = plan.ptr + (2 * ne * 4) as u64;
+        let tiles = ntiles + 4;
+        let a = self.alloc_raw(r * inter * 2, true)?;
+        let y = self.alloc_raw(r * d * 2, true)?;
+        let kind = if pe.quant.0 == 0 { 1 } else { 4 };
+        self.wmma_gemm_n(a.ptr, self.ptr(x)?, pe.gate_w.ptr, pe.gate_s.ptr, Some((pe.up_w.ptr, pe.up_s.ptr)), r, inter, d, pe.block, kind, pe.quant.1, Some((tiles, toks.ptr, 0, max_tiles)), ntiles)?;
+        self.wmma_gemm_n(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, None, r, d, inter, pe.block, kind, pe.quant.1, Some((tiles, 0, order.ptr, max_tiles)), ntiles)?;
+        let out = self.act(&[n, d])?;
+        self.launch(
+            "moe_combine_fixed",
+            Self::grid_for(n * d),
+            256,
+            &[Arg::P(self.ptr(&out)?), Arg::P(y.ptr), Arg::P(rt.ptr + (r * 4) as u64), Arg::I(n as i32), Arg::I(d as i32), Arg::I(top_k as i32)],
+        )?;
+        Ok(out)
+    }
+
+    /// Prompt attention on the matrix cores (`flash_attn`, head size 256):
+    /// tiles of 16 query rows, each with the sorted union of its queries' keys
+    /// (padded to a multiple of 64) and a mask of which queries see each key.
+    /// The caller holds `enter` and has checked the shapes.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention(&self, q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, queries: &[AttnQuery], heads: usize, kv_heads: usize, group_size: usize, scale: f32) -> Result<Tensor> {
+        let (n, qc) = shape2(q);
+        let ntiles = n.div_ceil(16);
+        let mut toff: Vec<u32> = Vec::with_capacity(ntiles + 1);
+        let mut keys: Vec<u32> = Vec::new();
+        let mut masks: Vec<u16> = Vec::new();
+        let mut dense: Vec<u16> = Vec::new();
+        toff.push(0);
+        for t in 0..ntiles {
+            let tq = &queries[16 * t..(16 * t + 16).min(n)];
+            let top = tq.iter().map(|qr| qr.pos).max().unwrap_or(0);
+            dense.clear();
+            dense.resize(top + 1, 0);
+            for (i, qr) in tq.iter().enumerate() {
+                let bit = 1u16 << i;
+                match &qr.keys {
+                    KeySelection::Causal => dense[..=qr.pos].iter_mut().for_each(|m| *m |= bit),
+                    KeySelection::Groups(_) => {
+                        for p in selected_keys(qr, group_size) {
+                            dense[p] |= bit;
+                        }
+                    }
+                }
+            }
+            let first = keys.len();
+            for (p, &m) in dense.iter().enumerate() {
+                if m != 0 {
+                    keys.push(p as u32);
+                    masks.push(m);
+                }
+            }
+            let pad = (keys.len() - first).next_multiple_of(64) - (keys.len() - first);
+            let fill = keys.get(first).copied().unwrap_or(0);
+            keys.extend(std::iter::repeat_n(fill, pad));
+            masks.extend(std::iter::repeat_n(0u16, pad));
+            toff.push(keys.len() as u32);
+        }
+        if keys.len() > u32::MAX as usize {
+            return Err(Error::backend("attention: too many keys"));
+        }
+        let kb = self.upload_u32(&keys)?;
+        let ob = self.upload_u32(&toff)?;
+        let mbytes: Vec<u8> = masks.iter().flat_map(|m| m.to_le_bytes()).collect();
+        let mb = self.stage(&mbytes)?;
+        let out = self.act(&[n, qc])?;
+        if ntiles > 65535 || heads > 65535 {
+            return Err(Error::backend("attention: too many rows for one launch"));
+        }
+        self.launch(
+            "flash_attn",
+            (ntiles as u32, heads as u32),
+            128,
+            &[
+                Arg::P(self.ptr(&out)?),
+                Arg::P(self.ptr(q)?),
+                Arg::P(self.ptr(k_cache)?),
+                Arg::P(self.ptr(v_cache)?),
+                Arg::P(ob.ptr),
+                Arg::P(kb.ptr),
+                Arg::P(mb.ptr),
+                Arg::I(n as i32),
+                Arg::I(heads as i32),
+                Arg::I(kv_heads as i32),
+                Arg::F(scale),
+            ],
+        )?;
+        Ok(out)
     }
 
     fn dequant(&self, w: &Tensor, scale: &Tensor, block: [usize; 2], out: u64) -> Result<()> {
@@ -575,6 +794,9 @@ impl RocmBackend {
                 }
                 // prompts: the tiled GEMM reads the integers directly (the
                 // layout check above guarantees k % 16 == 0)
+                if use_wmma() && k.is_multiple_of(32) {
+                    return self.wmma_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, None, n, m, k, [1, 1], *bits, *group, None);
+                }
                 self.tile_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group))
             }
             LinearWeight::Fp8Block { w, scale, block } => {
@@ -1037,6 +1259,9 @@ impl Backend for RocmBackend {
         if k_cache.cols() != kv_heads * head_dim || v_cache.cols() != kv_heads * head_dim {
             return Err(Error::backend("attention: cache width doesn't fit"));
         }
+        if use_wmma() && head_dim == 256 && n > FLASH_MIN_ROWS && queries.iter().all(|qr| qr.pos < k_cache.rows() && qr.pos < v_cache.rows()) {
+            return self.flash_attention(q, k_cache, v_cache, queries, heads, kv_heads, group_size, scale);
+        }
         let mut keys: Vec<u32> = Vec::new();
         let mut off: Vec<u32> = vec![0];
         for qr in queries {
@@ -1165,17 +1390,26 @@ impl Backend for RocmBackend {
             let toks: Vec<u32> = order.iter().map(|&i| routes[i as usize].token).collect();
             let toksb = self.upload_u32(&toks)?;
             let orderb = self.upload_u32(&order)?;
-            let g = self.alloc_raw(r * inter * 2, true)?;
-            let u = self.alloc_raw(r * inter * 2, true)?;
             let a = self.alloc_raw(r * inter * 2, true)?;
             let xp = self.ptr(x)?;
-            // gate and up: rows in sorted order, read from the token rows of x
             let fp8 = pe.quant.0 == 0;
-            self.tile_gemm(g.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), fp8, pe.quant)?;
-            self.tile_gemm(u.ptr, xp, pe.up_w.ptr, pe.up_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), fp8, pe.quant)?;
-            self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
-            // down: sorted rows of a, written back to each route's own row of y
-            self.tile_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, r, d, inter, b, Some((tilesb.ptr, 0, orderb.ptr, nt)), fp8, pe.quant)?;
+            let grouped_in = Some((tilesb.ptr, toksb.ptr, 0, nt));
+            let grouped_out = Some((tilesb.ptr, 0, orderb.ptr, nt));
+            if use_wmma() && d.is_multiple_of(32) && inter.is_multiple_of(32) && (fp8 || pe.quant.0 == 4) {
+                // matrix cores: gate, up and swiglu in one launch, then down
+                let kind = if fp8 { 1 } else { 4 };
+                self.wmma_gemm(a.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, Some((pe.up_w.ptr, pe.up_s.ptr)), r, inter, d, b, kind, pe.quant.1, grouped_in)?;
+                self.wmma_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, None, r, d, inter, b, kind, pe.quant.1, grouped_out)?;
+            } else {
+                // gate and up: rows in sorted order, read from the token rows of x
+                let g = self.alloc_raw(r * inter * 2, true)?;
+                let u = self.alloc_raw(r * inter * 2, true)?;
+                self.tile_gemm(g.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, r, inter, d, b, grouped_in, fp8, pe.quant)?;
+                self.tile_gemm(u.ptr, xp, pe.up_w.ptr, pe.up_s.ptr, r, inter, d, b, grouped_in, fp8, pe.quant)?;
+                self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
+                // down: sorted rows of a, written back to each route's own row of y
+                self.tile_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, r, d, inter, b, grouped_out, fp8, pe.quant)?;
+            }
         } else if pe.quant.0 != 0 {
             return Err(Error::backend("moe: int4 experts need sizes that are multiples of 16"));
         } else {
@@ -1232,6 +1466,11 @@ impl Backend for RocmBackend {
         let packed = experts.packed.as_ref().and_then(|p| p.downcast_ref::<PackedExperts>());
         let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
         let r = n * top_k;
+        if let Some(pe) = packed.filter(|pe| {
+            gpu_ok && r > ROUTE_GEMV_MAX && use_wmma() && pe.hidden == d && d.is_multiple_of(32) && pe.inter.is_multiple_of(32) && (pe.quant.0 == 0 || pe.quant.0 == 4)
+        }) {
+            return self.moe_prompt_gpu(x, logits, pe, top_k, normalize);
+        }
         let Some(pe) = packed.filter(|_| gpu_ok && r <= ROUTE_GEMV_MAX) else {
             // prompts (and anything unusual): host routing, grouped experts
             let l = self.to_host_f32(logits)?;

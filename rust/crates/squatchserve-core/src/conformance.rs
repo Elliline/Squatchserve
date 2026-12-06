@@ -338,6 +338,17 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     let (pqa, pqb) = c.bf(&[qn, h * hd], 1.0)?;
     let pq: Vec<AttnQuery> = (0..qn).map(|i| AttnQuery { pos: 30 + i, keys: KeySelection::Causal }).collect();
     c.compare("attention 20 rows", c.a.attention(&pqa, &kca, &vca, &pq, h, hkv, hd, 4, 0.0625), c.b.attention(&pqb, &kcb, &vcb, &pq, h, hkv, hd, 4, 0.0625), true);
+    // a longer prompt batch (the tiled prompt kernels): 40 rows, causal and
+    // indexer-selected groups mixed, positions not in order
+    let qn = 40usize;
+    let (lqa, lqb) = c.bf(&[qn, h * hd], 1.0)?;
+    let lq: Vec<AttnQuery> = (0..qn)
+        .map(|i| {
+            let pos = 63 - (i * 7) % 50;
+            if i % 3 == 1 { AttnQuery { pos, keys: KeySelection::Groups(Arc::new(vec![(i % 5) as u32, 2, 7])) } } else { AttnQuery { pos, keys: KeySelection::Causal } }
+        })
+        .collect();
+    c.compare("attention 40 rows mixed", c.a.attention(&lqa, &kca, &vca, &lq, h, hkv, hd, 4, 0.0625), c.b.attention(&lqb, &kcb, &vcb, &lq, h, hkv, hd, 4, 0.0625), true);
 
     let _ = c.f32s(&[0.0], &[1]);
     Ok(c.out)
