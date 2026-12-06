@@ -35,13 +35,20 @@ Every `Backend` op is implemented. On Halo:
   logits back.
 - **Prompts**: rocBLAS `rocblas_gemm_ex` (bf16 in and out, float32
   compute) for bf16 linears, and for FP8 linears after expanding them to
-  bf16 (both measured faster than our own tiled kernel). The experts use
-  `gemm_t64`, a HIP port of the Vulkan grouped tiled GEMM: routes sorted by
-  expert, one launch per projection for every used expert, FP8 or int4
-  read directly (this took the 2,048-token read from 3.8 s to 2.7 s).
-- **Opt-in integer weights** (`--weights q8|q4`): `qgemv{8,4}_n*` for
-  decoding (several short rows per block so all 256 threads work),
-  `qgemv4_route` for int4 experts, `gemm_t128` for prompts.
+  bf16 (both measured faster than our own tiled kernel). The experts and
+  attention use the matrix cores (`wmma_*`, `v_wmma_f32_16x16x16_bf16`):
+  FP8 blocks and int8/int4 weights become their exact bf16 values in the
+  kernel; each 16-wide product starts from zero and is added in float32
+  (chaining the WMMA accumulator rounds more coarsely on gfx1151). Experts
+  are routed and grouped on the GPU (`moe_route`, `moe_count`, ...): routes
+  sorted by expert, gate + up + swiglu in one launch, then down, every used
+  expert in one launch. The delta rule (`dn_qk_norm`, `dn_scan`) runs the
+  token loop with two lanes per state column.
+- **Opt-in lossy weights** (`--weights fp8|q8|q4`; see HANDOFF.md for the
+  quality check): `qgemv{8,4}_n*` for decoding (several short rows per
+  block so all 256 threads work), `qgemv4_route` for int4 experts. With q4,
+  packed experts carry one format for gate/up (int4) and one for down
+  (FP8, as stored).
 - **Fused small jobs**: `unary` runs a chain of up to 3 elementwise ops
   (`Backend::unary_chain`), rounding after each like separate calls.
 - **Small arrays** (token ids, key lists, routes) go into a 64 MB ring of

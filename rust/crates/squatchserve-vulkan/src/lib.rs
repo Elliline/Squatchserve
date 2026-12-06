@@ -247,6 +247,9 @@ impl VulkanBackend {
         if q.0 == 0 {
             return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block);
         }
+        if q.0 != 4 || q.1 != 32 {
+            return Err(Error::backend(format!("expert_gemv: no kernel for {}-bit experts with groups of {}", q.0, q.1)));
+        }
         if !x_cols.is_multiple_of(8) {
             return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
         }

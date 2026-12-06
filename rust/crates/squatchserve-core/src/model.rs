@@ -282,6 +282,11 @@ fn fit_int4(xs: &[f32], lv: &mut [i32]) -> f32 {
             lv.copy_from_slice(&l);
         }
     }
+    if best.0 == f64::NEG_INFINITY {
+        // no finite fit (a NaN in the group): zeros, not the last group's levels
+        lv.iter_mut().for_each(|l| *l = 0);
+        return 1.0;
+    }
     best.1 as f32
 }
 
@@ -382,6 +387,9 @@ struct Loader<'a> {
     cache: Option<crate::weight_cache::CacheFile>,
     /// entries the cache didn't have
     missed: std::cell::Cell<usize>,
+    /// cache entries used so far (copied into a new cache after a miss)
+    used: std::cell::RefCell<Vec<(String, crate::weight_cache::EntryKind)>>,
+    model_dir: &'a Path,
     /// a new cache being written as weights are converted
     writer: std::cell::RefCell<Option<crate::weight_cache::CacheWriter>>,
     writer_err: std::cell::RefCell<Option<Error>>,
@@ -393,12 +401,38 @@ impl Loader<'_> {
     fn converted(&self, name: &str, kind: crate::weight_cache::EntryKind, wshape: &[usize], sshape: &[usize], convert: impl FnOnce() -> (Vec<u8>, Vec<f32>)) -> Result<(Tensor, Tensor)> {
         if let Some(c) = &self.cache {
             if let Some((w, s)) = c.get(name, &kind) {
-                return Ok((self.be.upload(HostData::U8(w), wshape)?, self.be.upload(HostData::F32(&s), sshape)?));
+                let t = (self.be.upload(HostData::U8(w), wshape)?, self.be.upload(HostData::F32(&s), sshape)?);
+                if self.writer.borrow().is_some() {
+                    self.write(name, kind, w.to_vec(), s);
+                } else {
+                    self.used.borrow_mut().push((name.to_string(), kind));
+                }
+                return Ok(t);
             }
             self.missed.set(self.missed.get() + 1);
+            // the first miss: start a full new cache with what was used so far
+            if self.missed.get() == 1 && self.writer_err.borrow().is_none() {
+                match crate::weight_cache::CacheWriter::create(self.model_dir, self.weights.name(), false) {
+                    Ok(w) => {
+                        *self.writer.borrow_mut() = Some(w);
+                        for (n, k) in std::mem::take(&mut *self.used.borrow_mut()) {
+                            if let Some((w, s)) = c.get(&n, &k) {
+                                self.write(&n, k, w.to_vec(), s);
+                            }
+                        }
+                    }
+                    Err(e) => *self.writer_err.borrow_mut() = Some(e),
+                }
+            }
         }
         let (q, sc) = convert();
         let t = (self.be.upload(HostData::U8(&q), wshape)?, self.be.upload(HostData::F32(&sc), sshape)?);
+        self.write(name, kind, q, sc);
+        Ok(t)
+    }
+
+    /// Add an entry to the cache being written (if any; on error, stop writing).
+    fn write(&self, name: &str, kind: crate::weight_cache::EntryKind, q: Vec<u8>, sc: Vec<f32>) {
         let mut wr = self.writer.borrow_mut();
         if let Some(w) = wr.as_mut() {
             if let Err(e) = w.add(self.ck, name, kind, q, sc) {
@@ -406,7 +440,6 @@ impl Loader<'_> {
                 *wr = None;
             }
         }
-        Ok(t)
     }
 
     /// `converted` for an integer matrix.
@@ -729,7 +762,7 @@ impl Model {
                         Err(why) => {
                             let exists = wc::cache_path(dir, fname).exists();
                             cache_note = if exists { format!("weight cache ignored ({why}); ") } else { String::new() };
-                            match wc::CacheWriter::create(dir, fname) {
+                            match wc::CacheWriter::create(dir, fname, true) {
                                 Ok(w) => {
                                     cache_note.push_str("converting and writing a new weight cache");
                                     writer = Some(w);
@@ -749,6 +782,8 @@ impl Model {
             weights: opts.weights,
             cache,
             missed: std::cell::Cell::new(0),
+            used: std::cell::RefCell::new(Vec::new()),
+            model_dir: dir,
             writer: std::cell::RefCell::new(writer),
             writer_err: std::cell::RefCell::new(None),
         };
@@ -813,10 +848,7 @@ impl Model {
             cache_note = format!("converted; writing the weight cache failed: {e}");
         }
         if l.missed.get() > 0 {
-            // a checked cache without some entries the loader asks for: it was
-            // made by other code. Remove it so the next load writes a full one.
-            let _ = std::fs::remove_file(wc::cache_path(dir, opts.weights.name()));
-            cache_note.push_str(&format!("; {} entries were missing, so it was removed", l.missed.get()));
+            cache_note = format!("weight cache lacked {} entries: {cache_note}", l.missed.get());
         }
         drop(l);
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
@@ -1080,7 +1112,8 @@ impl Model {
 
     /// Keep only the first `keep` tokens of the pass `undo` came from (MTP
     /// verification rejected the rest): the sequence continues as if only
-    /// those had been run. `keep` must be at least 1.
+    /// those had been run. `keep` must be at least 1. Not atomic: after an
+    /// error the state is half rolled back, so the sequence must be dropped.
     pub fn commit(&self, st: &mut SeqState, undo: Undo, keep: usize) -> Result<()> {
         if keep == 0 || st.pos() != undo.p0 + undo.n || undo.layers.len() != self.layers.len() {
             return Err(Error::invalid("commit: this undo record doesn't belong to the last forward pass"));

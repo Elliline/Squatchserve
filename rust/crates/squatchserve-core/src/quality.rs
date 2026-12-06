@@ -22,6 +22,7 @@
 //!
 //! Backend-independent: any backend runs it (see the ROCm and Vulkan tests).
 
+use sha2::{Digest, Sha256};
 use crate::engine::{Engine, GenRequest};
 use crate::error::{Error, Result};
 use crate::json::Value;
@@ -150,6 +151,9 @@ pub struct TextScore {
     pub kl: f64,
     /// share of positions whose top token is the exact model's
     pub top1: f64,
+    /// SHA-256 (first 16 hex digits) of the chunks' tokens: baselines are
+    /// only comparable on the same tokens (llama.cpp's or our tokenizer's)
+    pub tokens: String,
 }
 
 /// Perplexity, KL and top-1 of `lp` (one row per scored position, all
@@ -171,7 +175,13 @@ pub fn score_rows(text: &str, chunks: &[Vec<u32>], exact: &[Vec<f32>], lp: &mut 
         }
     }
     let n_f = n.max(1) as f64;
-    TextScore { text: text.into(), scored: n, ppl: (nll / n_f).exp(), kl: kl / n_f, top1: same as f64 / n_f }
+    let mut h = Sha256::new();
+    for ch in chunks {
+        h.update((ch.len() as u64).to_le_bytes());
+        ch.iter().for_each(|t| h.update(t.to_le_bytes()));
+    }
+    let tokens: String = h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    TextScore { text: text.into(), scored: n, ppl: (nll / n_f).exp(), kl: kl / n_f, top1: same as f64 / n_f, tokens }
 }
 
 /// One model's results.
@@ -196,7 +206,7 @@ impl ModeReport {
     pub fn to_json(&self) -> Value {
         let mut texts = Value::obj(Vec::<(String, Value)>::new());
         for t in &self.texts {
-            texts.set(&t.text, Value::obj([("ppl", Value::float(t.ppl)), ("kl", Value::float(t.kl)), ("top1", Value::float(t.top1)), ("scored", Value::int(t.scored as i64))]));
+            texts.set(&t.text, Value::obj([("ppl", Value::float(t.ppl)), ("kl", Value::float(t.kl)), ("top1", Value::float(t.top1)), ("scored", Value::int(t.scored as i64)), ("tokens", Value::str(t.tokens.clone()))]));
         }
         Value::obj([("texts", texts), ("facts", Value::int(self.facts_ok() as i64)), ("facts_of", Value::int(self.facts.len() as i64))])
     }
@@ -348,6 +358,17 @@ pub fn compare(r: &ModeReport, base: &Value) -> Vec<String> {
     for t in &r.texts {
         let Some(b) = base.get("texts").and_then(|v| v.get(&t.text)) else { continue };
         let g = |k: &str| b.get(k).and_then(|v| v.as_f64());
+        // scored on other tokens: not comparable
+        let same_tokens = b.get("scored").and_then(|v| v.as_i64()) == Some(t.scored as i64)
+            && b.get("tokens").and_then(|v| v.as_str()).is_none_or(|h| h == t.tokens);
+        if !same_tokens {
+            worse.push(format!("{} {}: scored on other tokens than the baseline (set SQUATCHSERVE_QUALITY_LLAMA as when it was recorded)", r.mode, t.text));
+            continue;
+        }
+        if !(t.ppl.is_finite() && t.kl.is_finite() && t.top1.is_finite()) {
+            worse.push(format!("{} {}: a score is not a number (ppl {}, KL {}, top-1 {})", r.mode, t.text, t.ppl, t.kl, t.top1));
+            continue;
+        }
         if let Some(p) = g("ppl")
             && t.ppl > p * 1.005
         {

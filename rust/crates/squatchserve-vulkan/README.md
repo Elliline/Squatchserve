@@ -30,8 +30,11 @@ greedy text as plain decoding. Speeds are in HANDOFF.md.
   enough for large angles); everything else is computed on the GPU.
 - **Commands**: ops are recorded into one command buffer with a memory
   barrier between dispatches and submitted only when the host needs a result
-  (`to_host_f32`, `synchronize`) or a batch is full. Uploads go through a
-  staging arena and a recorded copy, so they keep their place in that order.
+  (`to_host_f32`, `synchronize`) or a batch is full: 384 dispatches, or
+  4 once the batch holds 4,096 workgroups. Long batches of big (prompt)
+  dispatches ran slower on RADV (2,048 tokens: 2.41 s vs 1.78 s); writing
+  keeps long batches, which save submits. Uploads go through a staging
+  arena and a recorded copy, so they keep their place in that order.
 - **Memory**: 256 MB chunks, bump-allocated, with a size-class pool for
   activations; on Halo the memory is device-local *and* host-mapped (type 3,
   the 93 GB GTT heap), so weights are copied straight from the checkpoint
@@ -46,12 +49,29 @@ greedy text as plain decoding. Speeds are in HANDOFF.md.
   picks the top 8 experts and their weights from the router logits, so
   decoding never waits for a read-back; `moe_combine_fixed` adds the
   weighted expert outputs in slot order.
-- **Prompts**: tiled `gemm_t128` (128 x 128 tiles, k steps of 16, loads
-  prefetched into registers) for linears, and `gemm_t64` for the experts,
-  grouped: routes are sorted by expert on the host and one dispatch per
-  projection covers every used expert (tiles of up to 64 rows of one
-  expert); unused experts cost nothing. The old 64 x 64 `gemm` remains for
-  shapes that are not multiples of 16.
+- **Prompts, matrix units** (`VK_KHR_cooperative_matrix`; RADV offers only
+  f16 x f16 -> f32, 16 x 16 x 16), from 32 rows up (`SQUATCHSERVE_VK_COOPMAT=0`
+  turns them off). f16 can't hold bf16's range, so values are scaled by
+  powers of two, which is exact:
+  - activations per row (`row_scale`: largest value into [2^14, 2^15));
+  - bf16 weights per row, or per row and 128-column block, checked once on
+    the GPU (the span of exponents must fit f16 with its denormals:
+    31 steps if the device keeps f16 denormals, else 28); a weight that
+    doesn't fit stays on `gemm_t128` (one does, in this model);
+  - FP8 weights as `rb(fp8 x s) x 2^(5 - e(s))`, the power of two undone
+    per block; int8/int4 as the integer, the scale applied per group.
+  Each 16-step is a fresh coopMatMulAdd from zero plus a float32 add, so
+  rounding happens where the float32 kernels round. Kernels: `gemm_cm`
+  (128 x 128 tiles, linears), `gemm_cmq` (integer weights), and for the
+  experts `gemm_cmd` (gate and up together) and `gemm_cmg` (down), 64 rows
+  x 256 outputs per tile. The tiled float32 `gemm_t128`/`gemm_t64d` remain
+  for devices without matrix units.
+- **Experts while reading a prompt** are routed and grouped on the GPU
+  (`moe_count`, `moe_plan`, `moe_scatter`): routes sorted by expert, one
+  dispatch per projection covers every used expert (tiles of up to 64 rows
+  of one expert), and unused experts cost nothing.
+- **Attention while reading a prompt**: `flash_attn` (keys in tiles, running
+  softmax, no score matrix in memory).
 - **Attention while decoding** splits the keys into chunks (a fixed count
   for up to 16 query rows, so MTP's verify step gives the same numbers as
   plain decoding) and combines them with `attention_combine`.

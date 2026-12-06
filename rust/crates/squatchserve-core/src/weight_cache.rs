@@ -11,7 +11,7 @@
 //! the magic `SQWCACH1`.
 //!
 //! The cache is never trusted blindly. Before any of it is used:
-//! - it must be for this format, this converter (`CONVERTER`: bumped
+//! - it must be for this format, its converter (`converter()`: bumped
 //!   whenever a quantizer's output changes), and this cache version;
 //! - it must be tied to the same source: the SHA-256 of `config.json`, and
 //!   for every safetensors file its name, size, modification time and the
@@ -30,9 +30,12 @@
 //! changing the file between the check and the upload (they could change
 //! the model itself just as well).
 //!
-//! Any failure means the cache is ignored (with a note in the log) and the
-//! weights are converted again; the new cache replaces the old one through
-//! a temporary file and a rename. `SQUATCHSERVE_WEIGHT_CACHE=0` turns the
+//! Any failure means the cache is ignored (with a note in the load status)
+//! and the weights are converted again; the new cache replaces the old one
+//! through a temporary file and a rename. A checked cache that lacks some
+//! entries the loader asks for (say, the MTP head's weights, cached by a
+//! load without it) is used for what it has, and replaced by one with every
+//! entry of this load, so it converges on the superset. `SQUATCHSERVE_WEIGHT_CACHE=0` turns the
 //! cache off.
 
 use crate::error::{Error, Result};
@@ -48,12 +51,25 @@ use std::sync::mpsc;
 
 /// Cache file layout version.
 pub const CACHE_VERSION: i64 = 1;
-/// What the converters produce. Bump a part when its quantizer changes
-/// (the `converters_unchanged` test fails until it is bumped).
-pub const CONVERTER: &str = "q8:amax-g128-v1;q4:fit-g32-v1,fp8-down,fp8-last8;fp8:amax-b128-v1";
+/// What each format's converter produces. Bump a format's version when its
+/// quantizer changes (the `converters_unchanged` test fails until the hash
+/// there is updated), or when the loader transforms a source tensor before
+/// converting it (the test can't see that). Which tensors are converted
+/// (say `Q4_FP8_LAYERS`) needs no bump: entries are matched by name and
+/// exact kind, so a policy change only causes misses.
+pub fn converter(format: &str) -> &'static str {
+    match format {
+        "q8" => "int8-amax-g128-v1",
+        "q4" => "int8-amax-g128-v1+int4-fit-g32-from-fp8-v1",
+        "fp8" => "fp8-amax-b128-v1",
+        _ => "none",
+    }
+}
 
 const MAGIC: &[u8; 8] = b"SQWCACH1";
-const MAX_HEADER: u64 = 256 << 20;
+const MAX_HEADER: u64 = 64 << 20;
+/// Longest tensor name accepted from a cache header.
+const MAX_NAME: usize = 512;
 const SAMPLE: usize = 4096;
 const ALIGN: u64 = 64;
 
@@ -147,27 +163,44 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// What ties a cache to its source: the config, each safetensors file's
-/// name, size, modification time and header hash, the format and converter.
+/// A file's size, modification and change times, inode and device. The
+/// change time can't be set by copy tools or `touch`, so a cache copied
+/// along with a model folder (or kept across an edit of a weights file) no
+/// longer matches.
+fn file_stamp(m: &fs::Metadata) -> Value {
+    use std::os::unix::fs::MetadataExt;
+    Value::Array(vec![
+        Value::int(m.size() as i64),
+        Value::int(m.mtime()),
+        Value::int(m.mtime_nsec()),
+        Value::int(m.ctime()),
+        Value::int(m.ctime_nsec()),
+        Value::int(m.ino() as i64),
+        Value::int(m.dev() as i64),
+    ])
+}
+
+/// What ties a cache to its source: the config (hash and file stamp), each
+/// safetensors file's name, stamp and header hash, the format and converter.
 pub fn identity(model_dir: &Path, ck: &Checkpoint, format: &str) -> Result<Value> {
     let config = fs::read(model_dir.join("config.json")).map_err(|e| Error::io(format!("config.json: {e}")))?;
     let mut files = Vec::new();
     for f in ck.files() {
         let meta = fs::metadata(&f.path).map_err(|e| Error::io(format!("{}: {e}", f.path.display())))?;
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64);
-        let hlen = u64::from_le_bytes(f.map[..8].try_into().map_err(|_| Error::model("short safetensors file"))?) as usize;
+        let hlen = u64::from_le_bytes(f.map.get(..8).and_then(|b| b.try_into().ok()).ok_or_else(|| Error::model("short safetensors file"))?) as usize;
         let header = f.map.get(8..8 + hlen).ok_or_else(|| Error::model("bad safetensors header"))?;
         files.push(Value::obj([
             ("name", Value::str(f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
-            ("size", Value::int(meta.len() as i64)),
-            ("mtime_ns", Value::int(mtime)),
+            ("stat", file_stamp(&meta)),
             ("header_sha256", Value::str(hex(&Sha256::digest(header)))),
         ]));
     }
+    let cmeta = fs::metadata(model_dir.join("config.json")).map_err(|e| Error::io(format!("config.json: {e}")))?;
     Ok(Value::obj([
         ("format", Value::str(format)),
-        ("converter", Value::str(CONVERTER)),
+        ("converter", Value::str(converter(format))),
         ("config_sha256", Value::str(hex(&Sha256::digest(&config)))),
+        ("config_stat", file_stamp(&cmeta)),
         ("files", Value::Array(files)),
     ]))
 }
@@ -238,7 +271,7 @@ impl CacheFile {
                 let y = a[1].as_i64().filter(|v| *v >= 0).ok_or_else(bad)? as usize;
                 Ok((x, y))
             };
-            let name = e.get("name").and_then(Value::as_str).ok_or_else(bad)?.to_string();
+            let name = e.get("name").and_then(Value::as_str).filter(|n| n.len() <= MAX_NAME).ok_or_else(bad)?.to_string();
             let blk = pair("block")?;
             let kind = EntryKind { bits: u("bits")? as u32, group: u("group")?, block: [blk.0, blk.1], rows: u("rows")?, cols: u("cols")? };
             let (w, s) = (pair("w")?, pair("s")?);
@@ -326,21 +359,45 @@ impl CacheFile {
 /// `finish` adds the header and renames the file into place.
 pub struct CacheWriter {
     tx: Option<mpsc::SyncSender<(String, EntryKind, Vec<u8>, Vec<f32>)>>,
-    worker: Option<std::thread::JoinHandle<Result<Vec<Value>>>>,
+    worker: Option<std::thread::JoinHandle<Result<(Vec<Value>, File)>>>,
     sample: Sha256,
     tmp: PathBuf,
     path: PathBuf,
+    /// renamed into place (else Drop removes the temporary file)
+    done: bool,
+}
+
+/// Remove temporary cache files left by processes that are gone (killed
+/// during a load): `.weights-*.sqcache.tmp-<pid>-<nanos>`.
+fn remove_stale_tmp(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(".weights-").and_then(|r| r.split_once(".sqcache.tmp-")).map(|(_, r)| r.to_string()) else { continue };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else { continue };
+        let is_file = fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_file());
+        if is_file && pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }
 
 impl CacheWriter {
-    pub fn create(model_dir: &Path, format: &str) -> Result<CacheWriter> {
+    /// `replace_old`: first remove the format's old cache (one that failed
+    /// its checks), so a full disk still has room for the new one.
+    pub fn create(model_dir: &Path, format: &str, replace_old: bool) -> Result<CacheWriter> {
         check_dirs(model_dir, true)?;
         let path = &cache_path(model_dir, format);
         let dir = path.parent().ok_or_else(|| Error::invalid("cache path has no folder"))?;
-        let tmp = dir.join(format!(".{}.tmp-{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::process::id()));
+        if replace_old && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(path);
+        }
+        remove_stale_tmp(dir);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let tmp = dir.join(format!(".{}.tmp-{}-{nanos}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::process::id()));
         let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| Error::io(format!("{}: {e}", tmp.display())))?;
         let (tx, rx) = mpsc::sync_channel::<(String, EntryKind, Vec<u8>, Vec<f32>)>(8);
-        let worker = std::thread::spawn(move || -> Result<Vec<Value>> {
+        let worker = std::thread::spawn(move || -> Result<(Vec<Value>, File)> {
             let mut out = BufWriter::with_capacity(8 << 20, file);
             let mut off = 0u64;
             let mut list = Vec::new();
@@ -376,23 +433,31 @@ impl CacheWriter {
                 ]));
             }
             pad(&mut out, &mut off)?;
-            out.flush()?;
-            Ok(list)
+            let file = out.into_inner().map_err(|e| Error::io(format!("{}", e.error())))?;
+            Ok((list, file))
         });
-        Ok(CacheWriter { tx: Some(tx), worker: Some(worker), sample: Sha256::new(), tmp, path: path.to_path_buf() })
+        Ok(CacheWriter { tx: Some(tx), worker: Some(worker), sample: Sha256::new(), tmp, path: path.to_path_buf(), done: false })
     }
 
     /// Queue one converted matrix (`name` is the source tensor without `.weight`).
     pub fn add(&mut self, ck: &Checkpoint, name: &str, kind: EntryKind, w: Vec<u8>, s: Vec<f32>) -> Result<()> {
         sample_source(ck, name, &mut self.sample)?;
         let tx = self.tx.as_ref().ok_or_else(|| Error::invalid("cache writer closed"))?;
-        tx.send((name.to_string(), kind, w, s)).map_err(|_| Error::io("cache writer stopped"))
+        if tx.send((name.to_string(), kind, w, s)).is_err() {
+            // the writer thread stopped: report its error (say, disk full)
+            drop(self.tx.take());
+            return Err(match self.worker.take().map(|w| w.join()) {
+                Some(Ok(Err(e))) => e,
+                _ => Error::io("cache writer stopped"),
+            });
+        }
+        Ok(())
     }
 
     /// Write the header and move the file into place.
     pub fn finish(mut self, ident: Value) -> Result<()> {
         drop(self.tx.take());
-        let list = self.worker.take().ok_or_else(|| Error::invalid("cache writer closed"))?.join().map_err(|_| Error::io("cache writer panicked"))??;
+        let (list, mut f) = self.worker.take().ok_or_else(|| Error::invalid("cache writer closed"))?.join().map_err(|_| Error::io("cache writer panicked"))??;
         let header = json::to_string(&Value::obj([
             ("format", Value::str("squatchserve-weight-cache")),
             ("version", Value::int(CACHE_VERSION)),
@@ -400,24 +465,25 @@ impl CacheWriter {
             ("source_sample_sha256", Value::str(hex(&self.sample.clone().finalize()))),
             ("entries", Value::Array(list)),
         ]));
-        let mut f = fs::OpenOptions::new().append(true).open(&self.tmp).map_err(|e| Error::io(format!("{e}")))?;
+        // (the same open file: never reopened by path)
         f.write_all(header.as_bytes())?;
         f.write_all(&(header.len() as u64).to_le_bytes())?;
         f.write_all(MAGIC)?;
         f.sync_all()?;
         fs::rename(&self.tmp, &self.path).map_err(|e| Error::io(format!("{}: {e}", self.path.display())))?;
+        self.done = true;
         Ok(())
     }
 }
 
 impl Drop for CacheWriter {
     fn drop(&mut self) {
-        // not finished: stop the worker and remove the partial file
-        if self.worker.is_some() {
-            drop(self.tx.take());
-            if let Some(w) = self.worker.take() {
-                let _ = w.join();
-            }
+        // not finished (or finishing failed): stop the worker, remove the partial file
+        drop(self.tx.take());
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        if !self.done {
             let _ = fs::remove_file(&self.tmp);
         }
     }
@@ -448,7 +514,7 @@ mod tests {
 
     fn write(dir: &Path) {
         let ck = Checkpoint::open_dir(dir).unwrap();
-        let mut w = CacheWriter::create(dir, "q8").unwrap();
+        let mut w = CacheWriter::create(dir, "q8", false).unwrap();
         w.add(&ck, "a", kind(), (0..=255).collect(), vec![1.5; 8]).unwrap();
         w.finish(identity(dir, &ck, "q8").unwrap()).unwrap();
     }
@@ -521,7 +587,7 @@ mod tests {
         let elsewhere = dir.join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join(".cache")).unwrap();
-        assert!(CacheWriter::create(&dir, "q8").is_err());
+        assert!(CacheWriter::create(&dir, "q8", false).is_err());
         assert!(open(&dir, "q8").is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         fs::remove_dir_all(&dir).unwrap();
@@ -531,7 +597,7 @@ mod tests {
     fn unfinished_writer_leaves_nothing() {
         let dir = fake_model("drop", 11);
         let ck = Checkpoint::open_dir(&dir).unwrap();
-        let mut w = CacheWriter::create(&dir, "q8").unwrap();
+        let mut w = CacheWriter::create(&dir, "q8", false).unwrap();
         w.add(&ck, "a", kind(), vec![0; 256], vec![1.0; 8]).unwrap();
         drop(w);
         assert_eq!(fs::read_dir(&cache_dirs(&dir)[1]).unwrap().count(), 0);
@@ -539,7 +605,7 @@ mod tests {
     }
 
     /// The converters' output, fingerprinted: when this fails, a quantizer
-    /// changed, so bump `CONVERTER` (old caches must not be reused) and
+    /// changed, so bump that format's `converter()` version (old caches must not be reused) and
     /// then update the hash here.
     #[test]
     fn converters_unchanged() {
@@ -564,6 +630,21 @@ mod tests {
         let (q, s) = crate::model::quantize_fp8_blocks(&bf16, m, k, [128, 128]);
         h.update(&q);
         s.iter().for_each(|v| h.update(v.to_le_bytes()));
-        assert_eq!(hex(&h.finalize()), "c237ad42d0aad62c8e82511c4fdec22933a43cbb0c32d6fc6b5c9122d666ac32", "converter output changed: bump CONVERTER");
+        // int4 from FP8 (the q4 experts), with a partial last block
+        let (m8, k8): (usize, usize) = (200, 192);
+        let fp8: Vec<u8> = (0..m8 * k8)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let b = (x >> 24) as u8;
+                if b & 0x7f == 0x7f { b & 0xfe } else { b } // no NaN
+            })
+            .collect();
+        let scales: Vec<f32> = (0..m8.div_ceil(128) * k8.div_ceil(128)).map(|i| 0.001 * (i + 1) as f32).collect();
+        let (q, s) = crate::model::quantize_int_fp8(&fp8, &scales, m8, k8, [128, 128], 4, 32);
+        h.update(&q);
+        s.iter().for_each(|v| h.update(v.to_le_bytes()));
+        assert_eq!(hex(&h.finalize()), "7e340bc3ba0c2f701a1c158552f146ae69783ef3b5c4381063555d9f8faf4cd8", "converter output changed: bump converter()");
     }
 }
