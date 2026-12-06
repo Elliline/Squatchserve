@@ -1125,7 +1125,8 @@ pub fn report(results: &[OpResult]) -> String {
             r.off,
             r.max_rel,
             match (&r.error, r.ok) {
-                (Some(e), _) => format!("ERROR {e}"),
+                (Some(e), true) => format!("skipped: {e}"),
+                (Some(e), false) => format!("ERROR {e}"),
                 (None, true) => "ok".into(),
                 (None, false) => "DIFFERS".into(),
             }
