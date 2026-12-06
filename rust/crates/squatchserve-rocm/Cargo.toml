@@ -1,13 +1,16 @@
 [package]
 name = "squatchserve-rocm"
-description = "SquatchServe's ROCm (AMD GPUs; Halo's Strix Halo) backend (stub: trait wired up, maths not written yet)"
+description = "SquatchServe's ROCm (AMD GPUs through HIP; Halo's Strix Halo) backend"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+build = "build.rs"
+
 [dependencies]
 squatchserve-core.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 squatchserve-cpu.workspace = true

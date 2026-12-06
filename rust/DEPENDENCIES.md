@@ -15,7 +15,7 @@ made from it on 2026-12-05).
 |---|---|---|---|---|
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 | core | Unicode letter/mark/number/space tables for the tokenizer's pre-split (the same tables Qwen's tiktoken regex engine uses) |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | core | memory-map the safetensors files (the 20 GB n-gram table stays on disk) |
-| libc | 0.2.191 | MIT OR Apache-2.0 | vulkan (and via memmap2) | system calls; `dlopen` of the Vulkan loader |
+| libc | 0.2.191 | MIT OR Apache-2.0 | vulkan, rocm (and via memmap2) | system calls; `dlopen` of the Vulkan loader and of the HIP runtime / rocBLAS |
 | ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 | vulkan | Vulkan types and function tables. Used with `default-features = false` (only `std`): its `loaded` feature would pull in `libloading` (ISC), so the backend opens `libvulkan.so.1` itself with `libc::dlopen`. No other dependencies. |
 | tiny_http | 0.12.0 | MIT OR Apache-2.0 | server | the HTTP server |
 | ascii | 1.1.0 | Apache-2.0 OR MIT | (via tiny_http) | |
@@ -55,20 +55,23 @@ Deliberately not used, and why:
 
 ## Toolchain and system software (not Rust crates; not shipped with SquatchServe)
 
-| What | Version on Sparky | License | Used by |
+| What | Version (machine) | License | Used by |
 |---|---|---|---|
-| Rust (rustup, official) | 1.100.1, pinned in `rust-toolchain.toml` | MIT / Apache-2.0 | everything |
-| curl | system package | curl license (MIT-style) | server: Hugging Face downloads |
-| CUDA toolkit: nvcc, cuBLAS | 13.0 | NVIDIA CUDA EULA (proprietary; installed separately) | cuda crate only: nvcc builds the kernels, cuBLAS does the bf16 matrix products |
-| NVIDIA driver (libcuda) | 580.173 | NVIDIA driver license (proprietary; installed separately) | cuda crate only |
-
+| Rust (rustup, official) | 1.100.1, pinned in `rust-toolchain.toml` (both) | MIT / Apache-2.0 | everything |
+| curl | system package (both) | curl license (MIT-style) | server: Hugging Face downloads |
+| CUDA toolkit: nvcc, cuBLAS | 13.0 on Sparky | NVIDIA CUDA EULA (proprietary; installed separately) | cuda crate only: nvcc builds the kernels, cuBLAS does the bf16 matrix products |
+| NVIDIA driver (libcuda) | 580.173 on Sparky | NVIDIA driver license (proprietary; installed separately) | cuda crate only |
 | Vulkan loader (libvulkan.so.1) and driver (Mesa RADV on Halo) | Fedora packages on Halo: vulkan-loader 1.4.341, mesa-vulkan-drivers 26.2.5 | Apache-2.0 (loader) / MIT (Mesa) | vulkan crate only, opened at run time |
 | glslc (shaderc) | Fedora package glslc 2026.1 on Halo | Apache-2.0 | vulkan crate build only; without it the checked-in SPIR-V in `vulkan/shaders/prebuilt/` is used |
+| HIP runtime (libamdhip64.so.7) | Fedora package rocm-hip 7.1.1 on Halo | MIT | rocm crate only, opened at run time |
+| rocBLAS (librocblas.so.5) | Fedora package rocblas 7.1.1 on Halo | MIT AND BSD-3-Clause | rocm crate only, opened at run time: bf16 matrix products for prompts |
+| hipcc (ROCm clang) | Fedora package hipcc rocm 7.1.1 on Halo | (Apache-2.0 WITH LLVM-exception OR NCSA) AND NCSA AND MIT | rocm crate build only; without it the checked-in code object `rocm/kernels/prebuilt/kernels.gfx1151.hsaco` is used |
 
 The CUDA pieces are linked from the machine's own installation at build
 and run time and are not part of the SquatchServe repository. The Vulkan
 loader and driver are opened at run time (`dlopen`), so building the
-Vulkan crate needs neither. The Metal stub has no dependencies yet.
+Vulkan crate needs neither. The same goes for ROCm: the HIP runtime and
+rocBLAS are opened at run time, nothing is linked. The Metal stub has no dependencies yet.
 
 ## Model and test data
 
