@@ -1,0 +1,263 @@
+//! Greedy decoding with the model's own MTP head drafting tokens.
+//!
+//! Each step the main model checks `[last token, draft 1..k]` in one batch
+//! (`Model::forward_verify`) and keeps the drafts up to the first one it
+//! disagrees with, plus its own next token; the rest is undone
+//! (`Model::rollback`). The kept tokens are exactly the ones plain greedy
+//! decoding would produce, provided the backend computes a batch of up to
+//! k+1 tokens bit for bit like one token at a time
+//! (`Backend::batch_invariant`; the CUDA backend's small-batch kernels are
+//! built for that and `tests/reference.rs` checks it).
+
+use crate::backend::Tensor;
+use crate::error::{Error, Result};
+use crate::model::{Model, MtpState, SeqState, VerifyCkpt};
+use crate::sampling::{argmax, SamplingParams};
+use std::time::Instant;
+
+#[derive(Debug, Default, Clone)]
+pub struct SpecStats {
+    /// Verify steps run.
+    pub steps: usize,
+    /// Draft tokens proposed and accepted.
+    pub drafted: usize,
+    pub accepted: usize,
+    /// Seconds in the draft head and in verify steps (rollback included).
+    pub draft_s: f64,
+    pub verify_s: f64,
+    /// Seconds to the first token (prompt read + MTP over the prompt).
+    pub first_s: f64,
+}
+
+/// How many draft tokens to propose.
+#[derive(Debug, Clone)]
+pub struct MtpOptions {
+    /// 1..=7
+    pub max_drafts: usize,
+    /// Start at one draft; after a step that kept every draft try one more
+    /// (up to `max_drafts`), after one that kept none go back one.
+    pub adaptive: bool,
+}
+
+impl MtpOptions {
+    /// From SQUATCHSERVE_MTP: unset = one draft (the fastest on Sparky),
+    /// "0"/"off" = no drafting, "N" = N drafts, "aN" = adaptive up to N.
+    pub fn from_env() -> Option<MtpOptions> {
+        let v = std::env::var("SQUATCHSERVE_MTP").unwrap_or_default();
+        let v = v.trim();
+        if v.is_empty() {
+            return Some(MtpOptions { max_drafts: 1, adaptive: false });
+        }
+        if v == "0" || v.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        let (adaptive, n) = match v.strip_prefix('a') {
+            Some(n) => (true, n),
+            None => (false, v),
+        };
+        n.parse::<usize>().ok().filter(|&n| n >= 1).map(|n| MtpOptions { max_drafts: n.min(7), adaptive })
+    }
+}
+
+/// Drafting changes nothing only for plain greedy decoding: no temperature,
+/// no penalties (they depend on the tokens so far, which a draft batch
+/// doesn't see).
+pub fn plain_greedy(p: &SamplingParams) -> bool {
+    p.temperature == 0.0 && p.repetition_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0
+}
+
+fn rows(model: &Model, t: &Tensor, from: usize, n: usize) -> Result<Tensor> {
+    let be = model.backend.as_ref();
+    if from == 0 && n == t.rows() {
+        return Ok(t.clone());
+    }
+    let r = be.empty(t.dtype, &[n, t.cols()])?;
+    be.copy_rows(&r, 0, t, from, n)?;
+    Ok(r)
+}
+
+/// Step-by-step drafted greedy decoding of one sequence: `read` the prompt
+/// (in pieces if wanted), `start` with the first token, then each `step`
+/// returns the next tokens (one or more).
+pub struct MtpDecoder<'a> {
+    model: &'a Model,
+    st: SeqState,
+    ms: MtpState,
+    ck: VerifyCkpt,
+    opts: MtpOptions,
+    k: usize,
+    /// The prompt read so far, and the streams of its last piece (its MTP
+    /// rows wait for the token after the piece).
+    prompt: Vec<u32>,
+    pending: Option<(usize, Tensor)>,
+    /// Main model position (tokens it has kept), the last kept token (not
+    /// yet run through it), the next draft and the draft head's streams.
+    m: usize,
+    x: u32,
+    d1: u32,
+    mh_last: Option<Tensor>,
+    pub stats: SpecStats,
+}
+
+impl<'a> MtpDecoder<'a> {
+    pub fn new(model: &'a Model, capacity: usize, opts: &MtpOptions) -> Result<Self> {
+        if model.mtp.is_none() {
+            return Err(Error::invalid("this model was loaded without its MTP head"));
+        }
+        let opts = MtpOptions { max_drafts: opts.max_drafts.clamp(1, 7), adaptive: opts.adaptive };
+        let k = if opts.adaptive { 1 } else { opts.max_drafts };
+        Ok(MtpDecoder {
+            model,
+            st: model.new_state(capacity)?,
+            ms: model.new_mtp_state(capacity)?,
+            ck: VerifyCkpt::default(),
+            opts,
+            k,
+            prompt: Vec::new(),
+            pending: None,
+            m: 0,
+            x: 0,
+            d1: 0,
+            mh_last: None,
+            stats: SpecStats::default(),
+        })
+    }
+
+    /// Read a piece of the prompt; returns the logits after its last token.
+    pub fn read(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        let (logits, hs) = self.model.forward_hidden(&mut self.st, ids, None)?;
+        if let Some(&first) = ids.first() {
+            self.flush_pending(first)?;
+        }
+        self.pending = Some((self.prompt.len(), hs));
+        self.prompt.extend_from_slice(ids);
+        Ok(logits)
+    }
+
+    /// MTP rows for the last piece read, now that the token after it is known.
+    fn flush_pending(&mut self, next: u32) -> Result<()> {
+        if let Some((p0, hs)) = self.pending.take() {
+            let mut ids: Vec<u32> = self.prompt[p0 + 1..].to_vec();
+            ids.push(next);
+            let (am, mh) = self.model.mtp_step(&mut self.ms, &hs, &ids, p0)?;
+            self.d1 = *am.last().unwrap();
+            self.mh_last = Some(rows(self.model, &mh, mh.rows() - 1, 1)?);
+        }
+        Ok(())
+    }
+
+    /// The first output token (the argmax after the prompt) is `x`.
+    pub fn start(&mut self, x: u32) -> Result<()> {
+        if self.pending.is_none() {
+            return Err(Error::invalid("MtpDecoder::start before reading a prompt"));
+        }
+        self.flush_pending(x)?;
+        self.m = self.prompt.len();
+        self.x = x;
+        Ok(())
+    }
+
+    /// Stop drafting and hand over the main model's state, to continue
+    /// with plain decoding: it holds every token returned so far except the
+    /// last one (that one is the next input). Valid after `start`, between
+    /// steps.
+    pub fn into_state(self) -> SeqState {
+        self.st
+    }
+
+    /// One draft + verify step: the next tokens (at least one).
+    pub fn step(&mut self) -> Result<Vec<u32>> {
+        let (model, k) = (self.model, self.k);
+        let mut mh_last = self.mh_last.take().ok_or_else(|| Error::invalid("MtpDecoder::step before start"))?;
+        let t = Instant::now();
+        let mut d = vec![self.d1];
+        for j in 1..k {
+            let (am, h2) = model.mtp_step(&mut self.ms, &mh_last, &[d[j - 1]], self.m + j - 1)?;
+            d.push(am[0]);
+            mh_last = h2;
+        }
+        self.stats.draft_s += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let mut batch = vec![self.x];
+        batch.extend_from_slice(&d);
+        let (g, hs) = model.forward_verify(&mut self.st, &batch, &mut self.ck)?;
+        let mut a = 0;
+        while a < k && d[a] == g[a] {
+            a += 1;
+        }
+        model.rollback(&mut self.st, &self.ck, a + 1)?;
+        self.stats.verify_s += t.elapsed().as_secs_f64();
+        self.stats.steps += 1;
+        self.stats.drafted += k;
+        self.stats.accepted += a;
+        let mut out: Vec<u32> = d[..a].to_vec();
+        out.push(g[a]);
+        // the draft head catches up on the kept positions
+        let t = Instant::now();
+        let hk = rows(model, &hs, 0, a + 1)?;
+        let (am, mh) = model.mtp_step(&mut self.ms, &hk, &out, self.m)?;
+        self.d1 = *am.last().unwrap();
+        self.mh_last = Some(rows(model, &mh, a, 1)?);
+        self.stats.draft_s += t.elapsed().as_secs_f64();
+        self.m += a + 1;
+        self.x = g[a];
+        if self.opts.adaptive {
+            if a == k {
+                self.k = (k + 1).min(self.opts.max_drafts);
+            } else if a == 0 {
+                self.k = k.saturating_sub(1).max(1);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Plain greedy decoding: `max_new` tokens after `prompt` (stops early
+/// after any of `stop`). Also returns the seconds to the first token.
+pub fn greedy(model: &Model, prompt: &[u32], max_new: usize, stop: &[u32]) -> Result<(Vec<u32>, f64)> {
+    let mut st = model.new_state(prompt.len() + max_new + 1)?;
+    let t0 = Instant::now();
+    let mut logits = model.forward(&mut st, prompt, None)?;
+    let first = t0.elapsed().as_secs_f64();
+    let mut out = Vec::with_capacity(max_new);
+    while out.len() < max_new {
+        let x = argmax(&logits);
+        out.push(x);
+        if stop.contains(&x) || out.len() == max_new {
+            break;
+        }
+        logits = model.forward(&mut st, &[x], None)?;
+    }
+    Ok((out, first))
+}
+
+/// Greedy decoding with `drafts` (1..=7) MTP draft tokens per step.
+/// Returns the same tokens as `greedy`.
+pub fn greedy_mtp(model: &Model, prompt: &[u32], max_new: usize, drafts: usize, stop: &[u32]) -> Result<(Vec<u32>, SpecStats)> {
+    greedy_mtp_with(model, prompt, max_new, &MtpOptions { max_drafts: drafts, adaptive: false }, stop)
+}
+
+/// `greedy_mtp` with options. Returns the same tokens as `greedy`.
+pub fn greedy_mtp_with(model: &Model, prompt: &[u32], max_new: usize, opts: &MtpOptions, stop: &[u32]) -> Result<(Vec<u32>, SpecStats)> {
+    let mut dec = MtpDecoder::new(model, prompt.len() + max_new + opts.max_drafts + 2, opts)?;
+    let t0 = Instant::now();
+    let logits = dec.read(prompt)?;
+    let x = argmax(&logits);
+    let mut out = vec![x];
+    if !(stop.contains(&x) || max_new <= 1) {
+        dec.start(x)?;
+    }
+    dec.stats.first_s = t0.elapsed().as_secs_f64();
+    if stop.contains(&x) || max_new <= 1 {
+        return Ok((out, dec.stats));
+    }
+    'outer: while out.len() < max_new {
+        for tok in dec.step()? {
+            out.push(tok);
+            if stop.contains(&tok) || out.len() >= max_new {
+                break 'outer;
+            }
+        }
+    }
+    Ok((out, dec.stats))
+}

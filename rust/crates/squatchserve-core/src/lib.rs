@@ -17,6 +17,8 @@ pub mod config;
 pub mod conformance;
 pub mod engine;
 pub mod error;
+pub mod fused;
+pub mod spec;
 pub mod json;
 pub mod model;
 pub mod numerics;

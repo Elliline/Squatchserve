@@ -124,27 +124,95 @@ Hugging Face cache folder (symlinks into blobs) works for the tests via
 **Test**
 
 ```
-SQUATCHSERVE_MODEL_DIR=... cargo test --release -p squatchserve-cuda -- --ignored --nocapture
+SQUATCHSERVE_MODEL_DIR=<Qwen4-35B-A3B-FP8 folder> SQUATCHSERVE_NVFP4_DIR=<RadixArk NVFP4 snapshot> \
+  cargo test --release -p squatchserve-cuda -- --ignored --nocapture --test-threads=1
 ```
 
-Stop the agent engine first (`sudo systemctl stop agentsrv`; restart with
-`sudo systemctl start agentsrv`): the engine needs ~40 GB of GPU memory.
+**Memory rules on Sparky (after the 2026-12-05 crash).** Sparky's GPU
+memory *is* its 128 GB of system RAM: whatever a CUDA process allocates is
+pinned by the driver, can't be swapped or reclaimed, and isn't even counted
+against that process, so the OOM killer can't find it. On 12/05 the CUDA
+test file ran its four model tests in parallel (Rust's default) while the
+CPU suite ran in the background: about 146 GB asked of 128, and the machine
+had to be power-cycled. So:
 
-**Build first** (speed, then NVFP4):
+- Never more than one process with the model loaded at once. No background
+  test runs while anything else has the model loaded.
+- Before each model load, check `MemAvailable` in /proc/meminfo: start only
+  with at least 30 GB more than the load needs. Measured peaks (12/06): FP8
+  model 38-40 GB, FP8 + MTP 47.5 GB, NVFP4 24-35 GB. The CPU suite shows
+  only ~2 GB (it reads the weights through the page cache, which counts as
+  available) but takes about 25 minutes, 16 of them on the long-context
+  prompt.
+- The CPU reference suite runs only when nothing else is using the model or
+  the GPU.
+- Batched/load tests: 8 users at most.
+- Stop the agent engine first (`sudo systemctl stop agentsrv`; restart with
+  `sudo systemctl start agentsrv`). It allows 3 starts in 6 hours: stop once,
+  start once.
+- The CUDA tests now take a shared lock (`one_at_a_time()` in
+  tests/reference.rs), so even without `--test-threads=1` they run one after
+  another. Keep that for any new model test.
+- `~/rust-core-work/suite-speed/guarded.sh <name> <need_GB> <command…>`
+  does all of the above for one run: refuses if another model process or
+  agentsrv is up or memory is short, records the peak, and kills the run if
+  free memory drops under 8 GB. Logs: ~/reports/cuda-speed-night1-logs/.
 
-1. Speed of the existing path, measured in the report: decode spends most
-   time in many small kernel launches (about 1,500 per token) and the
-   per-layer router read-back. CUDA graphs for decode, fusing the hyper-
-   connection ops, and a fused MoE kernel are the big wins.
-2. `delta_rule` reads the prompt one token at a time: port the chunked
-   algorithm (transformers' `torch_chunk_gated_delta_rule`) for prompts.
-3. Prompt attention is a simple kernel: a flash-attention style tiled
-   kernel for long prompts.
-4. NVFP4: a new `LinearWeight` variant (or a second backend crate) for
-   RadixArk's NVFP4 checkpoint. GB10 (sm_121) has FP4 tensor cores; the
-   reference for NVFP4 has to be made anew (its numbers differ from FP8).
-5. MTP drafting: the head is loaded (`Model::mtp`); the decode loop needs
-   the draft/verify step (vLLM's `qwen4_exp/nvidia/mtp.py` describes it).
+**n-gram table prefetch** (`--ple-prefetch auto|on|off` on the server,
+`SQUATCHSERVE_PLE_PREFETCH` for tests and examples, `LoadOptions::ple_prefetch`
+in code). After loading, the 20.5 GB n-gram table can be read into the page
+cache so decoding never waits on the disk for a row. `auto` (the default)
+does it only while `MemAvailable` stays at least the rest of the table plus
+30 GB, checked again before each of the 128 shards; otherwise the rows are
+read from disk the first time they're needed. `on` always reads it (the
+old behaviour), `off` never does. The pages are ordinary reclaimable cache
+either way.
+
+**What's built (branch cuda-speed, 2026-12-05/06)** — for the other
+backends to reuse:
+
+- **Fused decode kernels** (kernels/fused.cu): DeltaNet, attention
+  projection, hyper-connection mixing and the experts each run as a few
+  big kernels instead of ~1,500 small launches per token. Grouped-GEMM
+  experts (tokens sorted by expert, each used expert run once) for reading
+  prompts. The trait methods in core/src/backend.rs have per-row defaults,
+  so a backend without fused kernels still works.
+- **GPU indexer key selection** (`idx_select`): bit-exact with the host
+  `select_groups` (ties, ±0, NaN included); 8K-token read 6.8 s → 4.8 s.
+- **MTP drafting** (core/src/spec.rs `MtpDecoder`): 1 draft is the default
+  and the fastest (`SQUATCHSERVE_MTP=0` off, `N` drafts, `aN` adaptive).
+  Only for plain greedy requests on a batch-invariant backend; output is
+  identical to plain greedy (test `mtp_matches_greedy`).
+- **NVFP4** (`LinearWeight::Nvfp4`, ModelOpt layout: packed E2M1 pairs,
+  E4M3 scales per 16 columns, a float32 global): loads
+  RadixArk/Qwen4-35B-A3B-NVFP4. Checked against the FP8 reference within a
+  4-bit tolerance (no clear-choice token differs, logits within 8; test
+  `nvfp4_within_4bit_tolerance`).
+- **Batched decoding** (`Model::forward_batch`): up to 8 sequences per
+  step, sharing the weight reads, each with its own caches; bit-identical
+  to decoding each alone on CUDA (test `batched_decoding_matches_alone`,
+  batches of 2, 3, 4 and 8).
+- **Batching scheduler** (core/src/engine.rs): up to 8 running requests
+  decoded together; a request alone drafts with MTP and switches to
+  batched decoding when others arrive. Batching is used only where
+  `Backend::batch_invariant()` is true (CUDA); other backends run one at a
+  time. A request whose caches can't grow fails alone; a client that stops
+  reading is cancelled after 2 s when others share the engine (120 s
+  alone). Test `scheduler_late_arrivals_match_alone`; load test
+  `examples/serve.rs`.
+
+**Speed on Sparky (12/06, FP8 unless noted)**: 33.7 tok/s writing without
+drafting (baseline 21.4), 45.9 with MTP; NVFP4 36.2 / 48.8. First token
+0.12 s short, 1.13 s at 2,048 tokens. Reading 2,048 / 8,192 tokens 1.0 s /
+4.6 s. 4 users at once: 74 tok/s total. Full numbers in
+~/reports/cuda-speed-night1.md.
+
+**Still to do**: interleave prompt reading with decoding (today a new
+prompt is read whole before the batch continues, so 4 users with 2,048-token
+prompts wait 4.8 s for a first token); a GPU-memory budget for the KV
+caches across a batch; CUDA graphs for the decode loop; FP4 tensor-core
+GEMMs (NVFP4 is weight-only today); scheduler tests in the server's
+security suite (they use a fake model today).
 
 ## Studio (Metal / MLX)
 

@@ -17,6 +17,7 @@ use api::{LoadedModel, Loader};
 use squatchserve_core::engine::{Engine, GenRequest, Scheduler, SchedulerConfig, Submission};
 use squatchserve_core::json::Value;
 use squatchserve_core::model::LoadOptions;
+use squatchserve_core::ple::PlePrefetch;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ use std::sync::Arc;
 pub struct EngineLoader {
     pub backend_setting: String,
     pub load_mtp: bool,
+    pub ple_prefetch: PlePrefetch,
     pub max_context: usize,
     pub max_queue: usize,
 }
@@ -56,10 +58,10 @@ impl LoadedModel for LoadedEngine {
 impl Loader for EngineLoader {
     fn load(&self, _name: &str, path: &Path, _verified: bool) -> Result<Arc<dyn LoadedModel>, String> {
         let backend = backends::create(&self.backend_setting)?;
-        let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp }).map_err(|e| e.message)?;
+        let mut engine = Engine::load(path, backend, &LoadOptions { load_mtp: self.load_mtp, ple_prefetch: self.ple_prefetch }).map_err(|e| e.message)?;
         engine.max_context = self.max_context;
         let engine = Arc::new(engine);
-        let scheduler = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: self.max_queue });
+        let scheduler = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: self.max_queue, ..SchedulerConfig::default() });
         Ok(Arc::new(LoadedEngine { engine, scheduler }))
     }
 }

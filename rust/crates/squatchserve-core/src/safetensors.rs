@@ -91,6 +91,15 @@ impl TensorView {
     pub fn bytes(&self) -> &[u8] {
         &self.file.map[self.start..self.end]
     }
+    /// Ask the OS to start reading `len` bytes at `off` into the page cache
+    /// (MADV_WILLNEED: returns at once, the read happens in the background).
+    /// A hint only: errors are ignored.
+    pub fn will_need(&self, off: usize, len: usize) {
+        let len = len.min((self.end - self.start).saturating_sub(off));
+        if len > 0 {
+            let _ = self.file.map.advise_range(memmap2::Advice::WillNeed, self.start + off, len);
+        }
+    }
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
     }

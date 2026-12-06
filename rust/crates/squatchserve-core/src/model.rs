@@ -11,9 +11,10 @@
 //! op for op, so the bf16 rounding points match (see `backend.rs`).
 
 use crate::backend::*;
+use crate::numerics::{bf16_to_f32, quantize_fp8_block};
 use crate::config::{LayerKind, Qwen4Config};
 use crate::error::{Error, Result};
-use crate::ple::NgramTable;
+use crate::ple::{mem_available, plenty_of_memory, NgramTable, PlePrefetch, PREFETCH_HEADROOM};
 use crate::safetensors::{Checkpoint, StDtype};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,16 +94,23 @@ pub struct MtpWeights {
     pub pre_fc_norm_hidden: Tensor,
     pub mixer: HyperWeights,
     pub layers: Vec<(HyperWeights, AttnWeights, HyperWeights, MoeWeights)>,
+    /// The draft head's output layer: a copy of some lm_head rows (drafts
+    /// only guess, so a cheaper head that covers the common tokens pays),
+    /// and the token id of each row. None: the full lm_head.
+    pub head: Option<(LinearWeight, Vec<u32>)>,
 }
 
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
     pub load_mtp: bool,
+    /// Reading the n-gram table into memory after loading; the default
+    /// comes from SQUATCHSERVE_PLE_PREFETCH, else `Auto`.
+    pub ple_prefetch: PlePrefetch,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { load_mtp: true }
+        LoadOptions { load_mtp: true, ple_prefetch: PlePrefetch::from_env() }
     }
 }
 
@@ -150,6 +158,26 @@ impl Dumper {
     }
 }
 
+/// The MTP draft head's vocabulary: by default the whole vocabulary (the
+/// lm_head itself). SQUATCHSERVE_MTP_VOCAB=N keeps only token ids below N
+/// plus the last 320 (the special tokens): cheaper drafts, but on the
+/// reference prompts 65,536 lost more accepted drafts than it saved time
+/// (see ~/reports/cuda-speed-night1.md).
+fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, vocab: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+    let lim: usize = std::env::var("SQUATCHSERVE_MTP_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let tail = 320.min(vocab);
+    let LinearWeight::Bf16(w) = lm_head else { return Ok(None) };
+    if lim == 0 || lim + tail >= vocab {
+        return Ok(None);
+    }
+    let rows = lim + tail;
+    let t = be.zeros(DType::BF16, &[rows, w.cols()])?;
+    be.copy_rows(&t, 0, w, 0, lim)?;
+    be.copy_rows(&t, lim, w, vocab - tail, tail)?;
+    let map = (0..lim as u32).chain((vocab - tail) as u32..vocab as u32).collect();
+    Ok(Some((LinearWeight::Bf16(t), map)))
+}
+
 struct Loader<'a> {
     ck: &'a Checkpoint,
     be: &'a dyn Backend,
@@ -168,7 +196,9 @@ impl Loader<'_> {
             DType::F32 => v.dtype, // F32 or BF16 accepted (converted)
             DType::U8 => StDtype::F8E4M3,
         };
-        if v.dtype != want {
+        // raw bytes: FP8 values, or packed FP4 pairs
+        let bytes_ok = dtype == DType::U8 && v.dtype == StDtype::U8;
+        if v.dtype != want && !bytes_ok {
             return Err(Error::model(format!("tensor {name} is {:?}, expected {:?}", v.dtype, want)));
         }
         v.shape = shape.to_vec();
@@ -180,6 +210,9 @@ impl Loader<'_> {
         let wname = format!("{prefix}.weight");
         let sname = format!("{prefix}.weight_scale_inv");
         let v = self.ck.get(&wname)?;
+        if v.dtype == StDtype::U8 {
+            return self.nvfp4(prefix, out, inp);
+        }
         if v.shape != [out, inp] {
             return Err(Error::model(format!("tensor {wname} has shape {:?}, expected [{out}, {inp}]", v.shape)));
         }
@@ -200,6 +233,30 @@ impl Loader<'_> {
             }
             other => Err(Error::model(format!("{wname} has unsupported dtype {other:?}"))),
         }
+    }
+
+    /// An NVFP4 linear weight (ModelOpt): packed `weight [out, in/2]`,
+    /// `weight_scale [out, in/16]` (E4M3), `weight_scale_2` (float32).
+    /// `input_scale` (for 4-bit activations) is not used: activations stay bf16.
+    fn nvfp4(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        let wname = format!("{prefix}.weight");
+        if inp % 32 != 0 {
+            return Err(Error::model(format!("{wname}: NVFP4 needs the input size to be a multiple of 32")));
+        }
+        let sname = format!("{prefix}.weight_scale");
+        let sv = self.ck.get(&sname)?;
+        if sv.dtype != StDtype::F8E4M3 || sv.shape != [out, inp / 16] {
+            return Err(Error::model(format!("{sname} is {:?} {:?}, expected F8_E4M3 [{out}, {}]", sv.dtype, sv.shape, inp / 16)));
+        }
+        let g = self.ck.get(&format!("{prefix}.weight_scale_2"))?;
+        if g.numel() != 1 {
+            return Err(Error::model(format!("{prefix}.weight_scale_2 is not a single number")));
+        }
+        let global = g.to_f32()?[0];
+        if !(global.is_finite() && global > 0.0) {
+            return Err(Error::model(format!("{prefix}.weight_scale_2 is {global}")));
+        }
+        Ok(LinearWeight::Nvfp4 { w: self.tensor(&wname, &[out, inp / 2], DType::U8)?, scale: self.tensor(&sname, &[out, inp / 16], DType::U8)?, global })
     }
 
     fn norm(&self, name: &str, len: usize) -> Result<Tensor> {
@@ -254,7 +311,11 @@ impl Loader<'_> {
         let c = self.cfg;
         let d = c.hidden_size;
         let mut experts = Vec::with_capacity(c.num_experts);
-        for e in 0..c.num_experts {
+        let fused = format!("{p}.experts.gate_up_proj");
+        if !self.ck.contains(&format!("{p}.experts.0.gate_proj.weight")) && self.ck.contains(&fused) {
+            experts = self.fused_experts_as_fp8(p)?;
+        }
+        for e in experts.len()..c.num_experts {
             let ep = format!("{p}.experts.{e}");
             experts.push(Expert {
                 gate: self.linear(&format!("{ep}.gate_proj"), c.moe_intermediate, d)?,
@@ -270,6 +331,48 @@ impl Loader<'_> {
             sh_down: self.linear(&format!("{p}.shared_expert.down_proj"), d, c.shared_intermediate)?,
             sh_gate_w: self.linear(&format!("{p}.shared_expert_gate"), 1, d)?,
         })
+    }
+
+    /// Experts stored fused in bf16 (`experts.gate_up_proj [E, 2I, D]`,
+    /// gate rows first, and `experts.down_proj [E, D, I]`; the NVFP4 build
+    /// keeps its MTP head's experts this way), quantized to FP8 blocks so
+    /// they run on the FP8 expert kernels. Only the draft head uses this:
+    /// its guesses are checked, so the quantization can't change output.
+    fn fused_experts_as_fp8(&self, p: &str) -> Result<Vec<Expert>> {
+        let c = self.cfg;
+        let (d, inter, ne) = (c.hidden_size, c.moe_intermediate, c.num_experts);
+        let block = c.fp8_block.unwrap_or([128, 128]);
+        let gu = self.ck.get_checked(&format!("{p}.experts.gate_up_proj"), StDtype::BF16, &[ne, 2 * inter, d])?;
+        let dn = self.ck.get_checked(&format!("{p}.experts.down_proj"), StDtype::BF16, &[ne, d, inter])?;
+        let bf = |b: &[u8]| -> Vec<f32> { b.chunks_exact(2).map(|x| bf16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect() };
+        let (gub, dnb) = (gu.bytes(), dn.bytes());
+        type Q = (Vec<u8>, Vec<f32>);
+        // quantize on all cores (16 experts per thread), upload in order
+        let parts: Vec<(Q, Q, Q)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..ne)
+                .collect::<Vec<_>>()
+                .chunks(16)
+                .map(|es| {
+                    let es = es.to_vec();
+                    sc.spawn(move || {
+                        es.into_iter()
+                            .map(|e| {
+                                let g = bf(&gub[e * 2 * inter * d * 2..(e * 2 * inter + inter) * d * 2]);
+                                let u = bf(&gub[(e * 2 * inter + inter) * d * 2..(e + 1) * 2 * inter * d * 2]);
+                                let w = bf(&dnb[e * d * inter * 2..(e + 1) * d * inter * 2]);
+                                (quantize_fp8_block(&g, inter, d, block), quantize_fp8_block(&u, inter, d, block), quantize_fp8_block(&w, d, inter, block))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().expect("expert conversion thread")).collect()
+        });
+        let up = |(w, s): &Q, rows: usize, cols: usize| -> Result<LinearWeight> {
+            let sshape = [rows.div_ceil(block[0]), cols.div_ceil(block[1])];
+            Ok(LinearWeight::Fp8Block { w: self.be.upload(HostData::U8(w), &[rows, cols])?, scale: self.be.upload(HostData::F32(s), &sshape)?, block })
+        };
+        parts.iter().map(|(g, u, w)| Ok(Expert { gate: up(g, inter, d)?, up: up(u, inter, d)?, down: up(w, d, inter)? })).collect()
     }
 
     fn ple(&self, layer: usize, ple_index: usize) -> Result<PleWeights> {
@@ -288,12 +391,45 @@ impl Loader<'_> {
     }
 }
 
+/// The MTP head's attention caches: per layer `[k, v, idx_raw, idx_comp]`.
+pub struct MtpState {
+    capacity: usize,
+    layers: Vec<[Tensor; 4]>,
+}
+
+/// What `Model::rollback` needs to undo the tail of a verify step.
+#[derive(Default)]
+pub struct VerifyCkpt {
+    p0: usize,
+    n: usize,
+    layers: Vec<LayerCkpt>,
+}
+
+#[derive(Default)]
+struct LayerCkpt {
+    /// DeltaNet states after each token but the last.
+    dn: Option<(Tensor, Tensor)>,
+    /// The n-gram conv state before the step, and the step's conv inputs.
+    ple: Option<(Tensor, Tensor)>,
+}
+
 /// Per-sequence caches.
 pub struct SeqState {
     /// Tokens processed so far (the n-gram table needs the last few).
     pub tokens: Vec<u32>,
     capacity: usize,
+    /// The caches never grow past this many tokens (unless a single call
+    /// needs more): set it to the prompt plus max_tokens so doubling can't
+    /// reserve far more GPU memory than the request can use.
+    limit: usize,
     layers: Vec<LayerState>,
+}
+
+impl SeqState {
+    /// Cap how far the caches may grow (see `limit`).
+    pub fn set_limit(&mut self, tokens: usize) {
+        self.limit = tokens;
+    }
 }
 
 enum LayerCache {
@@ -396,11 +532,45 @@ impl Model {
                 pre_fc_norm_hidden: l.norm("mtp.pre_fc_norm_hidden", cfg.hc_hidden())?,
                 mixer: l.hyper("mtp.hyper_connection_mixer", false)?,
                 layers: mtp_layers,
+                head: draft_head(backend.as_ref(), &lm_head, cfg.vocab_size)?,
             })
         } else {
             None
         };
         let inv_freq = cfg.inv_freq();
+        // Warm the n-gram tables into the page cache in the background, if
+        // the setting and free memory allow (see PlePrefetch). Checked after
+        // the weights are placed: on unified-memory GPUs they come out of the
+        // same RAM.
+        let mode = opts.ple_prefetch;
+        let tables: Vec<NgramTable> = layers.iter().filter_map(|l| l.ple.as_ref().map(|p| p.table.clone())).collect();
+        if !tables.is_empty() && mode != PlePrefetch::Never {
+            let total: u64 = tables.iter().map(NgramTable::bytes).sum();
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            if mode == PlePrefetch::Auto && !plenty_of_memory(mem_available(), total) {
+                eprintln!(
+                    "ple-prefetch: skipped (auto): {:.1} GB free, needs {:.1} GB table + {:.0} GB spare; rows read from disk on demand",
+                    gb(mem_available().unwrap_or(0)),
+                    gb(total),
+                    gb(PREFETCH_HEADROOM)
+                );
+            } else {
+                let _ = std::thread::Builder::new().name("ple-prefetch".into()).spawn(move || {
+                    let mut done = 0u64;
+                    for t in &tables {
+                        let later = total - done - t.bytes();
+                        let read = t.prefetch(|left| mode == PlePrefetch::Always || plenty_of_memory(mem_available(), left + later));
+                        done += read;
+                        if read < t.bytes() {
+                            break;
+                        }
+                    }
+                    if done < total {
+                        eprintln!("ple-prefetch: stopped after {:.1} of {:.1} GB: free memory fell below what was left + {:.0} GB spare", gb(done), gb(total), gb(PREFETCH_HEADROOM));
+                    }
+                });
+            }
+        }
         backend.synchronize()?;
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
         Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), dump })
@@ -464,17 +634,23 @@ impl Model {
             };
             layers.push(LayerState { cache, ple_conv });
         }
-        Ok(SeqState { tokens: Vec::new(), capacity, layers })
+        Ok(SeqState { tokens: Vec::new(), capacity, limit: usize::MAX, layers })
     }
 
     /// Grow the attention caches so `needed` tokens fit.
+    /// Grow `st` now so `needed` tokens fit (the scheduler does this before
+    /// a batched step, so one sequence's failure doesn't fail the batch).
+    pub fn reserve(&self, st: &mut SeqState, needed: usize) -> Result<()> {
+        self.ensure_capacity(st, needed)
+    }
+
     fn ensure_capacity(&self, st: &mut SeqState, needed: usize) -> Result<()> {
         if needed <= st.capacity {
             return Ok(());
         }
         let be = self.backend.as_ref();
         let g = self.cfg.indexer_group;
-        let new_cap = needed.max(st.capacity * 2).next_multiple_of(g);
+        let new_cap = needed.max((st.capacity * 2).min(st.limit)).next_multiple_of(g);
         let used = st.pos();
         for ls in st.layers.iter_mut() {
             if let LayerCache::Attn { k, v, idx_raw, idx_comp } = &mut ls.cache {
@@ -498,6 +674,109 @@ impl Model {
     /// Run new tokens through the model, updating the caches, and return the
     /// logits (float32 copies of the bf16 logits) for the last new token.
     pub fn forward(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<Vec<f32>> {
+        Ok(self.forward_hidden(st, ids, timings)?.0)
+    }
+
+    /// One decode step for several sequences together: `ids[i]` is the
+    /// next token of `states[i]`. Returns each sequence's logits. The weight
+    /// reads are shared; each sequence keeps its own caches and states. On a
+    /// batch-invariant backend (`Backend::batch_invariant`) row i is exactly
+    /// what `forward(states[i], &[ids[i]])` gives.
+    pub fn forward_batch(&self, states: &mut [&mut SeqState], ids: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let n = ids.len();
+        if n == 0 || states.len() != n {
+            return Err(Error::invalid("forward_batch needs one token per sequence"));
+        }
+        if let Some(&bad) = ids.iter().find(|&&t| t as usize >= self.cfg.vocab_size) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
+        }
+        if self.dump.is_some() {
+            return Err(Error::invalid("forward_batch doesn't support dumps"));
+        }
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        for st in states.iter_mut() {
+            let need = st.pos() + 1;
+            self.ensure_capacity(st, need)?;
+        }
+        let positions: Vec<u32> = states.iter().map(|s| s.pos() as u32).collect();
+        let h = be.embedding(&self.embed, ids)?;
+        let mut hs = be.tile_cols(&h, c.hc_count)?;
+        for (li, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                let mut rows = Vec::new();
+                for (st, &id) in states.iter().zip(ids) {
+                    rows.extend(ple.table.row_ids(&st.tokens, &[id]));
+                }
+                let emb = ple.table.gather(&rows)?;
+                let emb = be.upload(HostData::Bf16(&emb), &[n, c.ple_embed_dim])?;
+                let eps = c.rms_norm_eps;
+                let kn = be.rms_norm(&be.linear(&emb, &ple.key)?, &ple.norm_key, c.hidden_size, eps, true)?;
+                let val = be.linear(&emb, &ple.value)?;
+                let qn = be.rms_norm(&hs, &ple.norm_query, c.hidden_size, eps, true)?;
+                let gv = be.ple_gate(&kn, &qn, &val, c.hc_count)?;
+                let gvn = be.rms_norm(&gv, &ple.norm_conv, c.hidden_size, eps, true)?;
+                let pst: Vec<&Tensor> = states.iter().map(|s| s.layers[li].ple_conv.as_ref().expect("ple state")).collect();
+                let conv = crate::fused::per_row(be, &gvn, n, &mut |i, r| be.conv1d_causal(r, &ple.conv, pst[i], c.ngram_size, true))?;
+                let add = be.binary(&gv, &conv, Binary::Add, Broadcast::Same)?;
+                hs = be.binary(&hs, &add, Binary::Add, Broadcast::Same)?;
+            }
+            let (x, iw) = self.hc_read(&layer.attn_hc, &hs)?;
+            let y = match &layer.mixer {
+                Mixer::DeltaNet(w) => {
+                    let mut sts = Vec::with_capacity(n);
+                    for s in states.iter() {
+                        match &s.layers[li].cache {
+                            LayerCache::Linear { conv, rec } => sts.push((conv, rec)),
+                            _ => return Err(Error::backend("layer cache doesn't match the layer type")),
+                        }
+                    }
+                    be.deltanet_rows(&x, &self.deltanet_params(w), &sts)?
+                }
+                Mixer::Attention(w) => {
+                    let mut cs = Vec::with_capacity(n);
+                    for s in states.iter() {
+                        match &s.layers[li].cache {
+                            LayerCache::Attn { k, v, idx_raw, idx_comp } => cs.push((k, v, idx_raw, idx_comp)),
+                            _ => return Err(Error::backend("layer cache doesn't match the layer type")),
+                        }
+                    }
+                    let caches: Vec<(&Tensor, &Tensor, &Tensor)> = cs.iter().map(|c| (c.0, c.1, c.2)).collect();
+                    let (q, gate, iq) = be.attn_project_rows(&x, &self.attn_params(w), &positions, &caches)?;
+                    let row = |t: &Tensor, i: usize| -> Result<Tensor> {
+                        let r = be.empty(t.dtype, &[1, t.cols()])?;
+                        be.copy_rows(&r, 0, t, i, 1)?;
+                        Ok(r)
+                    };
+                    let mut atts = Vec::with_capacity(n);
+                    for (i, cc) in cs.iter().enumerate() {
+                        let p = positions[i];
+                        atts.push(self.attn_core(w, &row(&q, i)?, &row(&gate, i)?, &row(&iq, i)?, &[p], p as usize, cc.0, cc.1, cc.2, cc.3)?);
+                    }
+                    let att = crate::fused::stack_rows(be, &atts.iter().collect::<Vec<_>>())?;
+                    be.linear(&att, &w.o)?
+                }
+            };
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+            let (x, iw) = self.hc_read(&layer.mlp_hc, &hs)?;
+            let y = be.moe(&x, &self.moe_params(&layer.moe))?;
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+        }
+        for (st, &id) in states.iter_mut().zip(ids) {
+            st.tokens.push(id);
+        }
+        let (x, _) = self.hc_read(&self.final_hc, &hs)?;
+        let logits = be.to_host_f32(&be.linear(&x, &self.lm_head)?)?;
+        let v = c.vocab_size;
+        if logits.len() != n * v {
+            return Err(Error::backend("forward_batch: unexpected logits size"));
+        }
+        Ok(logits.chunks_exact(v).map(<[f32]>::to_vec).collect())
+    }
+
+    /// `forward`, also returning the pre-mixer streams `[n, S·D]` of the
+    /// new tokens (the MTP head's input).
+    pub fn forward_hidden(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<(Vec<f32>, Tensor)> {
         if ids.is_empty() {
             return Err(Error::invalid("forward needs at least one token"));
         }
@@ -508,10 +787,56 @@ impl Model {
         let be = self.backend.as_ref();
         let c = &self.cfg;
         let n = ids.len();
+        let timed = timings.is_some();
+        let hs = self.run_layers(st, ids, None, &mut tm, timed)?;
+        let clock = |t: &mut f64, start: Instant| {
+            if timed {
+                be.synchronize().ok();
+                *t += start.elapsed().as_secs_f64();
+            }
+        };
+        // Only the last token's logits are needed.
+        let t = Instant::now();
+        let last = if n == 1 {
+            hs.clone()
+        } else {
+            let row = be.empty(DType::BF16, &[1, c.hc_hidden()])?;
+            be.copy_rows(&row, 0, &hs, n - 1, 1)?;
+            row
+        };
+        let (x, _) = self.hc_read(&self.final_hc, &last)?;
+        self.dump("final.x", &x);
+        let logits = be.linear(&x, &self.lm_head)?;
+        self.dump("logits", &logits);
+        let out = be.to_host_f32(&logits)?;
+        if let Some(d) = &self.dump {
+            if let Ok(mut d) = d.lock() {
+                d.flush()?;
+                d.entries.clear();
+            }
+        }
+        clock(&mut tm.head, t);
+        if let Some(acc) = timings {
+            acc.add(&tm);
+        }
+        Ok((out, hs))
+    }
+
+    /// The layer stack over new tokens: returns the hyper-connection streams
+    /// `[n, S·D]` before the final mixer and updates the caches. With
+    /// `keep`, also records what `rollback` needs to undo the tail.
+    fn run_layers(&self, st: &mut SeqState, ids: &[u32], mut keep: Option<&mut VerifyCkpt>, tm: &mut Timings, timed: bool) -> Result<Tensor> {
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        let n = ids.len();
         let p0 = st.pos();
         self.ensure_capacity(st, p0 + n)?;
+        if let Some(k) = keep.as_deref_mut() {
+            k.p0 = p0;
+            k.n = n;
+            k.layers.clear();
+        }
         let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
-        let timed = timings.is_some();
         let clock = |t: &mut f64, start: Instant| {
             if timed {
                 be.synchronize().ok();
@@ -532,9 +857,21 @@ impl Model {
                     hs = h;
                 }
             }
+            let mut ck = LayerCkpt::default();
             if let Some(ple) = &layer.ple {
                 let t = Instant::now();
-                let add = self.ple_forward(ple, &hs, ls.ple_conv.as_ref().expect("ple state"), &st.tokens, ids)?;
+                let pst = ls.ple_conv.as_ref().expect("ple state");
+                let old = if keep.is_some() && n > 1 {
+                    let o = be.empty(pst.dtype, &pst.shape)?;
+                    be.copy_rows(&o, 0, pst, 0, pst.rows())?;
+                    Some(o)
+                } else {
+                    None
+                };
+                let (add, gvn) = self.ple_forward(ple, &hs, pst, &st.tokens, ids)?;
+                if let Some(o) = old {
+                    ck.ple = Some((o, gvn));
+                }
                 self.dump(&format!("layer{li}.ple"), &add);
                 hs = be.binary(&hs, &add, Binary::Add, Broadcast::Same)?;
                 clock(&mut tm.ple, t);
@@ -542,11 +879,22 @@ impl Model {
             let t = Instant::now();
             let (x, iw) = self.hc_read(&layer.attn_hc, &hs)?;
             self.dump(&format!("layer{li}.attn_hc.x"), &x);
+            let dumping = self.dump.is_some();
             clock(&mut tm.hyper, t);
             let t = Instant::now();
             let y = match (&layer.mixer, &ls.cache) {
                 (Mixer::DeltaNet(w), LayerCache::Linear { conv, rec }) => {
-                    let y = self.deltanet(w, &x, conv, rec, li)?;
+                    let y = if dumping {
+                        self.deltanet(w, &x, conv, rec, li)?
+                    } else if keep.is_some() && n > 1 {
+                        let cc = be.empty(conv.dtype, &[(n - 1) * conv.rows(), conv.cols()])?;
+                        let rc = be.empty(DType::F32, &[n - 1, rec.numel()])?;
+                        let y = be.deltanet_ckpt(&x, &self.deltanet_params(w), conv, rec, &cc, &rc)?;
+                        ck.dn = Some((cc, rc));
+                        y
+                    } else {
+                        be.deltanet(&x, &self.deltanet_params(w), conv, rec)?
+                    };
                     clock(&mut tm.deltanet, t);
                     y
                 }
@@ -563,40 +911,155 @@ impl Model {
             let (x, iw) = self.hc_read(&layer.mlp_hc, &hs)?;
             self.dump(&format!("layer{li}.mlp_hc.x"), &x);
             clock(&mut tm.hyper, t);
-            let y = self.moe(&layer.moe, &x, &mut tm, timed, li)?;
+            let y = if dumping {
+                self.moe(&layer.moe, &x, tm, timed, li)?
+            } else {
+                // router, routed and shared experts together (timed as "experts")
+                let t = Instant::now();
+                let y = be.moe(&x, &self.moe_params(&layer.moe))?;
+                clock(&mut tm.moe_experts, t);
+                y
+            };
             self.dump(&format!("layer{li}.moe"), &y);
             let t = Instant::now();
             hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
             self.dump(&format!("layer{li}.out"), &hs);
             clock(&mut tm.hyper, t);
-        }
-        st.tokens.extend_from_slice(ids);
-
-        // Only the last token's logits are needed.
-        let t = Instant::now();
-        let last = if n == 1 {
-            hs
-        } else {
-            let row = be.zeros(DType::BF16, &[1, c.hc_hidden()])?;
-            be.copy_rows(&row, 0, &hs, n - 1, 1)?;
-            row
-        };
-        let (x, _) = self.hc_read(&self.final_hc, &last)?;
-        self.dump("final.x", &x);
-        let logits = be.linear(&x, &self.lm_head)?;
-        self.dump("logits", &logits);
-        let out = be.to_host_f32(&logits)?;
-        if let Some(d) = &self.dump {
-            if let Ok(mut d) = d.lock() {
-                d.flush()?;
-                d.entries.clear();
+            if let Some(k) = keep.as_deref_mut() {
+                k.layers.push(ck);
             }
         }
-        clock(&mut tm.head, t);
-        if let Some(acc) = timings {
-            acc.add(&tm);
+        st.tokens.extend_from_slice(ids);
+        Ok(hs)
+    }
+
+    /// Undo the tail of the last `run_layers` that kept a checkpoint: keep
+    /// only its first `kept` tokens (1..=n). Attention cache rows past them
+    /// are simply overwritten later (and never read before that).
+    pub fn rollback(&self, st: &mut SeqState, ck: &VerifyCkpt, kept: usize) -> Result<()> {
+        if kept == 0 || kept > ck.n || st.pos() != ck.p0 + ck.n {
+            return Err(Error::invalid("rollback doesn't match the last checkpointed step"));
         }
-        Ok(out)
+        if kept == ck.n {
+            return Ok(());
+        }
+        let be = self.backend.as_ref();
+        for (ls, lc) in st.layers.iter_mut().zip(&ck.layers) {
+            if let (LayerCache::Linear { conv, rec }, Some((cc, rc))) = (&ls.cache, &lc.dn) {
+                let hist = conv.rows();
+                be.copy_rows(conv, 0, cc, (kept - 1) * hist, hist)?;
+                be.copy_rows(&rec.view(&[1, rec.numel()]), 0, rc, kept - 1, 1)?;
+            }
+            if let (Some(state), Some((old, gvn))) = (&ls.ple_conv, &lc.ple) {
+                // the conv state is the last `hist` inputs: old state, then
+                // the kept tokens' inputs
+                let hist = state.rows();
+                let u = be.empty(state.dtype, &[hist + kept, state.cols()])?;
+                be.copy_rows(&u, 0, old, 0, hist)?;
+                be.copy_rows(&u, hist, gvn, 0, kept)?;
+                be.copy_rows(state, 0, &u, kept, hist)?;
+            }
+        }
+        st.tokens.truncate(ck.p0 + kept);
+        Ok(())
+    }
+
+    /// Greedy step over `ids` that can be undone: the argmax token after
+    /// each of them, the pre-mixer streams `[n, S·D]`, and the checkpoint
+    /// for `rollback`.
+    pub fn forward_verify(&self, st: &mut SeqState, ids: &[u32], ck: &mut VerifyCkpt) -> Result<(Vec<u32>, Tensor)> {
+        self.check_ids(ids)?;
+        let be = self.backend.as_ref();
+        let mut tm = Timings::default();
+        let hs = self.run_layers(st, ids, Some(ck), &mut tm, false)?;
+        let (x, _) = self.hc_read(&self.final_hc, &hs)?;
+        let logits = be.linear(&x, &self.lm_head)?;
+        Ok((be.argmax_rows(&logits)?, hs))
+    }
+
+    fn check_ids(&self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Err(Error::invalid("forward needs at least one token"));
+        }
+        if let Some(&bad) = ids.iter().find(|&&t| t as usize >= self.cfg.vocab_size) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
+        }
+        Ok(())
+    }
+
+    /// Fresh caches for the MTP draft head (its attention layers).
+    pub fn new_mtp_state(&self, capacity: usize) -> Result<MtpState> {
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        let mtp = self.mtp.as_ref().ok_or_else(|| Error::invalid("this model was loaded without its MTP head"))?;
+        let capacity = capacity.max(1).next_multiple_of(c.indexer_group);
+        let mut layers = Vec::new();
+        for _ in &mtp.layers {
+            layers.push([
+                be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
+                be.zeros(DType::BF16, &[capacity, c.num_kv_heads * c.head_dim])?,
+                be.zeros(DType::BF16, &[capacity, c.indexer_head_dim])?,
+                be.zeros(DType::BF16, &[capacity / c.indexer_group, c.indexer_head_dim])?,
+            ]);
+        }
+        Ok(MtpState { capacity, layers })
+    }
+
+    /// One MTP draft step at positions `p0..p0+n` (vLLM's Qwen4Exp MTP,
+    /// "residual_linear_shared"): `hidden [n, S·D]` is the main model's
+    /// pre-mixer streams at those positions (or the previous draft step's),
+    /// `ids` the token after each position. Returns the predicted token
+    /// after each `ids` entry and this step's pre-mixer streams. Drafts only
+    /// guess: whatever they say, the verify step decides the output.
+    pub fn mtp_step(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<(Vec<u32>, Tensor)> {
+        self.check_ids(ids)?;
+        let be = self.backend.as_ref();
+        let c = &self.cfg;
+        let mtp = self.mtp.as_ref().ok_or_else(|| Error::invalid("this model was loaded without its MTP head"))?;
+        let (n, d, sc) = (ids.len(), c.hidden_size, c.hc_count);
+        if hidden.rows() != n || hidden.cols() != c.hc_hidden() {
+            return Err(Error::invalid("mtp_step: hidden rows don't match the tokens"));
+        }
+        if p0 + n > ms.capacity {
+            let g = c.indexer_group;
+            let new_cap = (p0 + n).max(ms.capacity * 2).next_multiple_of(g);
+            for l in ms.layers.iter_mut() {
+                for (i, t) in l.iter_mut().enumerate() {
+                    let rows = if i == 3 { new_cap / g } else { new_cap };
+                    let used = if i == 3 { t.rows() } else { t.rows().min(p0) };
+                    let nt = be.zeros(t.dtype, &[rows, t.cols()])?;
+                    if used > 0 {
+                        be.copy_rows(&nt, 0, t, 0, used)?;
+                    }
+                    *t = nt;
+                }
+            }
+            ms.capacity = new_cap;
+        }
+        let eps = c.rms_norm_eps;
+        let e = be.embedding(&self.embed, ids)?;
+        let e = be.rms_norm(&e, &mtp.pre_fc_norm_embedding, d, eps, true)?;
+        let fe = be.linear(&e, &mtp.fc_embedding)?;
+        let h = be.rms_norm(hidden, &mtp.pre_fc_norm_hidden, c.hc_hidden(), eps, true)?;
+        let fh = be.linear(&h.view(&[n * sc, d]), &mtp.fc_hidden)?;
+        // the embedding branch is added to every stream
+        let mut hs = be.binary(&fh.view(&[n, sc * d]), &be.tile_cols(&fe, sc)?, Binary::Add, Broadcast::Same)?;
+        let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
+        for (i, (ahc, aw, mhc, mw)) in mtp.layers.iter().enumerate() {
+            let [k, v, ir, icomp] = &ms.layers[i];
+            let (x, iw) = self.hc_read(ahc, &hs)?;
+            let y = self.attention(aw, &x, &positions, p0, k, v, ir, icomp, usize::MAX)?;
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+            let (x, iw) = self.hc_read(mhc, &hs)?;
+            let y = be.moe(&x, &self.moe_params(mw))?;
+            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+        }
+        let (x, _) = self.hc_read(&mtp.mixer, &hs)?;
+        let ids = match &mtp.head {
+            Some((w, map)) => be.argmax_rows(&be.linear(&x, w)?)?.into_iter().map(|i| map[i as usize]).collect(),
+            None => be.argmax_rows(&be.linear(&x, &self.lm_head)?)?,
+        };
+        Ok((ids, hs))
     }
 
     /// Debug helper: run one layer's MoE on a given input; returns
@@ -621,26 +1084,71 @@ impl Model {
     /// Gated residual read: returns the mixed input and, for blocks that
     /// write back, the injection weights.
     fn hc_read(&self, w: &HyperWeights, hs: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
-        let be = self.backend.as_ref();
         let c = &self.cfg;
-        let s = c.hc_count as f32;
-        let normed = be.rms_norm(hs, &w.norm, c.hidden_size, c.rms_norm_eps, true)?;
-        let m = be.linear(&normed, &w.down)?;
-        let m = be.unary(&m, Unary::Scale(1.0 / s))?;
-        let m = be.unary(&m, Unary::Silu)?;
-        let u = be.linear(&m, &w.up)?;
-        let u = be.unary(&u, Unary::Sigmoid)?;
-        let x = be.hc_mix(&normed, &u, c.hc_count)?;
-        let iw = match &w.inject {
-            Some(inj) => {
-                let iw = be.linear(&normed, inj)?;
-                let iw = be.unary(&iw, Unary::Scale(1.0 / s))?;
-                let iw = be.unary(&iw, Unary::Sigmoid)?;
-                Some(be.unary(&iw, Unary::Scale(2.0))?)
-            }
-            None => None,
+        let p = crate::fused::HcParams {
+            norm: &w.norm,
+            down: &w.down,
+            up: &w.up,
+            inject: w.inject.as_ref(),
+            streams: c.hc_count,
+            dim: c.hidden_size,
+            eps: c.rms_norm_eps,
         };
-        Ok((x, iw))
+        self.backend.hc_read(hs, &p)
+    }
+
+    fn deltanet_params<'a>(&'a self, w: &'a DeltaNetWeights) -> crate::fused::DeltaNetParams<'a> {
+        let c = &self.cfg;
+        crate::fused::DeltaNetParams {
+            in_qkv: &w.in_qkv,
+            in_z: &w.in_z,
+            in_b: &w.in_b,
+            in_a: &w.in_a,
+            conv: &w.conv,
+            a_log: &w.a_log,
+            dt_bias: &w.dt_bias,
+            norm: &w.norm,
+            out: &w.out,
+            hk: c.lin_k_heads,
+            hv: c.lin_v_heads,
+            dk: c.lin_k_dim,
+            dv: c.lin_v_dim,
+            eps: c.rms_norm_eps,
+        }
+    }
+
+    fn moe_params<'a>(&'a self, w: &'a MoeWeights) -> crate::fused::MoeParams<'a> {
+        crate::fused::MoeParams {
+            router: &w.router,
+            experts: &w.experts,
+            sh_gate: &w.sh_gate,
+            sh_up: &w.sh_up,
+            sh_down: &w.sh_down,
+            sh_gate_w: &w.sh_gate_w,
+            top_k: self.cfg.experts_per_token,
+            normalize: self.cfg.norm_topk_prob,
+        }
+    }
+
+    fn attn_params<'a>(&'a self, w: &'a AttnWeights) -> crate::fused::AttnParams<'a> {
+        let c = &self.cfg;
+        crate::fused::AttnParams {
+            q: &w.q,
+            k: &w.k,
+            v: &w.v,
+            idx_qk: &w.idx_qk,
+            q_norm: &w.q_norm,
+            k_norm: &w.k_norm,
+            idx_q_norm: &w.idx_q_norm,
+            heads: c.num_heads,
+            kv_heads: c.num_kv_heads,
+            head_dim: c.head_dim,
+            rot_dim: c.rotary_dim,
+            idx_heads: c.indexer_heads,
+            idx_dim: c.indexer_head_dim,
+            eps: c.rms_norm_eps,
+            inv_freq: &self.inv_freq,
+        }
     }
 
     fn deltanet(&self, w: &DeltaNetWeights, x: &Tensor, conv_state: &Tensor, rec: &Tensor, li: usize) -> Result<Tensor> {
@@ -673,35 +1181,30 @@ impl Model {
         li: usize,
     ) -> Result<Tensor> {
         let be = self.backend.as_ref();
+        let (q, gate, iq) = be.attn_project(x, &self.attn_params(w), positions, p0, kc, vc, idx_raw)?;
+        let att = self.attn_core(w, &q, &gate, &iq, positions, p0, kc, vc, idx_raw, idx_comp)?;
+        self.dump(&format!("layer{li}.attn.gated"), &att);
+        be.linear(&att, &w.o)
+    }
+
+    /// Attention after the projections (the caches already hold this
+    /// step's keys): indexer keys for finished groups, key selection, gated
+    /// attention. Returns the input of the output projection.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_core(&self, w: &AttnWeights, q: &Tensor, gate: &Tensor, iq: &Tensor, positions: &[u32], p0: usize, kc: &Tensor, vc: &Tensor, idx_raw: &Tensor, idx_comp: &Tensor) -> Result<Tensor> {
+        let be = self.backend.as_ref();
         let c = &self.cfg;
         let (h, hkv, hd, rot) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim);
         let n = positions.len();
         let eps = c.rms_norm_eps;
-
-        let qg = be.linear(x, &w.q)?;
-        let q = be.strided_cols(&qg, h, 2 * hd, 0, hd)?;
-        let gate = be.strided_cols(&qg, h, 2 * hd, hd, hd)?;
-        let q = be.rms_norm(&q, &w.q_norm, hd, eps, true)?;
-        let k = be.rms_norm(&be.linear(x, &w.k)?, &w.k_norm, hd, eps, true)?;
-        let v = be.linear(x, &w.v)?;
-        let q = be.rope(&q, positions, hd, rot, &self.inv_freq)?;
-        let k = be.rope(&k, positions, hd, rot, &self.inv_freq)?;
-        be.copy_rows(kc, p0, &k, 0, n)?;
-        be.copy_rows(vc, p0, &v, 0, n)?;
+        let (q, gate, iq) = (q.clone(), gate.clone(), iq.clone());
 
         // Indexer: compressed keys for each finished group of `gs` tokens.
         let (hi, di, gs) = (c.indexer_heads, c.indexer_head_dim, c.indexer_group);
-        let qk = be.linear(x, &w.idx_qk)?;
-        let width = (hi + 1) * di;
-        let iq = be.strided_cols(&qk, 1, width, 0, hi * di)?;
-        let ik = be.strided_cols(&qk, 1, width, hi * di, di)?;
-        let iq = be.rms_norm(&iq, &w.idx_q_norm, di, eps, true)?;
-        let iq = be.rope(&iq, positions, di, rot, &self.inv_freq)?;
-        be.copy_rows(idx_raw, p0, &ik, 0, n)?;
         let (before, after) = (p0 / gs, (p0 + n) / gs);
         if after > before {
             let ng = after - before;
-            let raw = be.zeros(DType::BF16, &[ng * gs, di])?;
+            let raw = be.empty(DType::BF16, &[ng * gs, di])?;
             be.copy_rows(&raw, 0, idx_raw, before * gs, ng * gs)?;
             let m = be.mean_rows(&raw, gs)?;
             let m = be.rms_norm(&m, &w.idx_k_norm, di, eps, true)?;
@@ -715,27 +1218,15 @@ impl Model {
         let budget_groups = c.indexer_budget / gs;
         let complete = |t: usize| (t + 1) / gs;
         let max_complete = complete(p0 + n - 1);
-        let mut queries: Vec<AttnQuery> = positions.iter().map(|&p| AttnQuery { pos: p as usize, keys: KeySelection::Causal }).collect();
-        if max_complete > budget_groups {
-            let scores = be.to_host_f32(&be.index_scores(&iq, idx_comp, max_complete, hi, di)?)?;
-            for (i, q) in queries.iter_mut().enumerate() {
-                let cg = complete(q.pos);
-                if cg <= budget_groups {
-                    continue;
-                }
-                let row = &scores[i * max_complete..i * max_complete + cg];
-                let mut order: Vec<u32> = (0..cg as u32).collect();
-                // highest score first; equal scores: lower group first
-                order.select_nth_unstable_by(budget_groups - 1, |&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
-                order.truncate(budget_groups);
-                q.keys = KeySelection::Groups(Arc::new(order));
-            }
-        }
-        let att = be.attention(&q, kc, vc, &queries, h, hkv, hd, gs, 1.0 / (hd as f32).sqrt())?;
-        let gate = be.unary(&gate, Unary::Sigmoid)?;
-        let att = be.binary(&att, &gate, Binary::Mul, Broadcast::Same)?;
-        self.dump(&format!("layer{li}.attn.gated"), &att);
-        be.linear(&att, &w.o)
+        let scale = 1.0 / (hd as f32).sqrt();
+        let att = if max_complete > budget_groups {
+            let scores = be.index_scores(&iq, idx_comp, max_complete, hi, di)?;
+            be.attention_indexed(&q, &gate, kc, vc, positions, &scores, budget_groups, h, hkv, hd, gs, scale)?
+        } else {
+            let queries: Vec<AttnQuery> = positions.iter().map(|&p| AttnQuery { pos: p as usize, keys: KeySelection::Causal }).collect();
+            be.attention_gated(&q, &gate, kc, vc, &queries, h, hkv, hd, gs, scale)?
+        };
+        Ok(att)
     }
 
     fn moe(&self, w: &MoeWeights, x: &Tensor, tm: &mut Timings, timed: bool, li: usize) -> Result<Tensor> {
@@ -769,7 +1260,7 @@ impl Model {
         Ok(y)
     }
 
-    fn ple_forward(&self, w: &PleWeights, hs: &Tensor, conv_state: &Tensor, history: &[u32], ids: &[u32]) -> Result<Tensor> {
+    fn ple_forward(&self, w: &PleWeights, hs: &Tensor, conv_state: &Tensor, history: &[u32], ids: &[u32]) -> Result<(Tensor, Tensor)> {
         let be = self.backend.as_ref();
         let c = &self.cfg;
         let eps = c.rms_norm_eps;
@@ -782,33 +1273,9 @@ impl Model {
         let gv = be.ple_gate(&kn, &qn, &val, c.hc_count)?;
         let gvn = be.rms_norm(&gv, &w.norm_conv, c.hidden_size, eps, true)?;
         let conv = be.conv1d_causal(&gvn, &w.conv, conv_state, c.ngram_size, true)?;
-        be.binary(&gv, &conv, Binary::Add, Broadcast::Same)
+        Ok((be.binary(&gv, &conv, Binary::Add, Broadcast::Same)?, gvn))
     }
 }
 
-/// MoE routing on the host, as the reference does it: softmax (float32) over
-/// the bf16 router logits, top-k (ties: lower expert index kept, as the
-/// reference does), renormalize (float32), round to bf16.
-pub fn route(logits: &[f32], n: usize, experts: usize, k: usize, normalize: bool) -> Vec<Route> {
-    let mut routes = Vec::with_capacity(n * k);
-    for t in 0..n {
-        let row = &logits[t * experts..(t + 1) * experts];
-        let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = row.iter().map(|&v| (v - max).exp()).collect();
-        let sum: f32 = exps.iter().sum();
-        let probs: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
-        let mut idx: Vec<usize> = (0..experts).collect();
-        // Equal probabilities are common (the logits are bf16). At the cut-off the
-        // reference (torch.topk on CUDA) keeps the lower expert index, so sort ties
-        // by index. (Within the chosen 8 its order varies; that only changes the
-        // order of an 8-term float32 sum.)
-        idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-        idx.truncate(k);
-        let total: f32 = idx.iter().map(|&i| probs[i]).sum();
-        for (slot, &e) in idx.iter().enumerate() {
-            let w = if normalize { probs[e] / total } else { probs[e] };
-            routes.push(Route { token: t as u32, slot: slot as u32, expert: e as u32, weight: crate::numerics::round_bf16(w) });
-        }
-    }
-    routes
-}
+/// MoE routing on the host (moved to `fused`; kept here for existing callers).
+pub use crate::fused::route;

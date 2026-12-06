@@ -18,7 +18,7 @@
 
 use squatchserve_core::backend::*;
 use squatchserve_core::error::{Error, Result};
-use squatchserve_core::numerics::{bf16_to_f32, fp8_e4m3_to_f32, round_bf16};
+use squatchserve_core::numerics::{bf16_to_f32, fp8_e4m3_to_f32, nvfp4_weight, round_bf16};
 use squatchserve_core::safetensors::{MappedFile, StDtype};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::sync::{Arc, RwLock};
@@ -294,6 +294,26 @@ impl<E: Elem> CpuBackend<E> {
                 });
                 Ok(transpose_cols(&cols, n, m))
             }
+            LinearWeight::Nvfp4 { w, scale, global } => {
+                let wb = self.buf(w)?.bytes().ok_or_else(|| Error::backend("NVFP4 weight without bytes"))?;
+                let sb = self.buf(scale)?.bytes().ok_or_else(|| Error::backend("NVFP4 scales without bytes"))?;
+                let (kh, ks) = (k / 2, k / 16);
+                let cols = self.par_map(m, n * m * k, |r| {
+                    let mut by_col = Vec::with_capacity(n * r.len());
+                    let mut wrow = vec![E::zero(); k];
+                    for j in r {
+                        let (pr, sr) = (&wb[j * kh..(j + 1) * kh], &sb[j * ks..(j + 1) * ks]);
+                        for (i, v) in wrow.iter_mut().enumerate() {
+                            *v = E::of32(nvfp4_weight(pr, sr, *global, i));
+                        }
+                        for t in 0..n {
+                            by_col.push(dot(&x[t * k..(t + 1) * k], &wrow).rb());
+                        }
+                    }
+                    by_col
+                });
+                Ok(transpose_cols(&cols, n, m))
+            }
         }
     }
 
@@ -384,7 +404,7 @@ impl<E: Elem> Backend for CpuBackend<E> {
         let v = &w.view;
         let (file, start, end) = v.mapping();
         match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F8E4M3, DType::U8) | (StDtype::F32, DType::F32) => {
+            (StDtype::BF16, DType::BF16) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) | (StDtype::F32, DType::F32) => {
                 Ok(Tensor::new(dtype, v.shape.clone(), Arc::new(CpuBuf::<E>::Mapped { file, start, end, dtype: v.dtype })))
             }
             (StDtype::BF16, DType::F32) => self.upload(HostData::F32(&v.to_f32()?), &v.shape),

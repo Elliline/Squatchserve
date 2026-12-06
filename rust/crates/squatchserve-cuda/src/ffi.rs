@@ -49,7 +49,21 @@ unsafe extern "C" {
         extra: *mut *mut c_void,
     ) -> CUresult;
     pub fn cuGetErrorString(err: CUresult, s: *mut *const c_char) -> CUresult;
+    pub fn cuStreamCreate(stream: *mut CUstream, flags: c_uint) -> CUresult;
+    pub fn cuStreamDestroy_v2(stream: CUstream) -> CUresult;
+    pub fn cuStreamSynchronize(stream: CUstream) -> CUresult;
+    pub fn cuMemHostAlloc(pp: *mut *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
+    pub fn cuMemFreeHost(p: *mut c_void) -> CUresult;
+    pub fn cuMemcpyHtoDAsync_v2(dst: CUdeviceptr, src: *const c_void, bytes: usize, stream: CUstream) -> CUresult;
+    pub fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: CUdeviceptr, bytes: usize, stream: CUstream) -> CUresult;
+    pub fn cuMemcpyDtoDAsync_v2(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize, stream: CUstream) -> CUresult;
+    pub fn cuMemsetD8Async(dst: CUdeviceptr, value: u8, bytes: usize, stream: CUstream) -> CUresult;
+    pub fn cuProfilerStart() -> CUresult;
+    pub fn cuProfilerStop() -> CUresult;
 }
+
+/// cuStreamCreate flag: no implicit sync with the legacy default stream.
+pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 
 pub type cublasHandle_t = *mut c_void;
 pub type cublasStatus_t = c_int;
@@ -67,6 +81,7 @@ pub const CUBLAS_GEMM_DEFAULT: c_int = -1;
 unsafe extern "C" {
     pub fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasStatus_t;
     pub fn cublasDestroy_v2(handle: cublasHandle_t) -> cublasStatus_t;
+    pub fn cublasSetStream_v2(handle: cublasHandle_t, stream: CUstream) -> cublasStatus_t;
     pub fn cublasGemmEx(
         handle: cublasHandle_t,
         transa: c_int,

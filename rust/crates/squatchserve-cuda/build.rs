@@ -13,6 +13,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels/kernels.cu");
+    println!("cargo:rerun-if-changed=kernels/fused.cu");
     for v in ["CUDA_HOME", "CUDA_PATH", "NVCC", "SQUATCHSERVE_CUDA_ARCH"] {
         println!("cargo:rerun-if-env-changed={v}");
     }

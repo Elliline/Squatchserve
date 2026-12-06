@@ -30,6 +30,8 @@ struct Ctx<'a> {
     b: &'a dyn Backend,
     rng: Rng,
     out: Vec<OpResult>,
+    /// Cross-check mode for fused ops against another backend (see `run`).
+    lenient: bool,
 }
 
 fn randn(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
@@ -66,11 +68,27 @@ impl Ctx<'_> {
         Ok((wa, wb))
     }
 
+    /// A random NVFP4 weight `[m, k]` for both backends.
+    fn fp4(&mut self, m: usize, k: usize) -> Result<(LinearWeight, LinearWeight)> {
+        let bytes: Vec<u8> = (0..m * k / 2).map(|_| self.rng.next_u64() as u8).collect();
+        // positive E4M3 scales between 0.5 and 4.5 (codes 0x30..0x4F)
+        let sc: Vec<u8> = (0..m * k / 16).map(|_| 0x30 + (self.rng.next_u64() % 32) as u8).collect();
+        let global = (self.rng.next_f64() * 0.002 + 0.001) as f32;
+        let mk = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Nvfp4 { w: be.upload(HostData::U8(&bytes), &[m, k / 2])?, scale: be.upload(HostData::U8(&sc), &[m, k / 16])?, global })
+        };
+        Ok((mk(self.a)?, mk(self.b)?))
+    }
+
     fn compare(&mut self, op: &str, ta: Result<Tensor>, tb: Result<Tensor>, bf16: bool) {
         let r = (|| -> Result<OpResult> {
             let (ta, tb) = (ta?, tb?);
             let (va, vb) = (self.a.to_host_f32(&ta)?, self.b.to_host_f32(&tb)?);
-            Ok(diff(op, &va, &vb, bf16))
+            let mut r = diff(op, &va, &vb, bf16);
+            if self.lenient && r.max_rel.is_finite() {
+                r.ok = r.off * 20 <= r.elements && r.max_rel <= 1.0;
+            }
+            Ok(r)
         })();
         self.out.push(r.unwrap_or_else(|e| OpResult { op: op.into(), elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
     }
@@ -104,7 +122,7 @@ fn diff(op: &str, a: &[f32], b: &[f32], bf16: bool) -> OpResult {
 
 /// Compare `candidate` with `reference` (normally the CPU backend), op by op.
 pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<Vec<OpResult>> {
-    let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261205), out: Vec::new() };
+    let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261205), out: Vec::new(), lenient: false };
     let (n, d) = (5usize, 256usize);
 
     // memory ops
@@ -256,7 +274,559 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     let (pva, pvb) = c.bf(&[n, 256], 1.0)?;
     c.compare("ple_gate", c.a.ple_gate(&pka, &pqa, &pva, 4), c.b.ple_gate(&pkb, &pqb, &pvb, 4), true);
     let _ = c.f32s(&[0.0], &[1]);
+
+    // few rows, long rows: cuBLAS picks split-K here (it once rounded the
+    // partial sums to bf16)
+    for (rows, k, m) in [(12usize, 1024usize, 256usize), (12, 256, 1024), (3, 8192, 260)] {
+        let (xa, xb) = c.bf(&[rows, k], 1.0)?;
+        let (wa, wb) = c.bf(&[m, k], 0.05)?;
+        c.compare(&format!("linear bf16 {rows}x{k}->{m}"), c.a.linear(&xa, &LinearWeight::Bf16(wa)), c.b.linear(&xb, &LinearWeight::Bf16(wb)), true);
+    }
+
+    // Fused block ops (one token, a few tokens, and a prompt-sized batch).
+    // Strict check: the candidate's fused op against the composition of its
+    // own primitives (which are checked against the reference op by op
+    // above). Then, as a cross-check, against the reference backend: a bf16
+    // flip inside a composition can cascade (one rounding of a low-rank
+    // input reaches every output), so that check only asks for most
+    // elements to agree and nothing to be wildly off.
+    let composed = Composed(candidate.as_ref());
+    let mut strict = Ctx { a: candidate.as_ref(), b: &composed, rng: Rng::new(11), out: Vec::new(), lenient: false };
+    let fx = FusedSet::new(&mut strict)?;
+    for rows in [1usize, 3, 12] {
+        // Prompt-sized batches may use other kernels (tensor-core grouped
+        // GEMMs) whose sum order differs from the primitives'; there a bf16
+        // flip can cascade, so they get the cross-check's criterion.
+        strict.lenient = rows > 8;
+        fx.compare_all(&mut strict, rows, "")?;
+    }
+    strict.lenient = false;
+    indexed_large(&mut strict, "")?;
+    c.out.append(&mut strict.out);
+    c.lenient = true;
+    let fx = FusedSet::new(&mut c)?;
+    for rows in [1usize, 3, 12] {
+        fx.compare_all(&mut c, rows, " vs ref")?;
+    }
+    // NVFP4 experts (the fused MoE op; 1 and 3 rows take the decode
+    // kernels, 12 the grouped ones on CUDA)
+    indexed_large(&mut c, " vs ref")?;
+    let m4 = nvfp4_moe(&mut c)?;
+    for rows in [1usize, 3, 12] {
+        let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
+        c.compare(&format!("moe nvfp4 {rows} rows vs ref"), c.a.moe(&xa, &m4[0].params()), c.b.moe(&xb, &m4[1].params()), true);
+    }
     Ok(c.out)
+}
+
+/// The indexer's selection at real sizes: budget 512 groups of 4, queries
+/// between positions 1,900 and 2,800 (some under the budget, most over),
+/// one head of 128; scores on a coarse grid so ties are common.
+fn indexed_large(c: &mut Ctx, sfx: &str) -> Result<()> {
+    let (len, ldm, rows) = (2816usize, 704usize, 40usize);
+    let (ka, kb) = c.bf(&[len, 128], 1.0)?;
+    let (va, vb) = c.bf(&[len, 128], 1.0)?;
+    let (qa, qb) = c.bf(&[rows, 128], 1.0)?;
+    let (ga, gb) = c.bf(&[rows, 128], 1.0)?;
+    let pos: Vec<u32> = (0..rows as u32).map(|i| 1900 + i * 23).collect();
+    let sc: Vec<f32> = (0..rows * ldm).map(|_| ((c.rng.next_u64() % 64) as f32 - 31.5) * 0.25).collect();
+    let (sa, sb) = (c.a.upload(HostData::F32(&sc), &[rows, ldm])?, c.b.upload(HostData::F32(&sc), &[rows, ldm])?);
+    c.compare(
+        &format!("attention_indexed {rows} rows, budget 512{sfx}"),
+        c.a.attention_indexed(&qa, &ga, &ka, &va, &pos, &sa, 512, 1, 1, 128, 4, 0.088),
+        c.b.attention_indexed(&qb, &gb, &kb, &vb, &pos, &sb, 512, 1, 1, 128, 4, 0.088),
+        true,
+    );
+    Ok(())
+}
+
+/// An MoE block with 8 NVFP4 experts (inter 512, top 3) for both backends.
+fn nvfp4_moe(c: &mut Ctx) -> Result<[MoeW; 2]> {
+    let (d, inter) = (FD_D, 512usize);
+    let lin = |c: &mut Ctx, m: usize, k: usize| -> Result<(LinearWeight, LinearWeight)> {
+        let (a, b) = c.bf(&[m, k], 0.05)?;
+        Ok((LinearWeight::Bf16(a), LinearWeight::Bf16(b)))
+    };
+    let (ra, rb) = lin(c, 8, d)?;
+    let mut ea = Vec::new();
+    let mut eb = Vec::new();
+    for _ in 0..8 {
+        let (g1, g2) = c.fp4(inter, d)?;
+        let (u1, u2) = c.fp4(inter, d)?;
+        let (d1, d2) = c.fp4(d, inter)?;
+        ea.push(Expert { gate: g1, up: u1, down: d1 });
+        eb.push(Expert { gate: g2, up: u2, down: d2 });
+    }
+    let (esa, esb) = (c.a.prepare_experts(ea)?, c.b.prepare_experts(eb)?);
+    let mut sa = Vec::new();
+    let mut sb = Vec::new();
+    for (m, k) in [(inter, d), (inter, d), (d, inter), (1, d)] {
+        let (x, y) = lin(c, m, k)?;
+        sa.push(x);
+        sb.push(y);
+    }
+    let arr4 = |v: Vec<LinearWeight>| -> [LinearWeight; 4] { v.try_into().map_err(|_| ()).expect("4 weights") };
+    Ok([MoeW { router: ra, experts: esa, sh: arr4(sa) }, MoeW { router: rb, experts: esb, sh: arr4(sb) }])
+}
+
+impl MoeW {
+    fn params(&self) -> crate::fused::MoeParams<'_> {
+        crate::fused::MoeParams { router: &self.router, experts: &self.experts, sh_gate: &self.sh[0], sh_up: &self.sh[1], sh_down: &self.sh[2], sh_gate_w: &self.sh[3], top_k: 3, normalize: true }
+    }
+}
+
+/// A backend that forwards every primitive op to another one but keeps the
+/// default (composed) fused ops: the specification of the fused ops, run
+/// with the candidate's own primitives.
+struct Composed<'a>(&'a dyn Backend);
+
+impl Backend for Composed<'_> {
+    fn name(&self) -> &'static str {
+        "composed"
+    }
+    fn info(&self) -> BackendInfo {
+        self.0.info()
+    }
+    fn upload(&self, data: HostData<'_>, shape: &[usize]) -> Result<Tensor> {
+        self.0.upload(data, shape)
+    }
+    fn load_weight(&self, w: &MappedWeight, dtype: DType) -> Result<Tensor> {
+        self.0.load_weight(w, dtype)
+    }
+    fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
+        self.0.zeros(dtype, shape)
+    }
+    fn to_host_f32(&self, t: &Tensor) -> Result<Vec<f32>> {
+        self.0.to_host_f32(t)
+    }
+    fn copy_rows(&self, dst: &Tensor, dst_row: usize, src: &Tensor, src_row: usize, n: usize) -> Result<()> {
+        self.0.copy_rows(dst, dst_row, src, src_row, n)
+    }
+    fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        self.0.prepare_experts(experts)
+    }
+    fn synchronize(&self) -> Result<()> {
+        self.0.synchronize()
+    }
+    fn embedding(&self, table: &Tensor, ids: &[u32]) -> Result<Tensor> {
+        self.0.embedding(table, ids)
+    }
+    fn linear(&self, x: &Tensor, w: &LinearWeight) -> Result<Tensor> {
+        self.0.linear(x, w)
+    }
+    fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> {
+        self.0.rms_norm(x, w, group, eps, unit_offset)
+    }
+    fn gated_rms_norm(&self, x: &Tensor, z: &Tensor, w: &Tensor, group: usize, eps: f32) -> Result<Tensor> {
+        self.0.gated_rms_norm(x, z, w, group, eps)
+    }
+    fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor> {
+        self.0.unary(x, op)
+    }
+    fn binary(&self, a: &Tensor, b: &Tensor, op: Binary, bc: Broadcast) -> Result<Tensor> {
+        self.0.binary(a, b, op, bc)
+    }
+    fn swiglu(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+        self.0.swiglu(gate, up)
+    }
+    fn strided_cols(&self, x: &Tensor, groups: usize, stride: usize, offset: usize, len: usize) -> Result<Tensor> {
+        self.0.strided_cols(x, groups, stride, offset, len)
+    }
+    fn tile_cols(&self, x: &Tensor, times: usize) -> Result<Tensor> {
+        self.0.tile_cols(x, times)
+    }
+    fn hc_mix(&self, x: &Tensor, w: &Tensor, streams: usize) -> Result<Tensor> {
+        self.0.hc_mix(x, w, streams)
+    }
+    fn hc_inject(&self, hyper: &Tensor, h: &Tensor, iw: &Tensor) -> Result<Tensor> {
+        self.0.hc_inject(hyper, h, iw)
+    }
+    fn conv1d_causal(&self, x: &Tensor, w: &Tensor, state: &Tensor, dilation: usize, silu: bool) -> Result<Tensor> {
+        self.0.conv1d_causal(x, w, state, dilation, silu)
+    }
+    fn deltanet_gates(&self, a: &Tensor, b: &Tensor, a_log: &Tensor, dt_bias: &Tensor) -> Result<(Tensor, Tensor)> {
+        self.0.deltanet_gates(a, b, a_log, dt_bias)
+    }
+    fn delta_rule(&self, qkv: &Tensor, g: &Tensor, beta: &Tensor, state: &Tensor, hk: usize, hv: usize, dk: usize, dv: usize) -> Result<Tensor> {
+        self.0.delta_rule(qkv, g, beta, state, hk, hv, dk, dv)
+    }
+    fn rope(&self, x: &Tensor, positions: &[u32], head_dim: usize, rot_dim: usize, inv_freq: &[f32]) -> Result<Tensor> {
+        self.0.rope(x, positions, head_dim, rot_dim, inv_freq)
+    }
+    fn mean_rows(&self, x: &Tensor, group: usize) -> Result<Tensor> {
+        self.0.mean_rows(x, group)
+    }
+    fn attention(&self, q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, queries: &[AttnQuery], heads: usize, kv_heads: usize, head_dim: usize, group_size: usize, scale: f32) -> Result<Tensor> {
+        self.0.attention(q, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)
+    }
+    fn index_scores(&self, q: &Tensor, keys: &Tensor, num_groups: usize, heads: usize, head_dim: usize) -> Result<Tensor> {
+        self.0.index_scores(q, keys, num_groups, heads, head_dim)
+    }
+    fn moe_experts(&self, x: &Tensor, routes: &[Route], experts: &ExpertSet) -> Result<Tensor> {
+        self.0.moe_experts(x, routes, experts)
+    }
+    fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {
+        self.0.ple_gate(k, q, value, streams)
+    }
+}
+
+/// Weights and states for the fused-op checks, on both backends. Shapes are
+/// small but keep the sizes fast kernels require (multiples of 256/512,
+/// head size 128 for DeltaNet, 256 for attention).
+struct FusedSet {
+    hc: [HcW; 2],
+    dn: [DnW; 2],
+    moe: [MoeW; 2],
+    at: [AtW; 2],
+}
+struct HcW {
+    norm: Tensor,
+    down: LinearWeight,
+    up: LinearWeight,
+    inject: LinearWeight,
+}
+struct DnW {
+    lin: [LinearWeight; 5],
+    conv: Tensor,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    norm: Tensor,
+}
+struct MoeW {
+    router: LinearWeight,
+    experts: ExpertSet,
+    sh: [LinearWeight; 4],
+}
+struct AtW {
+    lin: [LinearWeight; 4],
+    norms: [Tensor; 3],
+}
+const FD_D: usize = 512;
+const FD_INV: [f32; 32] = {
+    let mut v = [0f32; 32];
+    let mut i = 0;
+    let mut f = 1.0f32;
+    while i < 32 {
+        v[i] = f;
+        f *= 0.6;
+        i += 1;
+    }
+    v
+};
+
+impl FusedSet {
+    fn new(c: &mut Ctx) -> Result<FusedSet> {
+        let d = FD_D;
+        let lin = |c: &mut Ctx, m: usize, k: usize, sc: f32| -> Result<(LinearWeight, LinearWeight)> {
+            let (a, b) = c.bf(&[m, k], sc)?;
+            Ok((LinearWeight::Bf16(a), LinearWeight::Bf16(b)))
+        };
+        // hyper-connections: 4 streams of 256, low rank 256
+        let (s, hd_) = (4usize, 256usize);
+        let (na, nb) = c.bf(&[s * hd_], 0.3)?;
+        let (da, db) = lin(c, 256, s * hd_, 0.05)?;
+        let (ua, ub) = lin(c, s * hd_, 256, 0.1)?;
+        let (ia, ib) = lin(c, s, s * hd_, 0.05)?;
+        let hc = [HcW { norm: na, down: da, up: ua, inject: ia }, HcW { norm: nb, down: db, up: ub, inject: ib }];
+        // DeltaNet: 2 key heads, 4 value heads of 128, input d
+        let (hk, hv, dk) = (2usize, 4usize, 128usize);
+        let cd = 2 * hk * dk + hv * dk;
+        let mut la = Vec::new();
+        let mut lb = Vec::new();
+        for (m, k, sc) in [(cd, d, 0.05f32), (hv * dk, d, 0.05), (hv, d, 0.05), (hv, d, 0.05), (d, hv * dk, 0.05)] {
+            let (x, y) = lin(c, m, k, sc)?;
+            la.push(x);
+            lb.push(y);
+        }
+        let (cva, cvb) = c.bf(&[cd, 4], 0.5)?;
+        let alog = bf16_bits(&(0..hv).map(|i| (0.5 + i as f32 * 0.3).ln()).collect::<Vec<_>>());
+        let (ala, alb) = (c.a.upload(HostData::Bf16(&alog), &[hv])?, c.b.upload(HostData::Bf16(&alog), &[hv])?);
+        let (dta, dtb) = c.bf(&[hv], 1.0)?;
+        let (gna, gnb) = c.bf(&[dk], 0.5)?;
+        let arr = |v: Vec<LinearWeight>| -> [LinearWeight; 5] { v.try_into().map_err(|_| ()).expect("5 weights") };
+        let dn = [
+            DnW { lin: arr(la), conv: cva, a_log: ala, dt_bias: dta, norm: gna },
+            DnW { lin: arr(lb), conv: cvb, a_log: alb, dt_bias: dtb, norm: gnb },
+        ];
+        // MoE: 8 FP8 experts of 512, top 3, shared expert of 512
+        let inter = 512usize;
+        let (ra, rb) = lin(c, 8, d, 0.1)?;
+        let mut ea = Vec::new();
+        let mut eb = Vec::new();
+        for _ in 0..8 {
+            let (g1, g2) = c.fp8(inter, d, [128, 128])?;
+            let (u1, u2) = c.fp8(inter, d, [128, 128])?;
+            let (d1, d2) = c.fp8(d, inter, [128, 128])?;
+            ea.push(Expert { gate: g1, up: u1, down: d1 });
+            eb.push(Expert { gate: g2, up: u2, down: d2 });
+        }
+        let (esa, esb) = (c.a.prepare_experts(ea)?, c.b.prepare_experts(eb)?);
+        let mut sa = Vec::new();
+        let mut sb = Vec::new();
+        for (m, k) in [(inter, d), (inter, d), (d, inter), (1, d)] {
+            let (x, y) = lin(c, m, k, 0.05)?;
+            sa.push(x);
+            sb.push(y);
+        }
+        let arr4 = |v: Vec<LinearWeight>| -> [LinearWeight; 4] { v.try_into().map_err(|_| ()).expect("4 weights") };
+        let moe = [MoeW { router: ra, experts: esa, sh: arr4(sa) }, MoeW { router: rb, experts: esb, sh: arr4(sb) }];
+        // attention: 4 heads of 256 over 2 kv heads, indexer 4 heads of 128
+        let (h, hkv, ahd, hi, di) = (4usize, 2usize, 256usize, 4usize, 128usize);
+        let mut aa = Vec::new();
+        let mut ab = Vec::new();
+        for m in [2 * h * ahd, hkv * ahd, hkv * ahd, (hi + 1) * di] {
+            let (x, y) = lin(c, m, d, 0.05)?;
+            aa.push(x);
+            ab.push(y);
+        }
+        let (q1, q2) = c.bf(&[ahd], 0.3)?;
+        let (k1, k2) = c.bf(&[ahd], 0.3)?;
+        let (i1, i2) = c.bf(&[di], 0.3)?;
+        let at = [AtW { lin: arr4(aa), norms: [q1, k1, i1] }, AtW { lin: arr4(ab), norms: [q2, k2, i2] }];
+        Ok(FusedSet { hc, dn, moe, at })
+    }
+
+    fn hc_params(&self, i: usize, inject: bool) -> crate::fused::HcParams<'_> {
+        let w = &self.hc[i];
+        crate::fused::HcParams { norm: &w.norm, down: &w.down, up: &w.up, inject: if inject { Some(&w.inject) } else { None }, streams: 4, dim: 256, eps: 1e-6 }
+    }
+    fn dn_params(&self, i: usize) -> crate::fused::DeltaNetParams<'_> {
+        let w = &self.dn[i];
+        crate::fused::DeltaNetParams {
+            in_qkv: &w.lin[0],
+            in_z: &w.lin[1],
+            in_b: &w.lin[2],
+            in_a: &w.lin[3],
+            conv: &w.conv,
+            a_log: &w.a_log,
+            dt_bias: &w.dt_bias,
+            norm: &w.norm,
+            out: &w.lin[4],
+            hk: 2,
+            hv: 4,
+            dk: 128,
+            dv: 128,
+            eps: 1e-6,
+        }
+    }
+    fn moe_params(&self, i: usize) -> crate::fused::MoeParams<'_> {
+        let w = &self.moe[i];
+        crate::fused::MoeParams { router: &w.router, experts: &w.experts, sh_gate: &w.sh[0], sh_up: &w.sh[1], sh_down: &w.sh[2], sh_gate_w: &w.sh[3], top_k: 3, normalize: true }
+    }
+    fn at_params(&self, i: usize) -> crate::fused::AttnParams<'_> {
+        let w = &self.at[i];
+        crate::fused::AttnParams {
+            q: &w.lin[0],
+            k: &w.lin[1],
+            v: &w.lin[2],
+            idx_qk: &w.lin[3],
+            q_norm: &w.norms[0],
+            k_norm: &w.norms[1],
+            idx_q_norm: &w.norms[2],
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 256,
+            rot_dim: 64,
+            idx_heads: 4,
+            idx_dim: 128,
+            eps: 1e-6,
+            inv_freq: &FD_INV,
+        }
+    }
+
+    fn compare_all(&self, c: &mut Ctx, rows: usize, sfx: &str) -> Result<()> {
+        let d = FD_D;
+        // hyper-connection read, with and without write-back
+        let (ha, hb) = c.bf(&[rows, 1024], 1.0)?;
+        for inject in [true, false] {
+            let (ra, rb) = (c.a.hc_read(&ha, &self.hc_params(0, inject)), c.b.hc_read(&hb, &self.hc_params(1, inject)));
+            let (xa, ia) = split2(ra);
+            let (xb, ib) = split2(rb);
+            c.compare(&format!("hc_read {rows} rows inject={inject} x{sfx}"), xa, xb, true);
+            if inject {
+                c.compare(&format!("hc_read {rows} rows iw{sfx}"), ia, ib, true);
+            }
+        }
+        // DeltaNet: this batch, then one more token, on fresh states
+        let (sa, sb) = (c.a.zeros(DType::BF16, &[3, 1024])?, c.b.zeros(DType::BF16, &[3, 1024])?);
+        let (qa, qb) = (c.a.zeros(DType::F32, &[4, 128, 128])?, c.b.zeros(DType::F32, &[4, 128, 128])?);
+        let (xa, xb) = c.bf(&[rows, d], 1.0)?;
+        c.compare(&format!("deltanet {rows} rows{sfx}"), c.a.deltanet(&xa, &self.dn_params(0), &sa, &qa), c.b.deltanet(&xb, &self.dn_params(1), &sb, &qb), true);
+        let (x1a, x1b) = c.bf(&[1, d], 1.0)?;
+        c.compare(&format!("deltanet {rows} rows, next{sfx}"), c.a.deltanet(&x1a, &self.dn_params(0), &sa, &qa), c.b.deltanet(&x1b, &self.dn_params(1), &sb, &qb), true);
+        c.compare(&format!("deltanet {rows} rows conv state{sfx}"), Ok(sa), Ok(sb), true);
+        c.compare(&format!("deltanet {rows} rows state{sfx}"), Ok(qa), Ok(qb), false);
+        // MoE
+        let (ma, mb) = c.bf(&[rows, d], 1.0)?;
+        c.compare(&format!("moe {rows} rows{sfx}"), c.a.moe(&ma, &self.moe_params(0)), c.b.moe(&mb, &self.moe_params(1)), true);
+        // attention: projections at positions 10.., then gated attention
+        let cap = 64;
+        let mk = |be: &dyn Backend| -> Result<(Tensor, Tensor, Tensor)> {
+            Ok((be.zeros(DType::BF16, &[cap, 512])?, be.zeros(DType::BF16, &[cap, 512])?, be.zeros(DType::BF16, &[cap, 128])?))
+        };
+        let (ca, cb) = (mk(c.a)?, mk(c.b)?);
+        // earlier tokens in the caches
+        let (ka, kb) = c.bf(&[10, 512], 1.0)?;
+        let (va, vb) = c.bf(&[10, 512], 1.0)?;
+        c.a.copy_rows(&ca.0, 0, &ka, 0, 10)?;
+        c.b.copy_rows(&cb.0, 0, &kb, 0, 10)?;
+        c.a.copy_rows(&ca.1, 0, &va, 0, 10)?;
+        c.b.copy_rows(&cb.1, 0, &vb, 0, 10)?;
+        let pos: Vec<u32> = (10..10 + rows as u32).collect();
+        let (xa, xb) = c.bf(&[rows, d], 1.0)?;
+        let ra = c.a.attn_project(&xa, &self.at_params(0), &pos, 10, &ca.0, &ca.1, &ca.2);
+        let rb = c.b.attn_project(&xb, &self.at_params(1), &pos, 10, &cb.0, &cb.1, &cb.2);
+        let (ra, rb) = match (ra, rb) {
+            (Ok(a), Ok(b)) => (a, b),
+            (a, b) => {
+                c.compare(&format!("attn_project {rows} rows{sfx}"), a.map(|t| t.0), b.map(|t| t.0), true);
+                return Ok(());
+            }
+        };
+        c.compare(&format!("attn_project {rows} rows q{sfx}"), Ok(ra.0.clone()), Ok(rb.0.clone()), true);
+        c.compare(&format!("attn_project {rows} rows gate{sfx}"), Ok(ra.1.clone()), Ok(rb.1.clone()), true);
+        c.compare(&format!("attn_project {rows} rows iq{sfx}"), Ok(ra.2.clone()), Ok(rb.2.clone()), true);
+        c.compare(&format!("attn_project {rows} rows k cache{sfx}"), Ok(ca.0.clone()), Ok(cb.0.clone()), true);
+        c.compare(&format!("attn_project {rows} rows v cache{sfx}"), Ok(ca.1.clone()), Ok(cb.1.clone()), true);
+        c.compare(&format!("attn_project {rows} rows idx cache{sfx}"), Ok(ca.2.clone()), Ok(cb.2.clone()), true);
+        let queries: Vec<AttnQuery> = pos
+            .iter()
+            .map(|&p| AttnQuery { pos: p as usize, keys: if p % 2 == 0 { KeySelection::Causal } else { KeySelection::Groups(std::sync::Arc::new(vec![0, 2])) } })
+            .collect();
+        c.compare(
+            &format!("attention_gated {rows} rows{sfx}"),
+            c.a.attention_gated(&ra.0, &ra.1, &ca.0, &ca.1, &queries, 4, 2, 256, 4, 0.0625),
+            c.b.attention_gated(&rb.0, &rb.1, &cb.0, &cb.1, &queries, 4, 2, 256, 4, 0.0625),
+            true,
+        );
+        // the indexer's selection: budget 2 groups of 4; scores on a coarse
+        // grid (ties) with some -0/+0, so the tie rule is exercised
+        let ldm = 8usize;
+        let sc: Vec<f32> = (0..rows * ldm)
+            .map(|_| match c.rng.next_u64() % 6 {
+                0 => 0.0,
+                1 => -0.0,
+                r => (r as f32 - 3.5) * 0.5,
+            })
+            .collect();
+        let (sa, sb) = (c.a.upload(HostData::F32(&sc), &[rows, ldm])?, c.b.upload(HostData::F32(&sc), &[rows, ldm])?);
+        c.compare(
+            &format!("attention_indexed {rows} rows{sfx}"),
+            c.a.attention_indexed(&ra.0, &ra.1, &ca.0, &ca.1, &pos, &sa, 2, 4, 2, 256, 4, 0.0625),
+            c.b.attention_indexed(&rb.0, &rb.1, &cb.0, &cb.1, &pos, &sb, 2, 4, 2, 256, 4, 0.0625),
+            true,
+        );
+        Ok(())
+    }
+}
+
+fn split2(r: Result<(Tensor, Option<Tensor>)>) -> (Result<Tensor>, Result<Tensor>) {
+    match r {
+        Ok((x, iw)) => (Ok(x), iw.ok_or_else(|| crate::error::Error::backend("no inject weights"))),
+        Err(e) => (Err(e.clone()), Err(e)),
+    }
+}
+
+/// Batch invariance on one backend: each fused op run on `rows` rows at
+/// once must give exactly the bits it gives row by row (and for DeltaNet
+/// and attention, token by token, with the same states and caches after).
+/// MTP verification relies on this to give output identical to greedy
+/// decoding. Only meaningful for small batches (decoding sizes).
+pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResult>> {
+    let b = be.as_ref();
+    // run the same backend twice: "a" all rows at once, "b" one row at a time
+    let mut c = Ctx { a: b, b, rng: Rng::new(7), out: Vec::new(), lenient: false };
+    let fx = FusedSet::new(&mut c)?;
+    let d = FD_D;
+    let exact = |op: String, x: Result<Tensor>, y: Result<Tensor>, out: &mut Vec<OpResult>| {
+        let r = (|| -> Result<OpResult> {
+            let (va, vb) = (b.to_host_f32(&x?)?, b.to_host_f32(&y?)?);
+            let off = va.iter().zip(&vb).filter(|(p, q)| p.to_bits() != q.to_bits()).count() + va.len().abs_diff(vb.len());
+            Ok(OpResult { op: op.clone(), elements: va.len(), off, max_rel: 0.0, ok: off == 0, error: None })
+        })();
+        out.push(r.unwrap_or_else(|e| OpResult { op, elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
+    };
+    let one_by_one = |x: &Tensor, f: &mut dyn FnMut(&Tensor) -> Result<Tensor>| -> Result<Tensor> {
+        let (n, cols) = (x.rows(), x.cols());
+        let out_rows: Vec<Tensor> = (0..n)
+            .map(|i| {
+                let r = b.zeros(DType::BF16, &[1, cols])?;
+                b.copy_rows(&r, 0, x, i, 1)?;
+                f(&r)
+            })
+            .collect::<Result<_>>()?;
+        let oc = out_rows[0].cols();
+        let all = b.zeros(DType::BF16, &[n, oc])?;
+        for (i, r) in out_rows.iter().enumerate() {
+            b.copy_rows(&all, i, r, 0, 1)?;
+        }
+        Ok(all)
+    };
+    let mut out = Vec::new();
+    let (hs, _) = c.bf(&[rows, 1024], 1.0)?;
+    let p = fx.hc_params(0, true);
+    exact("hc_read x".into(), b.hc_read(&hs, &p).map(|r| r.0), one_by_one(&hs, &mut |r| b.hc_read(r, &p).map(|t| t.0)), &mut out);
+    let (x, _) = c.bf(&[rows, d], 1.0)?;
+    let mp = fx.moe_params(0);
+    exact("moe".into(), b.moe(&x, &mp), one_by_one(&x, &mut |r| b.moe(r, &mp)), &mut out);
+    let lw = &fx.moe[0].sh[0];
+    exact("linear".into(), b.linear(&x, lw), one_by_one(&x, &mut |r| b.linear(r, lw)), &mut out);
+    // DeltaNet: all tokens at once vs one at a time, same starting states
+    let dp = fx.dn_params(0);
+    let st = || -> Result<(Tensor, Tensor)> { Ok((b.zeros(DType::BF16, &[3, 1024])?, b.zeros(DType::F32, &[4, 128, 128])?)) };
+    let (s1, r1) = st()?;
+    let (s2, r2) = st()?;
+    let (warm, _) = c.bf(&[2, d], 1.0)?;
+    b.deltanet(&warm, &dp, &s1, &r1)?;
+    b.deltanet(&warm, &dp, &s2, &r2)?;
+    exact("deltanet".into(), b.deltanet(&x, &dp, &s1, &r1), one_by_one(&x, &mut |r| b.deltanet(r, &dp, &s2, &r2)), &mut out);
+    exact("deltanet conv state".into(), Ok(s1), Ok(s2), &mut out);
+    exact("deltanet state".into(), Ok(r1), Ok(r2), &mut out);
+    // attention: projections then gated attention, all at once vs one by one
+    let ap = fx.at_params(0);
+    let caches = || -> Result<(Tensor, Tensor, Tensor)> { Ok((b.zeros(DType::BF16, &[64, 512])?, b.zeros(DType::BF16, &[64, 512])?, b.zeros(DType::BF16, &[64, 128])?)) };
+    let (k1, v1, i1) = caches()?;
+    let (k2, v2, i2) = caches()?;
+    let (pre, _) = c.bf(&[10, 512], 1.0)?;
+    for t in [&k1, &v1, &k2, &v2] {
+        b.copy_rows(t, 0, &pre, 0, 10)?;
+    }
+    let pos: Vec<u32> = (10..10 + rows as u32).collect();
+    let all = b.attn_project(&x, &ap, &pos, 10, &k1, &v1, &i1)?;
+    let mut qs = Vec::new();
+    for i in 0..rows {
+        let r = b.zeros(DType::BF16, &[1, d])?;
+        b.copy_rows(&r, 0, &x, i, 1)?;
+        qs.push(b.attn_project(&r, &ap, &pos[i..i + 1], 10 + i, &k2, &v2, &i2)?);
+    }
+    let stack = |f: &dyn Fn(&(Tensor, Tensor, Tensor)) -> Tensor| -> Result<Tensor> {
+        let cols = f(&qs[0]).cols();
+        let t = b.zeros(DType::BF16, &[rows, cols])?;
+        for (i, q) in qs.iter().enumerate() {
+            b.copy_rows(&t, i, &f(q), 0, 1)?;
+        }
+        Ok(t)
+    };
+    exact("attn_project q".into(), Ok(all.0.clone()), stack(&|q| q.0.clone()), &mut out);
+    exact("attn_project iq".into(), Ok(all.2.clone()), stack(&|q| q.2.clone()), &mut out);
+    exact("attn_project k cache".into(), Ok(k1.clone()), Ok(k2.clone()), &mut out);
+    exact("attn_project v cache".into(), Ok(v1.clone()), Ok(v2.clone()), &mut out);
+    let queries: Vec<AttnQuery> = pos.iter().map(|&p| AttnQuery { pos: p as usize, keys: KeySelection::Causal }).collect();
+    let gated_all = b.attention_gated(&all.0, &all.1, &k1, &v1, &queries, 4, 2, 256, 4, 0.0625);
+    let gated_one = (|| -> Result<Tensor> {
+        let t = b.zeros(DType::BF16, &[rows, 1024])?;
+        for (i, q) in qs.iter().enumerate() {
+            let y = b.attention_gated(&q.0, &q.1, &k2, &v2, &queries[i..i + 1], 4, 2, 256, 4, 0.0625)?;
+            b.copy_rows(&t, i, &y, 0, 1)?;
+        }
+        Ok(t)
+    })();
+    exact("attention_gated".into(), gated_all, gated_one, &mut out);
+    let m4 = nvfp4_moe(&mut c)?;
+    let (x4, _) = c.bf(&[rows, d], 1.0)?;
+    let p4 = m4[0].params();
+    exact("moe nvfp4".into(), b.moe(&x4, &p4), one_by_one(&x4, &mut |r| b.moe(r, &p4)), &mut out);
+    Ok(out)
 }
 
 /// A readable table of results.

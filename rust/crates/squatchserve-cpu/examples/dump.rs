@@ -17,7 +17,7 @@ fn main() {
     };
     let r = Reference::load(&reference_dir()).unwrap();
     let p = r.prompts.iter().find(|p| p.id == pid).expect("prompt id");
-    let model = Model::load(&dir, be, &LoadOptions { load_mtp: false }).unwrap();
+    let model = Model::load(&dir, be, &LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
     let mut st = model.new_state(p.prompt_ids.len() + 8).unwrap();
     let t = std::time::Instant::now();
     let logits = model.forward(&mut st, &p.prompt_ids, None).unwrap();

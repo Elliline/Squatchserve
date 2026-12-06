@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::numerics::{bf16_to_f32, f32_to_bf16_bits, fp8_e4m3_to_f32};
 use crate::safetensors::{Checkpoint, StDtype, TensorView};
 
+#[derive(Clone)]
 pub struct NgramTable {
     pub ngram_size: usize,
     pub heads_per_ngram: usize,
@@ -194,10 +195,48 @@ impl NgramTable {
         out
     }
 
-    /// The bf16 embedding `[n, heads*head_dim]` for the given row ids, as bf16
-    /// bits: each value is `rb(fp8 · scale)`, like the reference's FP8 lookup.
+    /// Bytes of FP8 in the whole table (20.5 GB for Qwen4-35B-A3B).
+    pub fn bytes(&self) -> u64 {
+        self.shards.iter().map(|v| v.bytes().len() as u64).sum()
+    }
+
+    /// Read the table into the page cache, shard by shard (the pages stay
+    /// ordinary, reclaimable cache). Without this every new n-gram is a page
+    /// fault from disk while decoding: 16 of them per token took 0.8 ms on
+    /// Sparky. Each shard is read before the next is started (one byte per
+    /// page is touched, after a readahead hint), so `enough(still_to_read)`
+    /// is asked before each shard with what is really left; once it says
+    /// no, the rest is read from disk on demand, as with `Never`. Returns
+    /// the bytes read.
+    pub fn prefetch(&self, mut enough: impl FnMut(u64) -> bool) -> u64 {
+        let total = self.bytes();
+        let mut done = 0u64;
+        for v in &self.shards {
+            if !enough(total - done) {
+                break;
+            }
+            let bytes = v.bytes();
+            v.will_need(0, bytes.len());
+            let mut sum = 0u8;
+            for i in (0..bytes.len()).step_by(4096) {
+                // SAFETY: i < bytes.len(); a volatile read so the page is really faulted in
+                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(bytes.as_ptr().add(i)) });
+            }
+            std::hint::black_box(sum);
+            done += bytes.len() as u64;
+        }
+        done
+    }
+
     pub fn gather(&self, rows: &[u64]) -> Result<Vec<u16>> {
         let mut out = Vec::with_capacity(rows.len() * self.head_dim);
+        // start every row's read first, so cold rows load in parallel
+        for &r in rows {
+            let (shard, row) = ((r / self.rows_per_shard as u64) as usize, (r % self.rows_per_shard as u64) as usize);
+            if let Some(v) = self.shards.get(shard) {
+                v.will_need(row * self.head_dim, self.head_dim);
+            }
+        }
         for &r in rows {
             let shard = (r / self.rows_per_shard as u64) as usize;
             let row = (r % self.rows_per_shard as u64) as usize;
@@ -211,9 +250,94 @@ impl NgramTable {
     }
 }
 
+/// Whether to read the n-gram table into memory when a model loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlePrefetch {
+    /// Only while free memory (MemAvailable) stays at least what is left to
+    /// read plus [`PREFETCH_HEADROOM`]; checked again before every shard.
+    /// MemAvailable counts page cache (the table's own pages too) as free,
+    /// so what stops it is other programs taking memory, e.g. a second
+    /// model being loaded. The default: it can't push a busy machine into
+    /// swap or out of memory.
+    Auto,
+    /// Always read the whole table (the old behaviour).
+    Always,
+    /// Never: every row is read from disk the first time it's needed.
+    Never,
+}
+
+/// Free memory to keep spare, beyond the table itself, before `Auto` reads it.
+pub const PREFETCH_HEADROOM: u64 = 30 << 30;
+
+impl PlePrefetch {
+    /// `auto`, `on`/`always`/`1`, `off`/`never`/`0`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(PlePrefetch::Auto),
+            "on" | "always" | "1" | "true" => Some(PlePrefetch::Always),
+            "off" | "never" | "0" | "false" => Some(PlePrefetch::Never),
+            _ => None,
+        }
+    }
+
+    /// The setting from SQUATCHSERVE_PLE_PREFETCH; `Auto` when unset or not
+    /// understood (with a warning).
+    pub fn from_env() -> Self {
+        match std::env::var("SQUATCHSERVE_PLE_PREFETCH") {
+            Err(_) => PlePrefetch::Auto,
+            Ok(v) => PlePrefetch::parse(&v).unwrap_or_else(|| {
+                eprintln!("SQUATCHSERVE_PLE_PREFETCH={v:?} not understood (auto, on, off): using auto");
+                PlePrefetch::Auto
+            }),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PlePrefetch::Auto => "auto",
+            PlePrefetch::Always => "on",
+            PlePrefetch::Never => "off",
+        }
+    }
+}
+
+/// `Auto`'s rule: the bytes still to read plus the headroom must be free.
+/// Unknown free memory (no /proc/meminfo) counts as not enough.
+pub fn plenty_of_memory(available: Option<u64>, still_to_read: u64) -> bool {
+    available.is_some_and(|a| a >= still_to_read.saturating_add(PREFETCH_HEADROOM))
+}
+
+/// MemAvailable from /proc/meminfo, in bytes (None where there is none).
+pub fn mem_available() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_setting_parses() {
+        assert_eq!(PlePrefetch::parse("auto"), Some(PlePrefetch::Auto));
+        assert_eq!(PlePrefetch::parse(" ON "), Some(PlePrefetch::Always));
+        assert_eq!(PlePrefetch::parse("0"), Some(PlePrefetch::Never));
+        assert_eq!(PlePrefetch::parse("off"), Some(PlePrefetch::Never));
+        assert_eq!(PlePrefetch::parse("sometimes"), None);
+    }
+
+    #[test]
+    fn auto_prefetch_needs_table_plus_headroom() {
+        const G: u64 = 1 << 30;
+        assert!(!plenty_of_memory(None, 20 * G));
+        assert!(!plenty_of_memory(Some(49 * G), 20 * G));
+        assert!(plenty_of_memory(Some(50 * G), 20 * G));
+        // near the end only the remaining shards need to fit
+        assert!(plenty_of_memory(Some(31 * G), G));
+        assert!(!plenty_of_memory(Some(29 * G), 0));
+    }
 
     #[test]
     fn primes_after_base() {

@@ -60,6 +60,11 @@ impl std::fmt::Debug for Tensor {
 }
 
 impl Tensor {
+    /// The same buffer seen with another shape of the same size.
+    pub fn view(&self, shape: &[usize]) -> Tensor {
+        assert_eq!(shape.iter().product::<usize>(), self.numel(), "view must keep the size");
+        Tensor { dtype: self.dtype, shape: shape.to_vec(), buf: self.buf.clone() }
+    }
     pub fn new(dtype: DType, shape: Vec<usize>, buf: Arc<dyn Any + Send + Sync>) -> Self {
         Tensor { dtype, shape, buf }
     }
@@ -104,6 +109,14 @@ pub enum LinearWeight {
     /// `rb(fp8_to_f32(w[o,i]) * scale[o/b0, i/b1])` — exactly the bf16 value
     /// the reference gets when it dequantizes the checkpoint at load time.
     Fp8Block { w: Tensor, scale: Tensor, block: [usize; 2] },
+    /// NVFP4 (NVIDIA ModelOpt): `w [out, in/2]` packs two E2M1 values per
+    /// byte (low nibble = even column), `scale [out, in/16]` holds FP8 E4M3
+    /// scales for each 16 columns, `global` is the matrix's float32 scale.
+    /// The effective weight is
+    /// `rb(e2m1(w[o,i]) * (fp8_to_f32(scale[o, i/16]) * global))` — the
+    /// bf16 value of ModelOpt's dequantization. Activations stay bf16
+    /// (weight-only: no activation quantization).
+    Nvfp4 { w: Tensor, scale: Tensor, global: f32 },
 }
 
 impl LinearWeight {
@@ -111,12 +124,14 @@ impl LinearWeight {
         match self {
             LinearWeight::Bf16(t) => t.shape[0],
             LinearWeight::Fp8Block { w, .. } => w.shape[0],
+            LinearWeight::Nvfp4 { w, .. } => w.shape[0],
         }
     }
     pub fn in_features(&self) -> usize {
         match self {
             LinearWeight::Bf16(t) => t.shape[1],
             LinearWeight::Fp8Block { w, .. } => w.shape[1],
+            LinearWeight::Nvfp4 { w, .. } => 2 * w.shape[1],
         }
     }
 }
@@ -231,6 +246,11 @@ pub trait Backend: Send + Sync {
     }
 
     /// A zero-filled tensor (used for caches and recurrent state).
+    /// A short-lived tensor whose contents the caller overwrites completely
+    /// before reading (a backend may hand out unzeroed, recycled memory).
+    fn empty(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
+        self.zeros(dtype, shape)
+    }
     fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor>;
 
     /// Read a tensor back as float32 (bf16 values convert exactly).
@@ -366,6 +386,146 @@ pub trait Backend: Send + Sync {
     /// `d = rb(rb(Σ_c rb(k·q)) / sqrt(D))` (float32 sum, then divide in float32),
     /// `a = rb(sqrt(max(|d|, 1e-6)))·sign(d)`, `y_s = rb(rb(sigmoid(a)) · value)`.
     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor>;
+
+    // ------------------------------------------------------------ fused block ops
+    //
+    // Bigger steps of the graph as one call each. The default composes the
+    // primitive ops above, and that composition (in `fused.rs`) is the
+    // specification: an override must follow the same rounding points. A
+    // backend gains speed by overriding them (fewer launches, no host
+    // round trips); it loses nothing by not doing so.
+
+    /// Hyper-connection read: see `fused::hc_read`.
+    fn hc_read(&self, hs: &Tensor, p: &crate::fused::HcParams) -> Result<(Tensor, Option<Tensor>)> {
+        crate::fused::hc_read(self, hs, p)
+    }
+
+    /// Gated DeltaNet mixer, updating both states: see `fused::deltanet`.
+    fn deltanet(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor) -> Result<Tensor> {
+        crate::fused::deltanet(self, x, p, conv_state, rec_state)
+    }
+
+    /// `deltanet` that also records, for every token t but the last, both
+    /// states as they stand after token t (for undoing rejected draft
+    /// tokens): `conv_ck [(n-1)·hist, C]`, `rec_ck [n-1, Hv·dk·dv]` (f32).
+    /// See `fused::deltanet_ckpt`.
+    #[allow(clippy::too_many_arguments)]
+    fn deltanet_ckpt(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor, conv_ck: &Tensor, rec_ck: &Tensor) -> Result<Tensor> {
+        crate::fused::deltanet_ckpt(self, x, p, conv_state, rec_state, conv_ck, rec_ck)
+    }
+
+    /// True if a batch of up to 8 rows computes every row bit for bit as a
+    /// batch of one would (all ops, at decode shapes). MTP drafting relies
+    /// on it to keep greedy output unchanged; the engine only drafts when
+    /// it holds.
+    fn batch_invariant(&self) -> bool {
+        false
+    }
+
+    /// Index of the largest value in each row (ties: the lowest index), as
+    /// `sampling::argmax` picks it on the host.
+    fn argmax_rows(&self, x: &Tensor) -> Result<Vec<u32>> {
+        let v = self.to_host_f32(x)?;
+        let c = x.cols();
+        Ok((0..x.rows()).map(|r| crate::sampling::argmax(&v[r * c..(r + 1) * c])).collect())
+    }
+
+    /// MoE block (routing, routed experts, shared expert): see `fused::moe`.
+    fn moe(&self, x: &Tensor, p: &crate::fused::MoeParams) -> Result<Tensor> {
+        crate::fused::moe(self, x, p)
+    }
+
+    /// Sparse attention's projections and cache writes: see `fused::attn_project`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_project(
+        &self,
+        x: &Tensor,
+        p: &crate::fused::AttnParams,
+        positions: &[u32],
+        p0: usize,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        idx_raw: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        crate::fused::attn_project(self, x, p, positions, p0, k_cache, v_cache, idx_raw)
+    }
+
+    /// Attention with the output gate: see `fused::attention_gated`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_gated(
+        &self,
+        q: &Tensor,
+        gate: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        queries: &[AttnQuery],
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        crate::fused::attention_gated(self, q, gate, k_cache, v_cache, queries, heads, kv_heads, head_dim, group_size, scale)
+    }
+
+    /// `deltanet` for several sequences at one token each: row i of `x`
+    /// uses and updates `states[i]` (conv state, recurrent state). Row i of
+    /// the result is what `deltanet` gives for that row alone.
+    fn deltanet_rows(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, states: &[(&Tensor, &Tensor)]) -> Result<Tensor> {
+        crate::fused::per_row(self, x, states.len(), &mut |i, r| self.deltanet(r, p, states[i].0, states[i].1))
+    }
+
+    /// `attn_project` for several sequences at one token each: row i is at
+    /// `positions[i]` and writes into `caches[i]` (k, v, raw indexer keys).
+    /// Row i of each result is what `attn_project` gives for that row alone.
+    #[allow(clippy::type_complexity)]
+    fn attn_project_rows(&self, x: &Tensor, p: &crate::fused::AttnParams, positions: &[u32], caches: &[(&Tensor, &Tensor, &Tensor)]) -> Result<(Tensor, Tensor, Tensor)> {
+        self.attn_project_rows_default(x, p, positions, caches)
+    }
+
+    /// The default `attn_project_rows`: each row through `attn_project`.
+    #[allow(clippy::type_complexity)]
+    fn attn_project_rows_default(&self, x: &Tensor, p: &crate::fused::AttnParams, positions: &[u32], caches: &[(&Tensor, &Tensor, &Tensor)]) -> Result<(Tensor, Tensor, Tensor)> {
+        if positions.len() != x.rows() || caches.len() != x.rows() {
+            return Err(crate::error::Error::backend("attn_project_rows: one position and cache per row"));
+        }
+        let mut parts = Vec::with_capacity(x.rows());
+        for (i, c) in caches.iter().enumerate() {
+            let r = self.empty(x.dtype, &[1, x.cols()])?;
+            self.copy_rows(&r, 0, x, i, 1)?;
+            parts.push(self.attn_project(&r, p, &positions[i..i + 1], positions[i] as usize, c.0, c.1, c.2)?);
+        }
+        let q = crate::fused::stack_rows(self, &parts.iter().map(|t| &t.0).collect::<Vec<_>>())?;
+        let g = crate::fused::stack_rows(self, &parts.iter().map(|t| &t.1).collect::<Vec<_>>())?;
+        let iq = crate::fused::stack_rows(self, &parts.iter().map(|t| &t.2).collect::<Vec<_>>())?;
+        Ok((q, g, iq))
+    }
+
+    /// Sparse gated attention: query i (at `positions[i]`) keeps the
+    /// `budget_groups` finished groups with the highest `scores[i]` (from
+    /// `index_scores`, `[n, ldm]`; equal scores: lower group first, by
+    /// `f32::total_cmp`), or every finished group if it has no more than
+    /// that, plus its unfinished tail; then `attention_gated`. See
+    /// `fused::select_groups` (the default, on the host).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_indexed(
+        &self,
+        q: &Tensor,
+        gate: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        positions: &[u32],
+        scores: &Tensor,
+        budget_groups: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        let queries = crate::fused::select_groups(&self.to_host_f32(scores)?, scores.cols(), positions, budget_groups, group_size)?;
+        self.attention_gated(q, gate, k_cache, v_cache, &queries, heads, kv_heads, head_dim, group_size, scale)
+    }
 }
 
 /// Checks shared by backends.
