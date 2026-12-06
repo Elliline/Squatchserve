@@ -148,24 +148,81 @@ Stop the agent engine first (`sudo systemctl stop agentsrv`; restart with
 
 ## Studio (Metal / MLX)
 
-**Build**
+Branch `studio-metal`. Mac Studio M5 Max, 64 GB, macOS 27.2, Rust 1.100.1.
+
+**Build and test**
 
 ```
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-cd rust && cargo build --release -p squatchserve-server          # CPU only, to start
-cargo test --release                                              # unit + security tests
+cd rust && cargo build --release -p squatchserve-server --features metal
+cargo test --release -p squatchserve-metal           # ops vs CPU, attention, GPU top-k
+SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8 \
+  cargo test --release -p squatchserve-metal -- --ignored --nocapture   # reference suite, ~40 s
 ```
 
-**Test**: as above with `-p squatchserve-metal` once it exists; the
-conformance test first.
+**State**: every op on Metal (`crates/squatchserve-metal/README.md`); the
+suite passes on FP8. Serve the 4-bit model with drafting:
 
-**Build first**: the Metal backend (`crates/squatchserve-metal/README.md`),
-via MLX's C API or plain Metal kernels. Memory is the constraint on 64 GB:
-keep experts FP8 (31.5 GB), use `--no-mtp`, leave the n-gram table on
-disk (it is memory-mapped; 16 rows per token). The CPU reference suite
-needs the same ~37 GB of weights through the page cache and will be slow
-on 64 GB; run the conformance test there and the full suite on the GPU
-backend.
+```
+target/release/squatchserve --backend metal --mtp-drafts 1 --mtp-dir ~/models/Qwen4-35B-A3B-FP8 --models-dir ~/models --load <model name>
+```
+
+**Speeds** (M5 Max, 4-bit Unsloth MLX, greedy): writing 58–64 tok/s plain,
+71–83 tok/s with 1 MTP draft; prompts 870 tok/s at 2,048 tokens, 720 at
+8,192. FP8: 52 tok/s plain, 58 with 1 draft. Full numbers:
+`~/reports/studio-metal-night1.md` on the Studio.
+
+### Reusable by the other layers
+
+- **MLX / Unsloth checkpoints** (`core/src/model.rs`, `Loader.mlx`): found
+  by the `model.embed_tokens.weight` name. Affine weights become
+  `LinearWeight::Affine` (bits 2–8, group size, scales, biases); stacked
+  `switch_mlp` experts become packed experts; mlx-lm's fused
+  `[down; inject]` hyper-connection matrix is split back. **mlx-lm stores
+  the `x·(1+w)` norms with the 1 already added**; `norm_unit` takes it off
+  again, which is exact for every value (checked at load). The CPU backend
+  runs affine weights too (`run_affine`), so any backend can be checked
+  against it.
+- **Tokenizer**: MLX folders have `tokenizer.json`, not `tiktoken.model`;
+  `Tokenizer::from_dir` falls back to it. Same ids as the official
+  tokenizer (`core/tests/tokenizer_reference.rs`, needs both folders).
+- **4-bit vs FP8 method** (`metal/examples/quantcheck.rs`): both models
+  teacher-forced on the reference conversations' own outputs, every step's
+  logits compared: top-1 agreement 94.5%, mean KL 0.03–0.04 nats,
+  perplexity of the reference text 1.172 (FP8) vs 1.19–1.21 (4-bit). Any
+  backend can run it; the 4-bit model can't pass the FP8 suite (it is a
+  different model), so this is how to tell it is the *right* 4-bit model.
+- **New optional trait methods** (defaults keep every backend working):
+  - `moe_routed`: routing on the device. **Its exp must be correctly
+    rounded** (or match the host's `expf`): Metal's `precise::exp` differs
+    on 40% of inputs and moved 7 suite tokens. `exp_exact` in
+    `kernels.metal` is a portable float-float version (Cody–Waite, 64-entry
+    table) — copy it for HIP/CUDA/Vulkan.
+  - `linear_unary`: a linear layer with up to 4 elementwise ops fused.
+  - `attention_topk`: sparse-attention group choice on the device (exact
+    radix select in f32 total order, ties to the lower group, keys in the
+    host's order). Removes the per-layer round trip past 2,048 tokens;
+    `metal/tests/reference.rs::gpu_group_choice_matches_the_host` is the
+    test to copy.
+- **Attention lesson**: a faster prompt kernel with bf16 matrix products
+  for the scores gave 7 ties on `prose` (limit 6). Sharing the K/V reads
+  across the 8 heads of a group but keeping the exact per-head arithmetic
+  was safe and gave most of the gain.
+- **MTP drafting (greedy)** in core (`engine.rs`, `model.rs`):
+  `forward_ext` (all-row logits, the streams, replay data),
+  `rollback` (attention caches truncate; DeltaNet conv/state and the
+  n-gram conv are restored and replayed over the kept rows), `mtp_forward`
+  (the head's own cache, rebuilt from the main model's streams for the
+  accepted tokens). `Engine::generate` uses it for temperature-0 requests
+  without penalties when `--mtp-drafts N` (1–3) and the head is loaded.
+  The MLX files have no MTP head: `--mtp-dir` points at the FP8 checkpoint
+  (its BF16 MTP layers and FP8 experts, its own config). Output is
+  token-identical to plain greedy **only if every kernel treats rows
+  independently** for small row counts (checked: 1, 2, 3 drafts, FP8 and
+  4-bit, short and 2,048-token prompts). Best: 1 draft on chat (2 is close;
+  3 loses); more drafts only pay on repetitive text.
+- **CUDA**: the `LoadOptions` literals and the new `LinearWeight::Affine`
+  arm in the CUDA crate were edited without a CUDA machine (it can't be
+  compiled on the Mac). Build it on Sparky before merging.
 
 ## Known limitations (all machines)
 
@@ -175,8 +232,8 @@ the output:
 - One request at a time per model (the scheduler queues the rest, up to 32).
   Batching several sequences is the next big step for throughput.
 - Past 2,048 tokens the indexer's scores come back to the host for the
-  top-k choice: fine at a few thousand tokens, slow at hundreds of
-  thousands. Do the top-k on the device and return only the chosen groups.
+  top-k choice on CPU and CUDA (and on Metal for prompts). Metal does it on
+  the device while decoding (`Backend::attention_topk`); port that.
 - A non-streaming request whose client disconnects runs to its end
   (`max_tokens`, default 8,192). Streaming requests are cancelled when the
   client goes away or stops reading for 2 minutes.
@@ -188,4 +245,6 @@ the output:
   give times as Unix seconds rather than Python's `ctime` strings.
 - Loading a second model unloads the first (`max_loaded = 1`), because two
   copies of a 35B model don't fit on one of our boxes.
-- The MTP head is loaded (about 1.5 GB; `--no-mtp` skips it) but not used.
+- The MTP head is loaded (about 1.5 GB; `--no-mtp` skips it) and used for
+  drafting only with `--mtp-drafts N`, only for greedy requests (sampling
+  with drafts needs the rejection-sampling rule; not written).

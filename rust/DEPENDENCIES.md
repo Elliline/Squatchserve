@@ -57,17 +57,26 @@ Deliberately not used, and why:
 | curl | system package | curl license (MIT-style) | server: Hugging Face downloads |
 | CUDA toolkit: nvcc, cuBLAS | 13.0 | NVIDIA CUDA EULA (proprietary; installed separately) | cuda crate only: nvcc builds the kernels, cuBLAS does the bf16 matrix products |
 | NVIDIA driver (libcuda) | 580.173 | NVIDIA driver license (proprietary; installed separately) | cuda crate only |
+| Metal framework, libobjc (macOS system frameworks) | macOS 27.2 on the Studio | Apple system software (part of macOS; nothing installed) | metal crate only: GPU access, kernels compiled from source at start |
 
 The CUDA pieces are linked from the machine's own installation at build
-and run time and are not part of the SquatchServe repository. The ROCm,
-Vulkan and Metal stubs have no dependencies yet; their READMEs say which
-(MIT/Apache) libraries they are expected to use.
+and run time and are not part of the SquatchServe repository. The Metal
+backend adds no crates: Metal and the Objective-C runtime are called
+through hand-written declarations in `metal/src/metal.rs`, and the kernels
+(`metal/src/kernels.metal`) are our own; nothing from MLX is used. The ROCm and Vulkan
+stubs have no dependencies yet; their READMEs say which (MIT/Apache)
+libraries they are expected to use.
 
 ## Model and test data
 
 - Qwen/Qwen4-35B-A3B-FP8 (Apache-2.0), revision
   4d35041fcd017a5608bd83bb65388757919d029c: weights, `tiktoken.model`,
   `tokenizer_config.json`, `config.json`. Not in the repository.
+- Unsloth's MLX 4-bit upload of Qwen4-35B-A3B (Apache-2.0; its
+  `README.md` names Unsloth and base model Qwen/Qwen4-35B-A3B), revision
+  a24adf00bacd9ff46c46471bc98c6985fca48b9d, in `~/models/Qwen4-35B-A3B-MLX-4bit`
+  on the Studio: weights, `tokenizer.json`, `config.json`. Not in the
+  repository. It has no MTP head; drafting uses the FP8 checkpoint's.
 - `tests/reference/reference.json` was made with transformers 5.26.0
   (Apache-2.0) and PyTorch 2.14 inside the pinned vLLM container image
   `vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67`.
