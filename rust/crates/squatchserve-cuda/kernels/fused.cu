@@ -63,23 +63,36 @@ __device__ __forceinline__ float gv_epilogue(float acc, int epi, float c) {
 }
 
 template <int N>
-__device__ __forceinline__ void gv_dot(float acc[N], const bf16* __restrict__ w, const bf16* __restrict__ x, int ldx, int k0, int k1, int lane, int n) {
-#pragma unroll 4
-    for (int k = k0 + lane * 8; k < k1; k += 256) {
-        uint4 wv = __ldg((const uint4*)(w + k));
-        float wf[8];
-        unpack8(wv, wf);
+__device__ __forceinline__ void gv_step(float acc[N], const uint4 wv, const bf16* __restrict__ x, int ldx, int k, int n) {
+    float wf[8];
+    unpack8(wv, wf);
 #pragma unroll
-        for (int t = 0; t < N; t++) {
-            if (t < n) {
-                uint4 xv = *(const uint4*)(x + (size_t)t * ldx + k);
-                float xf[8];
-                unpack8(xv, xf);
+    for (int t = 0; t < N; t++) {
+        if (t < n) {
+            uint4 xv = __ldg((const uint4*)(x + (size_t)t * ldx + k));
+            float xf[8];
+            unpack8(xv, xf);
 #pragma unroll
-                for (int e = 0; e < 8; e++) acc[t] = fmaf(xf[e], wf[e], acc[t]);
-            }
+            for (int e = 0; e < 8; e++) acc[t] = fmaf(xf[e], wf[e], acc[t]);
         }
     }
+}
+
+// acc[t] += sum over this lane's columns, k ascending (the same order for
+// every N, so a row's result doesn't depend on the batch). Weight loads are
+// issued GV_U at a time before any math, to keep enough bytes in flight.
+#define GV_U 8
+template <int N>
+__device__ __forceinline__ void gv_dot(float acc[N], const bf16* __restrict__ w, const bf16* __restrict__ x, int ldx, int k0, int k1, int lane, int n) {
+    int k = k0 + lane * 8;
+    for (; k + (GV_U - 1) * 256 < k1; k += GV_U * 256) {
+        uint4 wv[GV_U];
+#pragma unroll
+        for (int u = 0; u < GV_U; u++) wv[u] = __ldg((const uint4*)(w + k + u * 256));
+#pragma unroll
+        for (int u = 0; u < GV_U; u++) gv_step<N>(acc, wv[u], x, ldx, k + u * 256, n);
+    }
+    for (; k < k1; k += 256) gv_step<N>(acc, __ldg((const uint4*)(w + k)), x, ldx, k, n);
 }
 
 template <int N>
@@ -729,6 +742,46 @@ __global__ void moe_combine_k(bf16* out, const bf16* y, const float* w, int n, i
         for (int j = 0; j < k; j++) acc += rb(b2f(y[(size_t)(t * k + j) * D + i]) * w[t * k + j]);
         out[idx] = f2b(acc);
     }
+}
+
+// Two-stage argmax: part p of row r covers columns [p*per, (p+1)*per);
+// ties keep the lowest index at both stages (as the host argmax does).
+__global__ void argmax_part(float* pv, int* pi, const bf16* x, int cols, int per) {
+    int r = blockIdx.y, p = blockIdx.x, parts = gridDim.x;
+    int lo = p * per, hi = min(cols, lo + per);
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+        float v = b2f(x[(size_t)r * cols + i]);
+        if (v > best || (v == best && i < bi)) { best = v; bi = i; }
+    }
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    sv[threadIdx.x] = best;
+    si[threadIdx.x] = bi;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) {
+            float ov = sv[threadIdx.x + o];
+            int oi = si[threadIdx.x + o];
+            if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) { sv[threadIdx.x] = ov; si[threadIdx.x] = oi; }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) { pv[r * parts + p] = sv[0]; pi[r * parts + p] = si[0]; }
+}
+
+__global__ void argmax_final(int* out, const float* pv, const int* pi, int parts) {
+    int r = blockIdx.x;
+    if (threadIdx.x != 0) return;
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int p = 0; p < parts; p++) {
+        float v = pv[r * parts + p];
+        int i = pi[r * parts + p];
+        if (v > best || (v == best && i < bi)) { best = v; bi = i; }
+    }
+    out[r] = bi == 0x7fffffff ? 0 : bi;
 }
 
 __global__ void argmax_rows(int* out, const bf16* x, int n, int cols) {

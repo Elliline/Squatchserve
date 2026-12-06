@@ -256,12 +256,12 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 44] = [
+const FUNCS: [&str; 46] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
-    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k",
+    "attn_split", "attn_merge", "argmax_rows", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final",
 ];
 
 impl CudaBackend {
@@ -903,6 +903,11 @@ impl Backend for CudaBackend {
         Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
     }
 
+    fn empty(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
+        let _g = self.enter()?;
+        self.new_tensor(dtype, shape, true)
+    }
+
     fn to_host_f32(&self, t: &Tensor) -> Result<Vec<f32>> {
         let _g = self.enter()?;
         let n = t.numel();
@@ -1415,6 +1420,14 @@ impl Backend for CudaBackend {
         self.deltanet_impl(x, p, conv_state, rec, Some((conv_ck, rec_ck)))
     }
 
+    /// Decode-sized batches (up to SMALL_N rows) use the small-batch
+    /// kernels, whose per-row arithmetic doesn't depend on the batch
+    /// (tests/reference.rs: small_batches_are_batch_invariant and
+    /// mtp_matches_greedy).
+    fn batch_invariant(&self) -> bool {
+        true
+    }
+
     fn argmax_rows(&self, x: &Tensor) -> Result<Vec<u32>> {
         let (n, c) = shape2(x);
         if x.dtype != DType::BF16 {
@@ -1423,7 +1436,12 @@ impl Backend for CudaBackend {
         }
         let _g = self.enter()?;
         let out = self.alloc_raw(n * 4, true)?;
-        self.launch("argmax_rows", (n as u32, 1), 1024, &[Arg::P(out.ptr), Arg::P(self.ptr(x)?), Arg::I(n as i32), Arg::I(c as i32)])?;
+        let parts = c.div_ceil(4096).clamp(1, 128);
+        let per = c.div_ceil(parts);
+        let pv = self.alloc_raw(n * parts * 4, true)?;
+        let pi = self.alloc_raw(n * parts * 4, true)?;
+        self.launch3("argmax_part", (parts as u32, n as u32, 1), 256, &[Arg::P(pv.ptr), Arg::P(pi.ptr), Arg::P(self.ptr(x)?), Arg::I(c as i32), Arg::I(per as i32)])?;
+        self.launch("argmax_final", (n as u32, 1), 32, &[Arg::P(out.ptr), Arg::P(pv.ptr), Arg::P(pi.ptr), Arg::I(parts as i32)])?;
         let mut v = vec![0i32; n];
         self.sync_stream()?;
         // SAFETY: `out` holds n i32 written by the kernel above; the stream is drained.

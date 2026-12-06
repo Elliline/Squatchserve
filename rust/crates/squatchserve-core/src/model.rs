@@ -93,6 +93,10 @@ pub struct MtpWeights {
     pub pre_fc_norm_hidden: Tensor,
     pub mixer: HyperWeights,
     pub layers: Vec<(HyperWeights, AttnWeights, HyperWeights, MoeWeights)>,
+    /// The draft head's output layer: a copy of some lm_head rows (drafts
+    /// only guess, so a cheaper head that covers the common tokens pays),
+    /// and the token id of each row. None: the full lm_head.
+    pub head: Option<(LinearWeight, Vec<u32>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +152,26 @@ impl Dumper {
         std::fs::write(self.dir.join("dump.json"), crate::json::to_string(&crate::json::Value::Object(index)))?;
         Ok(())
     }
+}
+
+/// The MTP draft head's vocabulary: by default the whole vocabulary (the
+/// lm_head itself). SQUATCHSERVE_MTP_VOCAB=N keeps only token ids below N
+/// plus the last 320 (the special tokens): cheaper drafts, but on the
+/// reference prompts 65,536 lost more accepted drafts than it saved time
+/// (see ~/reports/cuda-speed-night1.md).
+fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, vocab: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+    let lim: usize = std::env::var("SQUATCHSERVE_MTP_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let tail = 320.min(vocab);
+    let LinearWeight::Bf16(w) = lm_head else { return Ok(None) };
+    if lim == 0 || lim + tail >= vocab {
+        return Ok(None);
+    }
+    let rows = lim + tail;
+    let t = be.zeros(DType::BF16, &[rows, w.cols()])?;
+    be.copy_rows(&t, 0, w, 0, lim)?;
+    be.copy_rows(&t, lim, w, vocab - tail, tail)?;
+    let map = (0..lim as u32).chain((vocab - tail) as u32..vocab as u32).collect();
+    Ok(Some((LinearWeight::Bf16(t), map)))
 }
 
 struct Loader<'a> {
@@ -418,6 +442,7 @@ impl Model {
                 pre_fc_norm_hidden: l.norm("mtp.pre_fc_norm_hidden", cfg.hc_hidden())?,
                 mixer: l.hyper("mtp.hyper_connection_mixer", false)?,
                 layers: mtp_layers,
+                head: draft_head(backend.as_ref(), &lm_head, cfg.vocab_size)?,
             })
         } else {
             None
@@ -557,7 +582,7 @@ impl Model {
         let last = if n == 1 {
             hs.clone()
         } else {
-            let row = be.zeros(DType::BF16, &[1, c.hc_hidden()])?;
+            let row = be.empty(DType::BF16, &[1, c.hc_hidden()])?;
             be.copy_rows(&row, 0, &hs, n - 1, 1)?;
             row
         };
@@ -619,7 +644,7 @@ impl Model {
                 let t = Instant::now();
                 let pst = ls.ple_conv.as_ref().expect("ple state");
                 let old = if keep.is_some() && n > 1 {
-                    let o = be.zeros(pst.dtype, &pst.shape)?;
+                    let o = be.empty(pst.dtype, &pst.shape)?;
                     be.copy_rows(&o, 0, pst, 0, pst.rows())?;
                     Some(o)
                 } else {
@@ -644,8 +669,8 @@ impl Model {
                     let y = if dumping {
                         self.deltanet(w, &x, conv, rec, li)?
                     } else if keep.is_some() && n > 1 {
-                        let cc = be.zeros(conv.dtype, &[(n - 1) * conv.rows(), conv.cols()])?;
-                        let rc = be.zeros(DType::F32, &[n - 1, rec.numel()])?;
+                        let cc = be.empty(conv.dtype, &[(n - 1) * conv.rows(), conv.cols()])?;
+                        let rc = be.empty(DType::F32, &[n - 1, rec.numel()])?;
                         let y = be.deltanet_ckpt(&x, &self.deltanet_params(w), conv, rec, &cc, &rc)?;
                         ck.dn = Some((cc, rc));
                         y
@@ -711,7 +736,7 @@ impl Model {
                 // the conv state is the last `hist` inputs: old state, then
                 // the kept tokens' inputs
                 let hist = state.rows();
-                let u = be.zeros(state.dtype, &[hist + kept, state.cols()])?;
+                let u = be.empty(state.dtype, &[hist + kept, state.cols()])?;
                 be.copy_rows(&u, 0, old, 0, hist)?;
                 be.copy_rows(&u, hist, gvn, 0, kept)?;
                 be.copy_rows(state, 0, &u, kept, hist)?;
@@ -812,8 +837,11 @@ impl Model {
             hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
         }
         let (x, _) = self.hc_read(&mtp.mixer, &hs)?;
-        let logits = be.linear(&x, &self.lm_head)?;
-        Ok((be.argmax_rows(&logits)?, hs))
+        let ids = match &mtp.head {
+            Some((w, map)) => be.argmax_rows(&be.linear(&x, w)?)?.into_iter().map(|i| map[i as usize]).collect(),
+            None => be.argmax_rows(&be.linear(&x, &self.lm_head)?)?,
+        };
+        Ok((ids, hs))
     }
 
     /// Debug helper: run one layer's MoE on a given input; returns
@@ -947,7 +975,7 @@ impl Model {
         let (before, after) = (p0 / gs, (p0 + n) / gs);
         if after > before {
             let ng = after - before;
-            let raw = be.zeros(DType::BF16, &[ng * gs, di])?;
+            let raw = be.empty(DType::BF16, &[ng * gs, di])?;
             be.copy_rows(&raw, 0, idx_raw, before * gs, ng * gs)?;
             let m = be.mean_rows(&raw, gs)?;
             let m = be.rms_norm(&m, &w.idx_k_norm, di, eps, true)?;

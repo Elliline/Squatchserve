@@ -8,6 +8,7 @@
 //! handling simple and correct. The queue has a fixed length so a flood of
 //! requests is refused instead of piling up (see `SchedulerConfig`).
 
+use crate::spec::{self, MtpDecoder, MtpOptions};
 use crate::chat::{self, ChatOptions, ParsedResponse, ReasoningEffort};
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::Value;
@@ -172,15 +173,34 @@ impl Engine {
         on_event(Event::Started { prompt_tokens: ids.len(), effort });
         let t0 = Instant::now();
         // room for the prompt and a first stretch of output; the caches grow if needed
-        let mut st = self.model.new_state(ids.len() + req.max_tokens.min(4096))?;
+        let cap = ids.len() + req.max_tokens.min(4096);
+        // Plain greedy requests draft with the MTP head where that can't
+        // change the output (see spec.rs); SQUATCHSERVE_MTP=0 turns it off.
+        let mtp = match MtpOptions::from_env() {
+            Some(o) if spec::plain_greedy(&params) && self.model.mtp.is_some() && self.model.backend.batch_invariant() => Some(o),
+            _ => None,
+        };
+        let mut mtp_dec = match &mtp {
+            Some(o) => Some(MtpDecoder::new(&self.model, cap + o.max_drafts + 2, o)?),
+            None => None,
+        };
+        let mut st = match mtp_dec {
+            Some(_) => None,
+            None => Some(self.model.new_state(cap)?),
+        };
         // read the prompt in chunks, stopping early if the request is cancelled
         let mut logits = Vec::new();
         for chunk in ids.chunks(self.prefill_chunk.max(1)) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::cancelled("request cancelled while reading the prompt"));
             }
-            logits = self.model.forward(&mut st, chunk, None)?;
+            logits = match (&mut mtp_dec, &mut st) {
+                (Some(d), _) => d.read(chunk)?,
+                (None, Some(st)) => self.model.forward(st, chunk, None)?,
+                (None, None) => unreachable!(),
+            };
         }
+        let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
         let ttft = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
         let mut sampler = Sampler::new(params);
@@ -198,7 +218,18 @@ impl Engine {
                 finish = FinishReason::Cancelled;
                 break;
             }
-            let id = sampler.sample(&mut logits);
+            let id = match (&mut mtp_dec, out.last()) {
+                (Some(d), Some(&prev)) => {
+                    if queue.is_empty() {
+                        if out.len() == 1 {
+                            d.start(prev)?;
+                        }
+                        queue.extend(d.step()?);
+                    }
+                    queue.pop_front().expect("a step returns at least one token")
+                }
+                _ => sampler.sample(&mut logits),
+            };
             sampler.observe(id);
             out.push(id);
             if self.stop_ids.contains(&id) {
@@ -252,7 +283,9 @@ impl Engine {
             if out.len() >= req.max_tokens {
                 break;
             }
-            logits = self.model.forward(&mut st, &[id], None)?;
+            if let Some(st) = st.as_mut() {
+                logits = self.model.forward(st, &[id], None)?;
+            }
         }
         if !in_tools {
             held.push_str(&dec.finish());

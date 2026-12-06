@@ -111,13 +111,13 @@ pub fn deltanet_ckpt<B: Backend + ?Sized>(
     let rec1 = rec.view(&[1, rec.numel()]);
     let mut out: Option<Tensor> = None;
     for t in 0..n {
-        let xt = be.zeros(x.dtype, &[1, d])?;
+        let xt = be.empty(x.dtype, &[1, d])?;
         be.copy_rows(&xt, 0, x, t, 1)?;
         let y = be.deltanet(&xt, p, conv_state, rec)?;
         let o = match &out {
             Some(o) => o.clone(),
             None => {
-                let o = be.zeros(y.dtype, &[n, y.cols()])?;
+                let o = be.empty(y.dtype, &[n, y.cols()])?;
                 out = Some(o.clone());
                 o
             }

@@ -236,6 +236,11 @@ pub trait Backend: Send + Sync {
     }
 
     /// A zero-filled tensor (used for caches and recurrent state).
+    /// A short-lived tensor whose contents the caller overwrites completely
+    /// before reading (a backend may hand out unzeroed, recycled memory).
+    fn empty(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
+        self.zeros(dtype, shape)
+    }
     fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor>;
 
     /// Read a tensor back as float32 (bf16 values convert exactly).
@@ -397,6 +402,14 @@ pub trait Backend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn deltanet_ckpt(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor, conv_ck: &Tensor, rec_ck: &Tensor) -> Result<Tensor> {
         crate::fused::deltanet_ckpt(self, x, p, conv_state, rec_state, conv_ck, rec_ck)
+    }
+
+    /// True if a batch of up to 8 rows computes every row bit for bit as a
+    /// batch of one would (all ops, at decode shapes). MTP drafting relies
+    /// on it to keep greedy output unchanged; the engine only drafts when
+    /// it holds.
+    fn batch_invariant(&self) -> bool {
+        false
     }
 
     /// Index of the largest value in each row (ties: the lowest index), as
