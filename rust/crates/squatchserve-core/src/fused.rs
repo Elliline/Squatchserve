@@ -39,18 +39,15 @@ pub struct HcParams<'a> {
 pub fn hc_read<B: Backend + ?Sized>(be: &B, hs: &Tensor, p: &HcParams) -> Result<(Tensor, Option<Tensor>)> {
     let s = p.streams as f32;
     let normed = be.rms_norm(hs, p.norm, p.dim, p.eps, true)?;
-    let m = be.linear(&normed, p.down)?;
-    let m = be.unary_chain(&m, &[Unary::Scale(1.0 / s), Unary::Silu])?;
-    let u = be.linear(&m, p.up)?;
-    let u = be.unary(&u, Unary::Sigmoid)?;
-    let x = be.hc_mix(&normed, &u, p.streams)?;
+    // inject weights next to `down` (both read only `normed`, so a device
+    // that overlaps independent work runs them together)
     let iw = match p.inject {
-        Some(inj) => {
-            let iw = be.linear(&normed, inj)?;
-            Some(be.unary_chain(&iw, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?)
-        }
+        Some(inj) => Some(be.linear_unary(&normed, inj, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?),
         None => None,
     };
+    let m = be.linear_unary(&normed, p.down, &[Unary::Scale(1.0 / s), Unary::Silu])?;
+    let u = be.linear_unary(&m, p.up, &[Unary::Sigmoid])?;
+    let x = be.hc_mix(&normed, &u, p.streams)?;
     Ok((x, iw))
 }
 
@@ -82,8 +79,8 @@ pub fn deltanet<B: Backend + ?Sized>(be: &B, x: &Tensor, p: &DeltaNetParams, con
     let z = be.linear(x, p.in_z)?;
     let b = be.linear(x, p.in_b)?;
     let a = be.linear(x, p.in_a)?;
-    let qkv = be.conv1d_causal(&qkv, p.conv, conv_state, 1, true)?;
     let (g, beta) = be.deltanet_gates(&a, &b, p.a_log, p.dt_bias)?;
+    let qkv = be.conv1d_causal(&qkv, p.conv, conv_state, 1, true)?;
     let o = be.delta_rule(&qkv, &g, &beta, rec, p.hk, p.hv, p.dk, p.dv)?;
     let o = be.gated_rms_norm(&o, &z, p.norm, p.dv, p.eps)?;
     be.linear(&o, p.out)
@@ -146,18 +143,25 @@ pub struct MoeParams<'a> {
 /// `sh = rb(rb(down(swiglu(gate·x, up·x))) · rb(sigmoid(rb(x·sh_gate_wᵀ))))`
 /// and `y = rb(routed + sh)`.
 pub fn moe<B: Backend + ?Sized>(be: &B, x: &Tensor, p: &MoeParams) -> Result<Tensor> {
+    // the shared expert's input projections first, next to the router (all
+    // read only x; a device that overlaps independent work runs them together)
+    let sg = be.linear_unary(x, p.sh_gate_w, &[Unary::Sigmoid])?;
+    let sh_g = be.linear(x, p.sh_gate)?;
+    let sh_u = be.linear(x, p.sh_up)?;
     // routing on the host or the device (`Backend::moe_routed`), then the experts
     let logits = be.linear(x, p.router)?;
     if logits.rows() != x.rows() {
         return Err(crate::error::Error::backend("router output has the wrong shape"));
     }
     let routed = be.moe_routed(x, &logits, p.experts, p.top_k, p.normalize)?;
-    moe_shared_add(be, x, p, &routed)
+    let sh = be.linear(&be.swiglu(&sh_g, &sh_u)?, p.sh_down)?;
+    let sh = be.binary(&sh, &sg, Binary::Mul, Broadcast::RowScalar)?;
+    be.binary(&routed, &sh, Binary::Add, Broadcast::Same)
 }
 
 /// The shared-expert half of `moe`, added to the routed output.
 pub fn moe_shared_add<B: Backend + ?Sized>(be: &B, x: &Tensor, p: &MoeParams, routed: &Tensor) -> Result<Tensor> {
-    let sg = be.unary(&be.linear(x, p.sh_gate_w)?, Unary::Sigmoid)?;
+    let sg = be.linear_unary(x, p.sh_gate_w, &[Unary::Sigmoid])?;
     let sh = be.swiglu(&be.linear(x, p.sh_gate)?, &be.linear(x, p.sh_up)?)?;
     let sh = be.linear(&sh, p.sh_down)?;
     let sh = be.binary(&sh, &sg, Binary::Mul, Broadcast::RowScalar)?;
@@ -230,18 +234,21 @@ pub fn attn_project<B: Backend + ?Sized>(
 ) -> Result<(Tensor, Tensor, Tensor)> {
     let (h, hd, rot, eps) = (p.heads, p.head_dim, p.rot_dim, p.eps);
     let n = positions.len();
+    // all four projections first: they only read x, so a device that
+    // overlaps independent work runs them together
     let qg = be.linear(x, p.q)?;
+    let kl = be.linear(x, p.k)?;
+    let v = be.linear(x, p.v)?;
+    let qk = be.linear(x, p.idx_qk)?;
     let q = be.strided_cols(&qg, h, 2 * hd, 0, hd)?;
     let gate = be.strided_cols(&qg, h, 2 * hd, hd, hd)?;
     let q = be.rms_norm(&q, p.q_norm, hd, eps, true)?;
-    let k = be.rms_norm(&be.linear(x, p.k)?, p.k_norm, hd, eps, true)?;
-    let v = be.linear(x, p.v)?;
+    let k = be.rms_norm(&kl, p.k_norm, hd, eps, true)?;
     let q = be.rope(&q, positions, hd, rot, p.inv_freq)?;
     let k = be.rope(&k, positions, hd, rot, p.inv_freq)?;
     be.copy_rows(kc, p0, &k, 0, n)?;
     be.copy_rows(vc, p0, &v, 0, n)?;
     let (hi, di) = (p.idx_heads, p.idx_dim);
-    let qk = be.linear(x, p.idx_qk)?;
     let width = (hi + 1) * di;
     let iq = be.strided_cols(&qk, 1, width, 0, hi * di)?;
     let ik = be.strided_cols(&qk, 1, width, hi * di, di)?;

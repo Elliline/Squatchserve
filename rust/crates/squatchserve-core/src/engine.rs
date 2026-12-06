@@ -39,6 +39,15 @@ pub struct Engine {
     pub mtp_drafts: usize,
     /// Start at one draft and adapt up to `mtp_drafts` (see `MtpOptions`).
     pub mtp_adaptive: bool,
+    /// Drafts per step for sampled requests (temperature, top-p/k, min-p,
+    /// penalties; 0: off), checked by speculative sampling
+    /// (`speculative::check`), so the output has exactly the plain sampling
+    /// distribution. Only for requests with top_k 1-1023 (others are decoded
+    /// plainly). A seeded request is reproducible for a given setting, but
+    /// drafting uses the random numbers differently, so the same seed gives a
+    /// different (equally likely) reply with drafting on than off. Defaults
+    /// per backend; SQUATCHSERVE_MTP_SAMPLED overrides.
+    pub mtp_drafts_sampled: usize,
     stop_ids: Vec<u32>,
 }
 
@@ -116,16 +125,21 @@ impl Engine {
                 stop_ids.push(id);
             }
         }
-        let (mut mtp_drafts, mut mtp_adaptive) = (spec::default_drafts(model.backend.name()).0, false);
+        let (greedy, sampled) = spec::default_drafts(model.backend.name());
+        let (mut mtp_drafts, mut mtp_adaptive, mut mtp_drafts_sampled) = (greedy, false, sampled);
         if let Some(o) = MtpOptions::from_env() {
             mtp_drafts = o.as_ref().map_or(0, |o| o.max_drafts);
             mtp_adaptive = o.is_some_and(|o| o.adaptive);
+        }
+        if let Some(n) = spec::sampled_drafts_from_env() {
+            mtp_drafts_sampled = n;
         }
         Ok(Engine {
             max_context: 262_144,
             prefill_chunk: 2048,
             mtp_drafts,
             mtp_adaptive,
+            mtp_drafts_sampled,
             model,
             tokenizer,
             model_dir: dir.to_path_buf(),
@@ -134,17 +148,27 @@ impl Engine {
     }
 
     /// How a request with these sampling settings drafts while it runs
-    /// alone (None: plain decoding): greedy requests use `mtp_drafts`, at
-    /// most `Backend::invariant_rows() - 1` per step so the output stays
-    /// identical to plain greedy.
+    /// alone (None: plain decoding): greedy requests use `mtp_drafts`,
+    /// others `mtp_drafts_sampled` (only with top_k 1-1023, see
+    /// `spec::sampled_drafting_ok`). At most `Backend::invariant_rows() - 1`
+    /// per step, so the checking batch computes what one token at a time
+    /// would: greedy output stays identical, sampled output keeps exactly
+    /// the plain sampling distribution.
     pub fn drafts_for(&self, p: &SamplingParams) -> Option<MtpOptions> {
         if self.model.mtp.is_none() {
             return None;
         }
         let cap = self.model.backend.invariant_rows().saturating_sub(1).min(spec::MAX_DRAFTS);
-        let n = if spec::plain_greedy(p) { self.mtp_drafts } else { 0 };
+        let greedy = spec::plain_greedy(p);
+        let n = if greedy {
+            self.mtp_drafts
+        } else if spec::sampled_drafting_ok(p) {
+            self.mtp_drafts_sampled
+        } else {
+            0
+        };
         let n = n.min(cap);
-        (n > 0).then(|| MtpOptions { max_drafts: n, adaptive: self.mtp_adaptive })
+        (n > 0).then(|| MtpOptions { max_drafts: n, adaptive: greedy && self.mtp_adaptive, sampled: !greedy })
     }
 
     /// Prompt token ids for a request (also used by the tests).
@@ -297,7 +321,7 @@ impl Engine {
         if a.queue.is_empty() {
             match &mut a.run {
                 Run::Mtp(d) => {
-                    a.queue.extend(d.step()?);
+                    a.queue.extend(if d.sampled() { d.step_sampled(&mut a.s.sampler)? } else { d.step()? });
                     (a.s.drafted, a.s.accepted) = (d.stats.drafted, d.stats.accepted);
                 }
                 Run::Plain(_) => return Err(Error::backend("a request has no logits to sample")),
@@ -480,7 +504,14 @@ pub struct Generator<'a> {
 impl<'a> Generator<'a> {
     /// Caches for `room` tokens (they grow if needed).
     pub fn new(engine: &'a Engine, room: usize, params: &SamplingParams) -> Result<Generator<'a>> {
-        let run = match engine.drafts_for(params) {
+        Self::with_drafting(engine, room, engine.drafts_for(params))
+    }
+
+    /// `new` with the drafting chosen by the caller (None: plain decoding;
+    /// tests and benchmarks). Sampled drafting (`MtpOptions::sampled`) needs
+    /// a request that isn't plain greedy; greedy drafting needs one that is.
+    pub fn with_drafting(engine: &'a Engine, room: usize, mtp: Option<MtpOptions>) -> Result<Generator<'a>> {
+        let run = match mtp {
             Some(o) => Run::Mtp(Box::new(MtpDecoder::new(&engine.model, room + o.max_drafts + 2, &o)?)),
             None => Run::Plain(engine.model.new_state(room)?),
         };
@@ -530,7 +561,7 @@ impl<'a> Generator<'a> {
                 }
                 Run::Mtp(d) => {
                     if self.queue.is_empty() {
-                        self.queue.extend(d.step()?);
+                        self.queue.extend(if d.sampled() { d.step_sampled(sampler)? } else { d.step()? });
                         (self.drafted, self.accepted) = (d.stats.drafted, d.stats.accepted);
                     }
                     self.queue.pop_front().ok_or_else(|| Error::backend("a drafting step returned no tokens"))?

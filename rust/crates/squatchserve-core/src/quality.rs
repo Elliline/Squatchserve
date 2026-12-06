@@ -473,8 +473,10 @@ mod tests {
 /// Returns the reports and every "worse than baseline" finding.
 pub fn run_from_env(backend: Arc<dyn crate::backend::Backend>, log: &mut dyn Write) -> Result<(Vec<ModeReport>, Vec<String>)> {
     let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").ok_or_else(|| Error::invalid("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder"))?;
+    // default: every lossy format the backend runs (CUDA has no q8/q4 yet)
+    let default_modes = if backend.name() == "cuda" { "fp8" } else { "fp8,q8,q4" };
     let modes: Vec<WeightFormat> = std::env::var("SQUATCHSERVE_QUALITY_MODES")
-        .unwrap_or_else(|_| "fp8,q8,q4".into())
+        .unwrap_or_else(|_| default_modes.into())
         .split(',')
         .filter(|s| !s.is_empty())
         .map(|s| WeightFormat::parse(s.trim()).ok_or_else(|| Error::invalid(format!("unknown weight format {s:?}"))))

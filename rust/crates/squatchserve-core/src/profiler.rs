@@ -76,6 +76,7 @@ fn weight_kind(w: &LinearWeight) -> String {
         LinearWeight::Fp8Block { .. } => "fp8".into(),
         LinearWeight::Nvfp4 { .. } => "nvfp4".into(),
         LinearWeight::Quant { bits, .. } => format!("q{bits}"),
+        LinearWeight::Affine { bits, .. } => format!("affine{bits}"),
     }
 }
 
@@ -112,6 +113,16 @@ impl Backend for ProfiledBackend {
     }
     fn linear(&self, x: &Tensor, w: &LinearWeight) -> Result<Tensor> {
         self.timed(|| format!("linear {} {}x{} {}", rows(x), w.out_features(), w.in_features(), weight_kind(w)), || self.inner.linear(x, w))
+    }
+    fn linear_unary(&self, x: &Tensor, w: &LinearWeight, ops: &[Unary]) -> Result<Tensor> {
+        self.timed(|| format!("linear_unary {} {}x{} {}", rows(x), w.out_features(), w.in_features(), weight_kind(w)), || self.inner.linear_unary(x, w, ops))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attention_topk(&self, q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, positions: &[usize], scores: &Tensor, budget: usize, heads: usize, kv_heads: usize, head_dim: usize, group_size: usize, scale: f32) -> Result<Option<Tensor>> {
+        self.timed(|| format!("attention_topk {}", rows(q)), || self.inner.attention_topk(q, k_cache, v_cache, positions, scores, budget, heads, kv_heads, head_dim, group_size, scale))
+    }
+    fn take_gpu_time(&self) -> Option<f64> {
+        self.inner.take_gpu_time()
     }
     fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> {
         self.timed(|| format!("rms_norm {}", rows(x)), || self.inner.rms_norm(x, w, group, eps, unit_offset))

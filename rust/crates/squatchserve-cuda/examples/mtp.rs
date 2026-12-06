@@ -19,8 +19,8 @@ fn main() {
     // "2" = two drafts every step, "a3" = adaptive, at most three
     let drafts: Vec<String> = args.get(4).map(|s| s.split(',').map(String::from).collect()).unwrap_or(vec!["1".into(), "2".into(), "3".into()]);
     let opts = |d: &str| match d.strip_prefix('a') {
-        Some(m) => MtpOptions { max_drafts: m.parse().unwrap(), adaptive: true },
-        None => MtpOptions { max_drafts: d.parse().unwrap(), adaptive: false },
+        Some(m) => MtpOptions { max_drafts: m.parse().unwrap(), adaptive: true, sampled: false },
+        None => MtpOptions { max_drafts: d.parse().unwrap(), adaptive: false, sampled: false },
     };
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap());
     let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();

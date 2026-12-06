@@ -354,24 +354,126 @@ security suite (they use a fake model today).
 
 ## Studio (Metal / MLX)
 
-**Build**
+Branch `studio-metal`. Mac Studio M5 Max, 64 GB, macOS 27.2, Rust 1.100.1.
+
+**Build and test**
 
 ```
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-cd rust && cargo build --release -p squatchserve-server          # CPU only, to start
-cargo test --release                                              # unit + security tests
+cd rust && cargo build --release -p squatchserve-server --features metal
+cargo test --release -p squatchserve-metal           # ops vs CPU, attention, GPU top-k
+SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8 \
+  cargo test --release -p squatchserve-metal -- --ignored --nocapture   # reference suite, ~40 s
 ```
 
-**Test**: as above with `-p squatchserve-metal` once it exists; the
-conformance test first.
+**State**: every op on Metal (`crates/squatchserve-metal/README.md`); the
+suite passes on FP8. Serve the 4-bit model with drafting:
 
-**Build first**: the Metal backend (`crates/squatchserve-metal/README.md`),
-via MLX's C API or plain Metal kernels. Memory is the constraint on 64 GB:
-keep experts FP8 (31.5 GB), use `--no-mtp`, leave the n-gram table on
-disk (it is memory-mapped; 16 rows per token). The CPU reference suite
-needs the same ~37 GB of weights through the page cache and will be slow
-on 64 GB; run the conformance test there and the full suite on the GPU
-backend.
+```
+target/release/squatchserve --backend metal --mtp-drafts 1 --mtp-dir ~/models/Qwen4-35B-A3B-FP8 --models-dir ~/models --load <model name>
+```
+
+**Speeds** (M5 Max, 4-bit Unsloth MLX), after night 2 (branch
+`studio-metal-speed`): writing about 90 tok/s plain after a short prompt
+(night 1: 64), 77 after 2,048 or 8,192 tokens (night 1: 58); drafting
+helps on code (sampled 92–94 vs 87–88 plain, greedy 93–96 vs 90) and
+repetitive text, but costs on chat (checking 2 rows still costs ~1.8× one
+row), so both `--mtp-drafts` and `--mtp-sampled-drafts` default to 0;
+use 1 for code-heavy work. Prompts: 2,048 tokens in 2.5 s, 8,192 in
+11.6 s (unchanged). FP8: 55 tok/s plain. Full numbers:
+`~/reports/studio-metal-night1.md` and `studio-metal-night2.md` on the
+Studio (not in the repo).
+
+### Reusable by the other layers
+
+- **MLX / Unsloth checkpoints** (`core/src/model.rs`, `Loader.mlx`): found
+  by the `model.embed_tokens.weight` name. Affine weights become
+  `LinearWeight::Affine` (bits 2–8, group size, scales, biases); stacked
+  `switch_mlp` experts become packed experts; mlx-lm's fused
+  `[down; inject]` hyper-connection matrix is split back. **mlx-lm stores
+  the `x·(1+w)` norms with the 1 already added**; `norm_unit` takes it off
+  again, which is exact for every value (checked at load). The CPU backend
+  runs affine weights too (`run_affine`), so any backend can be checked
+  against it.
+- **Tokenizer**: MLX folders have `tokenizer.json`, not `tiktoken.model`;
+  `Tokenizer::from_dir` falls back to it. Same ids as the official
+  tokenizer (`core/tests/tokenizer_reference.rs`, needs both folders).
+- **4-bit vs FP8 method** (`metal/examples/quantcheck.rs`): both models
+  teacher-forced on the reference conversations' own outputs, every step's
+  logits compared: top-1 agreement 94.5–96.4%, mean KL 0.03–0.045 nats,
+  perplexity of the reference text 1.17 (FP8) vs 1.19–1.21 (4-bit); the
+  ranges are four runs over the night's code changes, which move both
+  sides' sums slightly. 4-bit vs itself gives 100% / 0.0000, so the
+  method has no noise of its own. Any
+  backend can run it; the 4-bit model can't pass the FP8 suite (it is a
+  different model), so this is how to tell it is the *right* 4-bit model.
+- **New optional trait methods** (defaults keep every backend working):
+  - `moe_routed`: routing on the device. **Its exp must match the host's
+    closely** (last bit at most, rarely): Metal's `precise::exp` differs on
+    40% of inputs and moved 7 suite tokens. `exp_exact` in `kernels.metal`
+    is a portable float-float version (Cody–Waite, 64-entry table, one
+    final rounding) — copy it for HIP/CUDA/Vulkan. The conformance test
+    compares routing on the device with routing on the host bit for bit.
+    Note a Linux host's glibc `expf` was not compared.
+  - `linear_unary`: a linear layer with up to 4 elementwise ops fused.
+  - `attention_topk`: sparse-attention group choice on the device (exact
+    radix select in f32 total order, ties to the lower group, keys in the
+    host's order). Removes the per-layer round trip past 2,048 tokens;
+    `metal/tests/reference.rs::gpu_group_choice_matches_the_host` is the
+    test to copy.
+- **Attention lesson**: a faster prompt kernel with bf16 matrix products
+  for the scores gave 7 ties on `prose` (limit 6). Sharing the K/V reads
+  across the 8 heads of a group but keeping the exact per-head arithmetic
+  was safe and gave most of the gain.
+- **MTP drafting (greedy)** in core (`engine.rs`, `model.rs`):
+  `forward_ext` (all-row logits, the streams, replay data),
+  `rollback` (attention caches truncate; DeltaNet conv/state and the
+  n-gram conv are restored and replayed over the kept rows), `mtp_forward`
+  (the head's own cache, rebuilt from the main model's streams for the
+  accepted tokens). `Engine::generate` uses it for temperature-0 requests
+  without penalties when `--mtp-drafts N` (1–3) and the head is loaded.
+  The MLX files have no MTP head: `--mtp-dir` points at the FP8 checkpoint
+  (its BF16 MTP layers and FP8 experts, its own config). Output is
+  token-identical to plain greedy **only if every kernel treats rows
+  independently** for small row counts (checked: 1, 2, 3 drafts, FP8 and
+  4-bit, short and 2,048-token prompts). Best: 1 draft on chat (2 is close;
+  3 loses); more drafts only pay on repetitive text.
+- **Speculative sampling (night 2), shared core, no hardware code** —
+  CUDA/ROCm/Vulkan get it for free once their greedy MTP drafting works:
+  - `core/src/speculative.rs`: `check` (accept draft x with probability
+    min(1, p(x)/q(x)), else draw from max(0, p − q)) and `residual`.
+  - `core/src/sampling.rs`: `Sampler::dist(logits, extra)` is the exact
+    distribution `sample()` draws from (penalties counting `extra`
+    not-yet-observed tokens, temperature, top-k, min-p, top-p); `sample()`
+    is `dist` + `draw` with unchanged arithmetic and random-number use.
+    `top_k_finite` is a one-pass top-k (same set and order as a sort).
+  - `core/src/engine.rs`: `prefill_mtp_with`, `mtp_step_sampled`; the
+    rollback (DeltaNet conv/state restore and replay) is shared with the
+    greedy step. `Engine::mtp_drafts_sampled` (server
+    `--mtp-sampled-drafts 0-3`), only for requests with top_k 1–1023.
+  - Seeded requests are reproducible per setting, but the same seed gives
+    a different (equally likely) reply with drafting on than off.
+  - Test to copy: `metal/tests/reference.rs::mtp_sampled_drafting_matches_plain_sampling`
+    (600 fixed-seed replies per mode, chi-square per position, plus a
+    power check that it tells temperature 1.0 from 0.8; about 12 minutes).
+    Its `chi2_tail` / `same_distribution` helpers are backend-free.
+- **Night-2 Metal lessons** that carry over to any GPU:
+  - Measure the real bandwidth first (`metal/tools/bandwidth.swift`: 586
+    GB/s read, 504 copy here) and the GPU time per part (`bench
+    breakdown`, `Backend::take_gpu_time`).
+  - A concurrent encoder with barriers only on real read/write overlap
+    (write sets parsed from the kernel source; staging copies of host data
+    count as reads — missing that was a real race on long prompts).
+    `concurrent_dispatch_matches_serial` is the test.
+  - Fewer dependent steps did **not** help once the GPU was busy: fusing
+    the shared expert into the expert kernel cut 121 steps per token and
+    gained nothing (patch kept in the night-2 logs, not merged).
+  - For the MTP identity, a multi-row kernel must add up each row exactly
+    as the one-row kernel does; using a different (older, faster for 2–4
+    rows) kernel for checking would break it. Make variants of the same
+    arithmetic instead (`gemv_aff*_{1,2,4,8}`).
+- **CUDA**: the `LoadOptions` literals and the new `LinearWeight::Affine`
+  arm in the CUDA crate were edited without a CUDA machine (it can't be
+  compiled on the Mac). Build it on Sparky before merging.
 
 ## Known limitations (all machines)
 
@@ -381,8 +483,8 @@ the output:
 - One request at a time per model (the scheduler queues the rest, up to 32).
   Batching several sequences is the next big step for throughput.
 - Past 2,048 tokens the indexer's scores come back to the host for the
-  top-k choice: fine at a few thousand tokens, slow at hundreds of
-  thousands. Do the top-k on the device and return only the chosen groups.
+  top-k choice on CPU and CUDA (and on Metal for prompts). Metal does it on
+  the device while decoding (`Backend::attention_topk`); port that.
 - A non-streaming request whose client disconnects runs to its end
   (`max_tokens`, default 8,192). Streaming requests are cancelled when the
   client goes away or stops reading for 2 minutes.
@@ -394,20 +496,25 @@ the output:
   give times as Unix seconds rather than Python's `ctime` strings.
 - Loading a second model unloads the first (`max_loaded = 1`), because two
   copies of a 35B model don't fit on one of our boxes.
-- MTP drafting is implemented in the core but only measured on Halo; the
-  CUDA backend gets it through the trait defaults (check it on Sparky).
+- MTP drafting (merge-dec6): one path in the core, `spec::MtpDecoder`.
+  Greedy requests draft `--mtp-drafts N` (or `aN`, adaptive), sampled ones
+  `--mtp-sampled-drafts N` (speculative sampling; top_k 1–1023 only), each
+  only while the request runs alone and at most
+  `Backend::invariant_rows() - 1` per step. Defaults per backend
+  (`spec::default_drafts`): CUDA greedy 1 / sampled 0, ROCm and Vulkan 1 / 1,
+  Metal and CPU 0 / 0. On Metal, checking drafts still costs too much for
+  chat replies to gain. The MTP head is about 1.5 GB; `--no-mtp` skips it.
+- With sampling and a seed, drafting draws the random numbers differently,
+  so a seeded request gives different (equally distributed) text with
+  drafting on and off.
 - The integer weight formats (`--weights q8|q4`) are not supported by the
-  CUDA backend yet (it says so when loading).
+  CUDA backend yet (it says so when loading); NVFP4 is CUDA only; MLX
+  affine weights run on Metal and the CPU reference only.
 - Left from the `halo-layers` reviews:
-  - With sampling and a seed, MTP draws extra random numbers, so a seeded
-    request gives different (equally distributed) text with `--mtp 0` and
-    `--mtp 1`.
   - Routing on the GPU (`moe_route`) computes the softmax with the device's
     exp; the expert choice is safe, but a routing weight can differ from the
     host's by one bf16 step. Vulkan also routes prompts on the GPU, ROCm on
     the host.
-  - `Model::commit` is not atomic: an error in the middle leaves the
-    sequence state inconsistent (the request fails; the next starts fresh).
   - The ROCm build only warns when the prebuilt code object is older than
     kernels.hip (timestamps); a source hash would be safer. `ffi.rs` may pair
     HIP 7 with an older rocBLAS if both are installed.

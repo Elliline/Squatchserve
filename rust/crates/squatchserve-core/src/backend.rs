@@ -71,6 +71,14 @@ impl Tensor {
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
     }
+    /// The same data seen with another shape (same element count; tensors are
+    /// dense and row-major on every backend).
+    pub fn reshaped(&self, shape: &[usize]) -> Result<Tensor> {
+        if shape.iter().product::<usize>() != self.numel() {
+            return Err(Error::backend(format!("reshape {:?} to {shape:?}: sizes differ", self.shape)));
+        }
+        Ok(Tensor { dtype: self.dtype, shape: shape.to_vec(), buf: self.buf.clone() })
+    }
     pub fn rows(&self) -> usize {
         if self.shape.len() == 1 { 1 } else { self.shape[..self.shape.len() - 1].iter().product() }
     }
@@ -127,6 +135,14 @@ pub enum LinearWeight {
     /// nibble first); `scale` is F32 `[out, cols/group]`. `cols % group == 0`,
     /// `group % 32 == 0`.
     Quant { w: Tensor, scale: Tensor, bits: u32, group: usize, cols: usize },
+    /// MLX "affine" quantization (the Unsloth / mlx-community 4-bit files):
+    /// `bits` per value (2..=8), packed least-significant-bit first into
+    /// little-endian 32-bit words, row by row; `w` holds those bytes as U8
+    /// `[out, in·bits/8]`. Every `group` consecutive inputs of a row share a
+    /// bf16 `scales[o, i/group]` and `biases[o, i/group]`. The effective
+    /// weight is `rb(scale · q + bias)` (float32 product and sum, one
+    /// rounding): the bf16 matrix MLX's `dequantize` gives.
+    Affine { w: Tensor, scales: Tensor, biases: Tensor, bits: usize, group: usize, out: usize, inp: usize },
 }
 
 impl LinearWeight {
@@ -136,6 +152,7 @@ impl LinearWeight {
             LinearWeight::Fp8Block { w, .. } => w.shape[0],
             LinearWeight::Nvfp4 { w, .. } => w.shape[0],
             LinearWeight::Quant { w, .. } => w.shape[0],
+            LinearWeight::Affine { out, .. } => *out,
         }
     }
     pub fn in_features(&self) -> usize {
@@ -144,6 +161,7 @@ impl LinearWeight {
             LinearWeight::Fp8Block { w, .. } => w.shape[1],
             LinearWeight::Nvfp4 { w, .. } => 2 * w.shape[1],
             LinearWeight::Quant { cols, .. } => *cols,
+            LinearWeight::Affine { inp, .. } => *inp,
         }
     }
 
@@ -158,6 +176,20 @@ impl LinearWeight {
             }
         }
     }
+}
+
+/// The value of an affine-quantized weight element (see
+/// `LinearWeight::Affine`): `rb(scale · q + bias)`. `packed` is one row's bytes.
+#[inline(always)]
+pub fn affine_value(packed: &[u8], col: usize, bits: usize, scale: f32, bias: f32) -> f32 {
+    let bit = col * bits;
+    let byte = bit / 8;
+    let mut v: u32 = 0;
+    for (i, &b) in packed.iter().skip(byte).take(3).enumerate() {
+        v |= (b as u32) << (8 * i);
+    }
+    let q = (v >> (bit % 8)) & ((1u32 << bits) - 1);
+    crate::numerics::round_bf16(scale * q as f32 + bias)
 }
 
 /// One routed expert: three linears (FP8 in the official checkpoint).
@@ -240,6 +272,14 @@ pub struct BackendInfo {
     pub memory_free: Option<u64>,
 }
 
+/// `Backend::moe_routed` on the host: read the router logits back, route
+/// with `model::route`, run `moe_experts`.
+pub fn moe_routed_host<B: Backend + ?Sized>(be: &B, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
+    let l = be.to_host_f32(logits)?;
+    let routes = crate::model::route(&l, x.rows(), logits.cols(), top_k, normalize);
+    be.moe_experts(x, &routes, experts)
+}
+
 /// The hardware layer. All methods are called from one thread at a time per
 /// model (the scheduler serializes forward passes), but implementations
 /// must be `Send + Sync` so a model can move between threads.
@@ -264,7 +304,7 @@ pub trait Backend: Send + Sync {
             (StDtype::BF16, DType::BF16) => self.upload(HostData::Bf16(&v.to_u16()), &v.shape),
             (StDtype::F32, DType::F32) => self.upload(HostData::F32(&v.to_f32()?), &v.shape),
             (StDtype::BF16, DType::F32) => self.upload(HostData::F32(&v.to_f32()?), &v.shape),
-            (StDtype::F8E4M3 | StDtype::U8, DType::U8) => self.upload(HostData::U8(v.bytes()), &v.shape),
+            (StDtype::F8E4M3 | StDtype::U8 | StDtype::U32, DType::U8) => self.upload(HostData::U8(v.bytes()), &v.shape),
             (from, to) => Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         }
     }
@@ -292,6 +332,12 @@ pub trait Backend: Send + Sync {
     /// Wait for queued device work to finish (for timing). Default: nothing to wait for.
     fn synchronize(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Device busy time since the last call, in seconds, if the backend
+    /// measures it (for the per-part breakdown). Default: not measured.
+    fn take_gpu_time(&self) -> Option<f64> {
+        None
     }
 
     // ------------------------------------------------------------ ops
@@ -329,6 +375,13 @@ pub trait Backend: Send + Sync {
             t = self.unary(&t, op)?;
         }
         Ok(t)
+    }
+
+    /// `linear` followed by `unary` with each of `ops` in turn (same results;
+    /// a backend may do it in one step).
+    fn linear_unary(&self, x: &Tensor, w: &LinearWeight, ops: &[Unary]) -> Result<Tensor> {
+        let y = self.linear(x, w)?;
+        if ops.is_empty() { Ok(y) } else { self.unary_chain(&y, ops) }
     }
 
     /// `rb(a op b)` elementwise, with b broadcast per `bc`.
@@ -405,6 +458,33 @@ pub trait Backend: Send + Sync {
         scale: f32,
     ) -> Result<Tensor>;
 
+    /// Optional: sparse attention with each query's groups chosen on the
+    /// device. Query i is at `positions[i]` and has `cg = (pos+1)/group_size`
+    /// complete groups; if `cg <= budget` it attends causally, else to the
+    /// `budget` groups with the highest `scores[i, g]` (g < cg, float32
+    /// total order, equal scores: lower g first) plus its unfinished tail —
+    /// exactly `attention` with `KeySelection::Groups` of that choice.
+    /// `scores [n, ≥ max cg]` F32 from `index_scores`. `Ok(None)`: not offered
+    /// for this call (the default); the caller chooses on the host.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_topk(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        positions: &[usize],
+        scores: &Tensor,
+        budget: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Option<Tensor>> {
+        let _ = (q, k_cache, v_cache, positions, scores, budget, heads, kv_heads, head_dim, group_size, scale);
+        Ok(None)
+    }
+
     /// Indexer scores: `q [n, H·d]`, `keys [G, d]` (rows `0..num_groups` are
     /// used) -> F32 `[n, num_groups]` with
     /// `s[i, g] = Σ_h relu(q_ih · k_g) / sqrt(d)` in float32.
@@ -425,13 +505,15 @@ pub trait Backend: Send + Sync {
     /// largest), divided by their sum (in slot order) when `normalize`, each
     /// weight rounded to bf16.
     ///
-    /// The default reads the logits back and routes on the host. A GPU backend
-    /// can route on the device instead and skip that read-back (one per layer
-    /// per token when decoding).
+    /// The default reads the logits back and routes on the host
+    /// (`moe_routed_host`). A GPU backend can route on the device instead and
+    /// skip that read-back (one per layer per token when decoding). Its `exp`
+    /// may differ from the host's `expf` in the last bit (the host's is not
+    /// correctly rounded either); the conformance test compares routing on
+    /// the device with routing on the host. A backend that routes on the
+    /// device only for some calls falls back to `moe_routed_host` for the rest.
     fn moe_routed(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
-        let l = self.to_host_f32(logits)?;
-        let routes = crate::model::route(&l, x.rows(), logits.cols(), top_k, normalize);
-        self.moe_experts(x, &routes, experts)
+        moe_routed_host(self, x, logits, experts, top_k, normalize)
     }
 
     /// PLE gate (see `ple.rs`): `k, q [n, S·D]` (normed), `value [n, D]` ->
@@ -598,6 +680,12 @@ pub trait Backend: Send + Sync {
         group_size: usize,
         scale: f32,
     ) -> Result<Tensor> {
+        // the backend may choose the groups itself (no round trip to the host)
+        let pos: Vec<usize> = positions.iter().map(|&p| p as usize).collect();
+        if let Some(att) = self.attention_topk(q, k_cache, v_cache, &pos, scores, budget_groups, heads, kv_heads, head_dim, group_size, scale)? {
+            let gate = self.unary(gate, Unary::Sigmoid)?;
+            return self.binary(&att, &gate, Binary::Mul, Broadcast::Same);
+        }
         let queries = crate::fused::select_groups(&self.to_host_f32(scores)?, scores.cols(), positions, budget_groups, group_size)?;
         self.attention_gated(q, gate, k_cache, v_cache, &queries, heads, kv_heads, head_dim, group_size, scale)
     }

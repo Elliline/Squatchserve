@@ -15,7 +15,7 @@ use crate::numerics::{bf16_to_f32, quantize_fp8_block};
 use crate::config::{LayerKind, Qwen4Config};
 use crate::error::{Error, Result};
 use crate::ple::{mem_available, plenty_of_memory, NgramTable, PlePrefetch, PREFETCH_HEADROOM};
-use crate::safetensors::{Checkpoint, StDtype};
+use crate::safetensors::{Checkpoint, StDtype, TensorView};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -84,9 +84,9 @@ pub struct Layer {
     ple: Option<PleWeights>,
 }
 
-/// The MTP (multi-token prediction) head's weights. Loaded and checked so
-/// the full checkpoint layout is covered; drafting with it is not wired up
-/// yet (see HANDOFF.md).
+/// The MTP (multi-token prediction) head's weights: one extra decoder layer
+/// that guesses the token after next from the next token's embedding and
+/// the main model's last hyper-connection streams (see `mtp_step`).
 pub struct MtpWeights {
     pub fc_embedding: LinearWeight,
     pub fc_hidden: LinearWeight,
@@ -108,11 +108,14 @@ pub struct LoadOptions {
     pub ple_prefetch: PlePrefetch,
     /// How the checkpoint's bf16 matrices are kept (the FP8 experts stay FP8).
     pub weights: WeightFormat,
+    /// Where to take the MTP head from when the model's own files have none
+    /// (Unsloth's MLX files leave it out; Qwen's FP8 checkpoint has it).
+    pub mtp_dir: Option<PathBuf>,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { load_mtp: true, ple_prefetch: PlePrefetch::from_env(), weights: WeightFormat::Bf16 }
+        LoadOptions { load_mtp: true, ple_prefetch: PlePrefetch::from_env(), weights: WeightFormat::Bf16, mtp_dir: None }
     }
 }
 
@@ -421,9 +424,95 @@ struct Loader<'a> {
     /// a new cache being written as weights are converted
     writer: std::cell::RefCell<Option<crate::weight_cache::CacheWriter>>,
     writer_err: std::cell::RefCell<Option<Error>>,
+    /// MLX layout (mlx-lm / Unsloth files): `model.layers...` names,
+    /// affine-quantized linears, stacked experts, fused hyper-connection rows.
+    mlx: bool,
+}
+
+/// An MLX quantized linear's three tensors.
+struct MlxParts {
+    w: TensorView,
+    scales: TensorView,
+    biases: TensorView,
+}
+
+impl<'a> Loader<'a> {
+    /// A loader that keeps every weight as stored (no conversion, no cache),
+    /// for a checkpoint in Qwen's own layout.
+    fn exact(ck: &'a Checkpoint, be: &'a dyn Backend, cfg: &'a Qwen4Config, dir: &'a Path) -> Loader<'a> {
+        Loader {
+            ck,
+            be,
+            cfg,
+            weights: WeightFormat::Bf16,
+            cache: None,
+            missed: std::cell::Cell::new(0),
+            used: std::cell::RefCell::new(Vec::new()),
+            model_dir: dir,
+            writer: std::cell::RefCell::new(None),
+            writer_err: std::cell::RefCell::new(None),
+            mlx: false,
+        }
+    }
 }
 
 impl Loader<'_> {
+    /// The checkpoint's name for a tensor (names are written in Qwen's layout).
+    fn name(&self, n: &str) -> String {
+        if self.mlx { n.replacen("model.language_model.", "model.", 1) } else { n.to_string() }
+    }
+
+    /// `prefix.weight/.scales/.biases` if `prefix` is an MLX quantized linear.
+    fn mlx_parts(&self, prefix: &str) -> Result<Option<MlxParts>> {
+        let p = self.name(prefix);
+        if !self.mlx || !self.ck.contains(&format!("{p}.scales")) {
+            return Ok(None);
+        }
+        Ok(Some(MlxParts { w: self.ck.get(&format!("{p}.weight"))?, scales: self.ck.get(&format!("{p}.scales"))?, biases: self.ck.get(&format!("{p}.biases"))? }))
+    }
+
+    /// An affine-quantized linear `[out, inp]` from its three tensors (bits
+    /// and group size follow from the shapes).
+    fn affine(&self, parts: MlxParts, out: usize, inp: usize) -> Result<LinearWeight> {
+        let MlxParts { mut w, scales, biases } = parts;
+        let name = w.name.clone();
+        let bad = |m: String| Error::model(format!("{name}: {m}"));
+        if w.dtype != StDtype::U32 || w.shape.len() != 2 || w.shape[0] != out || inp == 0 || (w.shape[1] * 32) % inp != 0 {
+            return Err(bad(format!("packed weight is {:?} {:?}, expected U32 [{out}, in·bits/32] for {inp} inputs", w.dtype, w.shape)));
+        }
+        let bits = w.shape[1] * 32 / inp;
+        if scales.dtype != StDtype::BF16 || biases.dtype != StDtype::BF16 || scales.shape != biases.shape || scales.shape.len() != 2 || scales.shape[0] != out || scales.shape[1] == 0 || inp % scales.shape[1] != 0 {
+            return Err(bad(format!("scales/biases {:?} don't fit [{out}, {inp}]", scales.shape)));
+        }
+        let group = inp / scales.shape[1];
+        if !(2..=8).contains(&bits) {
+            return Err(bad(format!("{bits}-bit weights are not supported")));
+        }
+        // A nonzero scale or bias below 2^-119 could make a dequantized weight
+        // subnormal, which GPU float->bf16 conversions flush to zero (the
+        // Metal kernels rely on this never happening). Real checkpoints have
+        // none; refuse rather than compute different numbers per backend.
+        for t in [&scales, &biases] {
+            let tiny = t.bytes().chunks_exact(2).any(|b| {
+                let v = u16::from_le_bytes([b[0], b[1]]);
+                v & 0x7FFF != 0 && (v >> 7) & 0xFF < 8
+            });
+            if tiny {
+                return Err(bad(format!("{} has a nonzero value below 2^-119 (not supported)", t.name)));
+            }
+        }
+        w.shape = vec![out, inp * bits / 8];
+        Ok(LinearWeight::Affine {
+            w: self.be.load_weight(&MappedWeight { view: w }, DType::U8)?,
+            scales: self.be.load_weight(&MappedWeight { view: scales }, DType::BF16)?,
+            biases: self.be.load_weight(&MappedWeight { view: biases }, DType::BF16)?,
+            bits,
+            group,
+            out,
+            inp,
+        })
+    }
+
     /// A converted matrix `name` (without `.weight`): from the cache when it
     /// has exactly this entry, else `convert()` (and added to a new cache).
     fn converted(&self, name: &str, kind: crate::weight_cache::EntryKind, wshape: &[usize], sshape: &[usize], convert: impl FnOnce() -> (Vec<u8>, Vec<f32>)) -> Result<(Tensor, Tensor)> {
@@ -478,7 +567,7 @@ impl Loader<'_> {
     }
 
     fn tensor(&self, name: &str, shape: &[usize], dtype: DType) -> Result<Tensor> {
-        let mut v = self.ck.get(name)?;
+        let mut v = self.ck.get(&self.name(name))?;
         let numel: usize = shape.iter().product();
         if v.numel() != numel {
             return Err(Error::model(format!("tensor {name} has shape {:?}, expected {:?}", v.shape, shape)));
@@ -500,14 +589,17 @@ impl Loader<'_> {
     /// A linear weight `[out, in]`: bf16 (quantized if `weights` says so),
     /// or FP8 with a `weight_scale_inv`.
     fn linear(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        if let Some(parts) = self.mlx_parts(prefix)? {
+            return self.affine(parts, out, inp);
+        }
         if let Some((bits, group)) = self.weights.quant() {
-            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            let v = self.ck.get(&self.name(&format!("{prefix}.weight")))?;
             if v.dtype == StDtype::BF16 && v.shape == [out, inp] && inp % group == 0 {
                 return self.converted_int(prefix, out, inp, bits, group, || quantize_int(v.bytes(), out, inp, bits, group));
             }
         }
         if self.weights == WeightFormat::Fp8 {
-            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            let v = self.ck.get(&self.name(&format!("{prefix}.weight")))?;
             if v.dtype == StDtype::BF16 && v.shape == [out, inp] {
                 let block = [128, 128];
                 let kind = crate::weight_cache::EntryKind { bits: 0, group: 0, block, rows: out, cols: inp };
@@ -523,10 +615,10 @@ impl Loader<'_> {
     /// weight) unless `keep` (down projections, and the last layers' experts).
     fn expert_linear(&self, prefix: &str, out: usize, inp: usize, keep: bool) -> Result<LinearWeight> {
         if let Some((bits, group)) = self.weights.expert_quant().filter(|_| !keep) {
-            let v = self.ck.get(&format!("{prefix}.weight"))?;
+            let v = self.ck.get(&self.name(&format!("{prefix}.weight")))?;
             if v.dtype == StDtype::F8E4M3 {
                 let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{prefix} is FP8 but config.json has no FP8 block size")))?;
-                let sv = self.ck.get(&format!("{prefix}.weight_scale_inv"))?;
+                let sv = self.ck.get(&self.name(&format!("{prefix}.weight_scale_inv")))?;
                 let sshape = [out.div_ceil(block[0]), inp.div_ceil(block[1])];
                 if v.shape == [out, inp] && sv.dtype == StDtype::F32 && sv.shape == sshape && inp % group == 0 {
                     return self.converted_int(prefix, out, inp, bits, group, || {
@@ -542,8 +634,8 @@ impl Loader<'_> {
     /// `linear`, never quantized.
     fn linear_exact(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
         let wname = format!("{prefix}.weight");
-        let sname = format!("{prefix}.weight_scale_inv");
-        let v = self.ck.get(&wname)?;
+        let sname = format!("{}.weight_scale_inv", self.name(prefix));
+        let v = self.ck.get(&self.name(&wname))?;
         if v.dtype == StDtype::U8 {
             return self.nvfp4(prefix, out, inp);
         }
@@ -597,11 +689,57 @@ impl Loader<'_> {
         self.tensor(&format!("{name}.weight"), &[len], DType::BF16)
     }
 
+    /// A norm the model applies as `x · (1 + w)`. mlx-lm stores these with the
+    /// 1 already added (`rb(1 + w)`); we take it off again. That is exact for
+    /// every value (checked here): `f32(rb(w' - 1) + 1)` gives back w' bit for
+    /// bit, so the norm computes exactly what MLX's does.
+    fn norm_unit(&self, name: &str, len: usize) -> Result<Tensor> {
+        if !self.mlx {
+            return self.norm(name, len);
+        }
+        let v = self.ck.get_checked(&self.name(&format!("{name}.weight")), StDtype::BF16, &[len])?;
+        let mut bits = v.to_u16();
+        for b in bits.iter_mut() {
+            let w = crate::numerics::bf16_to_f32(*b);
+            let off = crate::numerics::f32_to_bf16_bits(w - 1.0);
+            if crate::numerics::bf16_to_f32(off) + 1.0 != w {
+                return Err(Error::model(format!("{name}: MLX norm weight {w} can't be shifted back exactly")));
+            }
+            *b = off;
+        }
+        self.be.upload(HostData::Bf16(&bits), &[len])
+    }
+
     fn hyper(&self, prefix: &str, combine: bool) -> Result<HyperWeights> {
         let c = self.cfg;
         let hc = c.hc_hidden();
+        let down_name = format!("{prefix}.input_mix_weight_down");
+        if combine && self.mlx && !self.ck.contains(&self.name(&format!("{prefix}.block_inject_weight.weight"))) {
+            // mlx-lm stores [down; inject] as one matrix of lowrank + streams rows
+            let rows = |a: usize, b: usize| -> Result<LinearWeight> {
+                match self.mlx_parts(&down_name)? {
+                    Some(p) => {
+                        let parts = MlxParts { w: p.w.rows(a, b)?, scales: p.scales.rows(a, b)?, biases: p.biases.rows(a, b)? };
+                        self.affine(parts, b - a, hc)
+                    }
+                    None => {
+                        let v = self.ck.get(&self.name(&format!("{down_name}.weight")))?;
+                        if v.dtype != StDtype::BF16 || v.shape != [c.hc_lowrank + c.hc_count, hc] {
+                            return Err(Error::model(format!("{down_name}: expected bf16 [{}, {hc}]", c.hc_lowrank + c.hc_count)));
+                        }
+                        Ok(LinearWeight::Bf16(self.be.load_weight(&MappedWeight { view: v.rows(a, b)? }, DType::BF16)?))
+                    }
+                }
+            };
+            return Ok(HyperWeights {
+                norm: self.norm_unit(&format!("{prefix}.hc_norm"), hc)?,
+                down: rows(0, c.hc_lowrank)?,
+                up: self.linear(&format!("{prefix}.input_mix_weight_up"), hc, c.hc_lowrank)?,
+                inject: Some(rows(c.hc_lowrank, c.hc_lowrank + c.hc_count)?),
+            });
+        }
         Ok(HyperWeights {
-            norm: self.norm(&format!("{prefix}.hc_norm"), hc)?,
+            norm: self.norm_unit(&format!("{prefix}.hc_norm"), hc)?,
             down: self.linear(&format!("{prefix}.input_mix_weight_down"), c.hc_lowrank, hc)?,
             up: self.linear(&format!("{prefix}.input_mix_weight_up"), hc, c.hc_lowrank)?,
             inject: if combine { Some(self.linear(&format!("{prefix}.block_inject_weight"), c.hc_count, hc)?) } else { None },
@@ -633,11 +771,11 @@ impl Loader<'_> {
             k: self.linear(&format!("{p}.k_proj"), c.num_kv_heads * hd, d)?,
             v: self.linear(&format!("{p}.v_proj"), c.num_kv_heads * hd, d)?,
             o: self.linear(&format!("{p}.o_proj"), d, c.num_heads * hd)?,
-            q_norm: self.norm(&format!("{p}.q_norm"), hd)?,
-            k_norm: self.norm(&format!("{p}.k_norm"), hd)?,
+            q_norm: self.norm_unit(&format!("{p}.q_norm"), hd)?,
+            k_norm: self.norm_unit(&format!("{p}.k_norm"), hd)?,
             idx_qk: self.linear(&format!("{p}.indexer.index_qk_proj"), (c.indexer_heads + c.indexer_kv_heads) * c.indexer_head_dim, d)?,
-            idx_q_norm: self.norm(&format!("{p}.indexer.q_layernorm"), c.indexer_head_dim)?,
-            idx_k_norm: self.norm(&format!("{p}.indexer.k_layernorm"), c.indexer_head_dim)?,
+            idx_q_norm: self.norm_unit(&format!("{p}.indexer.q_layernorm"), c.indexer_head_dim)?,
+            idx_k_norm: self.norm_unit(&format!("{p}.indexer.k_layernorm"), c.indexer_head_dim)?,
         })
     }
 
@@ -646,8 +784,28 @@ impl Loader<'_> {
         let c = self.cfg;
         let d = c.hidden_size;
         let mut experts = Vec::with_capacity(c.num_experts);
+        if self.mlx && self.ck.contains(&self.name(&format!("{p}.switch_mlp.gate_proj.weight"))) {
+            // mlx-lm stacks the experts: [experts, out, in] per projection
+            let stacked = |proj: &str, e: usize, out: usize, inp: usize| -> Result<LinearWeight> {
+                let parts = self.mlx_parts(&format!("{p}.switch_mlp.{proj}"))?.ok_or_else(|| Error::model(format!("{p}.switch_mlp.{proj} is not quantized")))?;
+                for t in [&parts.w, &parts.scales, &parts.biases] {
+                    if t.shape.first() != Some(&c.num_experts) {
+                        return Err(Error::model(format!("{} doesn't hold {} experts", t.name, c.num_experts)));
+                    }
+                }
+                let parts = MlxParts { w: parts.w.index0(e)?, scales: parts.scales.index0(e)?, biases: parts.biases.index0(e)? };
+                self.affine(parts, out, inp)
+            };
+            for e in 0..c.num_experts {
+                experts.push(Expert {
+                    gate: stacked("gate_proj", e, c.moe_intermediate, d)?,
+                    up: stacked("up_proj", e, c.moe_intermediate, d)?,
+                    down: stacked("down_proj", e, d, c.moe_intermediate)?,
+                });
+            }
+        }
         let fused = format!("{p}.experts.gate_up_proj");
-        if !self.ck.contains(&format!("{p}.experts.0.gate_proj.weight")) && self.ck.contains(&fused) {
+        if experts.is_empty() && !self.ck.contains(&format!("{p}.experts.0.gate_proj.weight")) && self.ck.contains(&fused) {
             experts = self.fused_experts_as_fp8(p)?;
         }
         for e in experts.len()..c.num_experts {
@@ -715,12 +873,12 @@ impl Loader<'_> {
         let p = format!("model.language_model.layers.{layer}.ple");
         let hc = c.hc_hidden();
         Ok(PleWeights {
-            table: NgramTable::load(self.ck, c, layer, ple_index)?,
+            table: if self.mlx { NgramTable::load_mlx(self.ck, c, layer, ple_index)? } else { NgramTable::load(self.ck, c, layer, ple_index)? },
             key: self.linear(&format!("{p}.key_proj"), hc, c.ple_embed_dim)?,
             value: self.linear(&format!("{p}.value_proj"), c.hidden_size, c.ple_embed_dim)?,
-            norm_key: self.norm(&format!("{p}.norm_key"), hc)?,
-            norm_query: self.norm(&format!("{p}.norm_query"), hc)?,
-            norm_conv: self.norm(&format!("{p}.norm_conv"), hc)?,
+            norm_key: self.norm_unit(&format!("{p}.norm_key"), hc)?,
+            norm_query: self.norm_unit(&format!("{p}.norm_query"), hc)?,
+            norm_conv: self.norm_unit(&format!("{p}.norm_conv"), hc)?,
             conv: self.tensor(&format!("{p}.conv1d.weight"), &[hc, c.ple_conv_kernel], DType::BF16)?,
         })
     }
@@ -795,9 +953,12 @@ impl SeqState {
     }
 }
 
-/// Wall time spent in each part of a forward pass (for the speed report).
+/// Time spent in each part of a forward pass (for the speed report): wall
+/// time, or with `gpu_clock` set the device's busy time where the backend
+/// measures it (no host gaps; each part still ends with a synchronize).
 #[derive(Debug, Default, Clone)]
 pub struct Timings {
+    pub gpu_clock: bool,
     pub embed: f64,
     pub ple: f64,
     pub hyper: f64,
@@ -807,6 +968,14 @@ pub struct Timings {
     pub moe_experts: f64,
     pub moe_shared: f64,
     pub head: f64,
+}
+
+/// Time since `start` (synchronized): device busy time with `gpu`, else wall.
+fn moe_clock(be: &dyn Backend, gpu: bool, start: Instant) -> Result<f64> {
+    be.synchronize()?;
+    let wall = start.elapsed().as_secs_f64();
+    let g = be.take_gpu_time();
+    Ok(if gpu { g.unwrap_or(wall) } else { wall })
 }
 
 impl Timings {
@@ -832,13 +1001,14 @@ impl Model {
         let cfg = Qwen4Config::from_dir(dir)?;
         let ck = Checkpoint::open_dir(dir)?;
         let be: &dyn Backend = backend.as_ref();
+        let mlx = !ck.contains("model.language_model.embed_tokens.weight") && ck.contains("model.embed_tokens.weight");
         // the cache of converted weights (lossy formats only)
         use crate::weight_cache as wc;
         let mut cache_note = String::new();
         let mut cache = None;
         let mut writer = None;
         let mut ident = None;
-        if opts.weights != WeightFormat::Bf16 && wc::enabled() {
+        if opts.weights != WeightFormat::Bf16 && !mlx && wc::enabled() {
             let fname = opts.weights.name();
             match wc::identity(dir, &ck, fname) {
                 Err(e) => cache_note = format!("weight cache off: {e}"),
@@ -876,9 +1046,14 @@ impl Model {
             model_dir: dir,
             writer: std::cell::RefCell::new(writer),
             writer_err: std::cell::RefCell::new(None),
+            mlx,
         };
         let d = cfg.hidden_size;
-        let embed = l.tensor("model.language_model.embed_tokens.weight", &[cfg.vocab_size, d], DType::BF16)?;
+        let embed = match l.mlx_parts("model.language_model.embed_tokens")? {
+            // a quantized embedding is expanded once to bf16 (1 GB): lookups stay exact copies
+            Some(parts) => be.upload(HostData::Bf16(&dequant_affine_rows(&parts.w, &parts.scales, &parts.biases, cfg.vocab_size, d)?), &[cfg.vocab_size, d])?,
+            None => l.tensor("model.language_model.embed_tokens.weight", &[cfg.vocab_size, d], DType::BF16)?,
+        };
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             let p = format!("model.language_model.layers.{i}");
@@ -903,26 +1078,33 @@ impl Model {
         }
         let final_hc = l.hyper("model.language_model.hyper_connection_mixer", false)?;
         let lm_head = l.linear("lm_head", cfg.vocab_size, d)?;
-        let mtp = if opts.load_mtp && cfg.mtp_layers > 0 {
-            let mut mtp_layers = Vec::new();
-            for i in 0..cfg.mtp_layers {
-                let p = format!("mtp.layers.{i}");
-                mtp_layers.push((
-                    l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
-                    l.attention(&format!("{p}.self_attn"))?,
-                    l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
-                    l.moe(&format!("{p}.mlp"), false)?,
-                ));
+        let has_mtp = |ck: &Checkpoint, l: &Loader| ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales");
+        let mtp = if !opts.load_mtp {
+            None
+        } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
+            Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)?)
+        } else if let Some(mdir) = &opts.mtp_dir {
+            // the head from another checkpoint of the same model (same sizes)
+            let mcfg = Qwen4Config::from_dir(mdir)?;
+            // every size the head's weights and its forward pass depend on (it
+            // is loaded with its own config but run with the main model's)
+            let head_shape = |c: &Qwen4Config| {
+                (
+                    [c.hidden_size, c.hc_count, c.hc_lowrank, c.vocab_size, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim],
+                    [c.indexer_heads, c.indexer_kv_heads, c.indexer_head_dim, c.indexer_budget, c.indexer_group],
+                    [c.num_experts, c.experts_per_token, c.moe_intermediate, c.shared_intermediate, usize::from(c.norm_topk_prob)],
+                    (c.rms_norm_eps.to_bits(), c.rope_theta.to_bits()),
+                )
+            };
+            if head_shape(&mcfg) != head_shape(&cfg) {
+                return Err(Error::model(format!("{}: the MTP checkpoint is for a different model", mdir.display())));
             }
-            Some(MtpWeights {
-                fc_embedding: l.linear("mtp.fc_embedding", d, d)?,
-                fc_hidden: l.linear("mtp.fc_hidden", d, d)?,
-                pre_fc_norm_embedding: l.norm("mtp.pre_fc_norm_embedding", d)?,
-                pre_fc_norm_hidden: l.norm("mtp.pre_fc_norm_hidden", cfg.hc_hidden())?,
-                mixer: l.hyper("mtp.hyper_connection_mixer", false)?,
-                layers: mtp_layers,
-                head: draft_head(backend.as_ref(), &lm_head, cfg.vocab_size)?,
-            })
+            let mck = Checkpoint::open_dir(mdir)?;
+            let ml = Loader::exact(&mck, be, &mcfg, mdir);
+            if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
+                return Err(Error::model(format!("{}: no MTP head in this checkpoint", mdir.display())));
+            }
+            Some(load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)?)
         } else {
             None
         };
@@ -1186,7 +1368,7 @@ impl Model {
         if let Some(&bad) = ids.iter().find(|&&t| t as usize >= self.cfg.vocab_size) {
             return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
         }
-        let mut tm = Timings::default();
+        let mut tm = Timings { gpu_clock: timings.as_ref().is_some_and(|t| t.gpu_clock), ..Default::default() };
         let be = self.backend.as_ref();
         let c = &self.cfg;
         let n = ids.len();
@@ -1240,10 +1422,17 @@ impl Model {
             k.layers.clear();
         }
         let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
+        let gpu_clock = tm.gpu_clock;
+        if timed {
+            be.synchronize().ok();
+            let _ = be.take_gpu_time();
+        }
         let clock = |t: &mut f64, start: Instant| {
             if timed {
                 be.synchronize().ok();
-                *t += start.elapsed().as_secs_f64();
+                let wall = start.elapsed().as_secs_f64();
+                let gpu = be.take_gpu_time();
+                *t += if gpu_clock { gpu.unwrap_or(wall) } else { wall };
             }
         };
 
@@ -1402,6 +1591,18 @@ impl Model {
         Ok((be.argmax_rows(&logits)?, hs))
     }
 
+    /// `forward_verify` returning every row's logits (`[n · vocab]`, float32
+    /// copies of the bf16 logits) instead of their argmax: for checking
+    /// sampled drafts.
+    pub fn forward_verify_logits(&self, st: &mut SeqState, ids: &[u32], ck: &mut VerifyCkpt) -> Result<(Vec<f32>, Tensor)> {
+        self.check_ids(ids)?;
+        let be = self.backend.as_ref();
+        let mut tm = Timings::default();
+        let hs = self.run_layers(st, ids, Some(ck), &mut tm, false)?;
+        let (x, _) = self.hc_read(&self.final_hc, &hs)?;
+        Ok((be.to_host_f32(&be.linear(&x, &self.lm_head)?)?, hs))
+    }
+
     /// `forward` returning the logits after every new token, row by row
     /// (`[n · vocab]`, float32 copies of the bf16 logits): for scoring a
     /// text (`quality`) and for checking sampled drafts.
@@ -1449,6 +1650,20 @@ impl Model {
     /// after each `ids` entry and this step's pre-mixer streams. Drafts only
     /// guess: whatever they say, the verify step decides the output.
     pub fn mtp_step(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<(Vec<u32>, Tensor)> {
+        let (am, hs, _) = self.mtp_run(ms, hidden, ids, p0, false)?;
+        Ok((am, hs))
+    }
+
+    /// `mtp_step` for sampled drafting: instead of each row's argmax, the
+    /// head's logits for the last row (`[vocab]`, float32 copies of the bf16
+    /// logits, always over the full vocabulary).
+    pub fn mtp_step_logits(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<(Vec<f32>, Tensor)> {
+        let (_, hs, lg) = self.mtp_run(ms, hidden, ids, p0, true)?;
+        Ok((lg.unwrap_or_default(), hs))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn mtp_run(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize, last_logits: bool) -> Result<(Vec<u32>, Tensor, Option<Vec<f32>>)> {
         self.check_ids(ids)?;
         let be = self.backend.as_ref();
         let c = &self.cfg;
@@ -1491,12 +1706,25 @@ impl Model {
             let y = be.moe(&x, &self.moe_params(mw))?;
             hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
         }
+        if last_logits {
+            let last = if n == 1 {
+                hs.clone()
+            } else {
+                let r = be.empty(hs.dtype, &[1, hs.cols()])?;
+                be.copy_rows(&r, 0, &hs, n - 1, 1)?;
+                r
+            };
+            let (x, _) = self.hc_read(&mtp.mixer, &last)?;
+            // the full head: a sampled draft's distribution must cover every token
+            let lg = be.to_host_f32(&be.linear(&x, &self.lm_head)?)?;
+            return Ok((Vec::new(), hs, Some(lg)));
+        }
         let (x, _) = self.hc_read(&mtp.mixer, &hs)?;
         let ids = match &mtp.head {
             Some((w, map)) => be.argmax_rows(&be.linear(&x, w)?)?.into_iter().map(|i| map[i as usize]).collect(),
             None => be.argmax_rows(&be.linear(&x, &self.lm_head)?)?,
         };
-        Ok((ids, hs))
+        Ok((ids, hs, None))
     }
 
     fn copy_tensor(&self, t: &Tensor) -> Result<Tensor> {
@@ -1672,8 +1900,8 @@ impl Model {
         let z = be.linear(x, &w.in_z)?;
         let b = be.linear(x, &w.in_b)?;
         let a = be.linear(x, &w.in_a)?;
-        let qkv = be.conv1d_causal(&qkv_in, &w.conv, conv_state, 1, true)?;
         let (g, beta) = be.deltanet_gates(&a, &b, &w.a_log, &w.dt_bias)?;
+        let qkv = be.conv1d_causal(&qkv_in, &w.conv, conv_state, 1, true)?;
         let o = be.delta_rule(&qkv, &g, &beta, rec, c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim)?;
         let o = be.gated_rms_norm(&o, &z, &w.norm, c.lin_v_dim, c.rms_norm_eps)?;
         self.dump(&format!("layer{li}.dn.normed"), &o);
@@ -1746,6 +1974,13 @@ impl Model {
         let be = self.backend.as_ref();
         let c = &self.cfg;
         let n = x.rows();
+        // the shared expert's input projections first, next to the router
+        // (all read only x; overlapped where the device can)
+        let (sg, sh_g, sh_u) = if timed {
+            (None, None, None)
+        } else {
+            (Some(be.linear_unary(x, &w.sh_gate_w, &[Unary::Sigmoid])?), Some(be.linear(x, &w.sh_gate)?), Some(be.linear(x, &w.sh_up)?))
+        };
         let t = Instant::now();
         let logits = be.linear(x, &w.router)?;
         if timed {
@@ -1760,19 +1995,28 @@ impl Model {
         let routed = be.moe_routed(x, &logits, &w.experts, c.experts_per_token, c.norm_topk_prob)?;
         self.dump(&format!("layer{li}.moe.routed"), &routed);
         if timed {
-            be.synchronize()?;
-            tm.moe_experts += t.elapsed().as_secs_f64();
+            tm.moe_experts += moe_clock(be, tm.gpu_clock, t)?;
         }
         let t = Instant::now();
-        let sg = be.unary(&be.linear(x, &w.sh_gate_w)?, Unary::Sigmoid)?;
-        let sh = be.swiglu(&be.linear(x, &w.sh_gate)?, &be.linear(x, &w.sh_up)?)?;
+        let sg = match sg {
+            Some(v) => v,
+            None => be.linear_unary(x, &w.sh_gate_w, &[Unary::Sigmoid])?,
+        };
+        let sh_g = match sh_g {
+            Some(v) => v,
+            None => be.linear(x, &w.sh_gate)?,
+        };
+        let sh_u = match sh_u {
+            Some(v) => v,
+            None => be.linear(x, &w.sh_up)?,
+        };
+        let sh = be.swiglu(&sh_g, &sh_u)?;
         let sh = be.linear(&sh, &w.sh_down)?;
         self.dump(&format!("layer{li}.moe.shared"), &sh);
         let sh = be.binary(&sh, &sg, Binary::Mul, Broadcast::RowScalar)?;
         let y = be.binary(&routed, &sh, Binary::Add, Broadcast::Same)?;
         if timed {
-            be.synchronize()?;
-            tm.moe_shared += t.elapsed().as_secs_f64();
+            tm.moe_shared += moe_clock(be, tm.gpu_clock, t)?;
         }
         Ok(y)
     }
@@ -1793,6 +2037,68 @@ impl Model {
         let conv = be.conv1d_causal(&gvn, &w.conv, conv_state, c.ngram_size, true)?;
         Ok((be.binary(&gv, &conv, Binary::Add, Broadcast::Same)?, gvn))
     }
+}
+
+fn load_mtp(l: &Loader, layers: usize, head: Option<(LinearWeight, Vec<u32>)>) -> Result<MtpWeights> {
+    let d = l.cfg.hidden_size;
+    let mut mtp_layers = Vec::new();
+    for i in 0..layers {
+        let p = format!("mtp.layers.{i}");
+        mtp_layers.push((
+            l.hyper(&format!("{p}.attn_hyper_connection"), true)?,
+            l.attention(&format!("{p}.self_attn"))?,
+            l.hyper(&format!("{p}.mlp_hyper_connection"), true)?,
+            l.moe(&format!("{p}.mlp"), false)?,
+        ));
+    }
+    Ok(MtpWeights {
+        fc_embedding: l.linear("mtp.fc_embedding", d, d)?,
+        fc_hidden: l.linear("mtp.fc_hidden", d, d)?,
+        pre_fc_norm_embedding: l.norm_unit("mtp.pre_fc_norm_embedding", d)?,
+        pre_fc_norm_hidden: l.norm_unit("mtp.pre_fc_norm_hidden", l.cfg.hc_hidden())?,
+        mixer: l.hyper("mtp.hyper_connection_mixer", false)?,
+        layers: mtp_layers,
+        head,
+    })
+}
+
+/// Expand an MLX affine matrix `[rows, cols]` to bf16 bits on the host
+/// (several threads; used for the embedding table).
+fn dequant_affine_rows(w: &TensorView, scales: &TensorView, biases: &TensorView, rows: usize, cols: usize) -> Result<Vec<u16>> {
+    if w.dtype != StDtype::U32 || w.shape.len() != 2 || w.shape[0] != rows || cols == 0 || (w.shape[1] * 32) % cols != 0 {
+        return Err(Error::model(format!("{}: unexpected packed shape {:?}", w.name, w.shape)));
+    }
+    let bits = w.shape[1] * 32 / cols;
+    if !(2..=8).contains(&bits) || scales.shape != biases.shape || scales.shape.len() != 2 || scales.shape[0] != rows || scales.shape[1] == 0 || cols % scales.shape[1] != 0 {
+        return Err(Error::model(format!("{}: unexpected scales/biases", w.name)));
+    }
+    if scales.dtype != StDtype::BF16 || biases.dtype != StDtype::BF16 {
+        return Err(Error::model(format!("{}: scales/biases are not bf16", w.name)));
+    }
+    let groups = scales.shape[1];
+    let group = cols / groups;
+    let row_bytes = cols * bits / 8;
+    let (wb, sb, bb) = (w.bytes(), scales.bytes(), biases.bytes());
+    let mut out = vec![0u16; rows * cols];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 64);
+    let per = rows.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (ci, chunk) in out.chunks_mut(per * cols).enumerate() {
+            s.spawn(move || {
+                for (ri, orow) in chunk.chunks_mut(cols).enumerate() {
+                    let r = ci * per + ri;
+                    let packed = &wb[r * row_bytes..(r + 1) * row_bytes];
+                    for (c, o) in orow.iter_mut().enumerate() {
+                        let g = r * groups + c / group;
+                        let sv = crate::numerics::bf16_to_f32(u16::from_le_bytes([sb[2 * g], sb[2 * g + 1]]));
+                        let bv = crate::numerics::bf16_to_f32(u16::from_le_bytes([bb[2 * g], bb[2 * g + 1]]));
+                        *o = crate::numerics::f32_to_bf16_bits(affine_value(packed, c, bits, sv, bv));
+                    }
+                }
+            });
+        }
+    });
+    Ok(out)
 }
 
 /// MoE routing on the host (moved to `fused`; kept here for existing callers).

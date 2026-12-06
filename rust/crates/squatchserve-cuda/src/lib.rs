@@ -593,6 +593,7 @@ impl CudaBackend {
             }
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("the CUDA backend runs NVFP4 only for MoE experts (dense NVFP4 layers aren't supported)")),
             LinearWeight::Quant { .. } => Err(Error::backend("integer weights (--weights q8 / q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
+            LinearWeight::Affine { .. } => Err(Error::backend("the CUDA backend doesn't read MLX-quantized weights (use the FP8 checkpoint)")),
         }
     }
 
@@ -980,7 +981,7 @@ impl Backend for CudaBackend {
         let _g = self.enter()?;
         let v = &w.view;
         let bytes: std::borrow::Cow<[u8]> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U8 | StDtype::U32, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
             (StDtype::BF16, DType::F32) => std::borrow::Cow::Owned(v.to_f32()?.iter().flat_map(|x| x.to_le_bytes()).collect()),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };

@@ -773,6 +773,7 @@ impl RocmBackend {
         let (m, k) = (w.out_features(), w.in_features());
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
+            LinearWeight::Affine { .. } => Err(Error::backend("MLX affine weights are only supported by the Metal and CPU backends")),
             LinearWeight::Bf16(t) if n <= GEMV_MAX_ROWS && k.is_multiple_of(8) => {
                 let name = match n {
                     1 => "gemv_n1",
@@ -846,6 +847,13 @@ fn shape2(t: &Tensor) -> (usize, usize) {
 }
 
 impl Backend for RocmBackend {
+    /// 1-2 rows give each row exactly what it gets alone (checked on the
+    /// Halo with 1 MTP draft, token-identical greedy output). 3-4 rows use
+    /// another kernel (`gemv_n4`), not yet checked: see MERGE-CHECK.md.
+    fn invariant_rows(&self) -> usize {
+        2
+    }
+
     fn name(&self) -> &'static str {
         "rocm"
     }

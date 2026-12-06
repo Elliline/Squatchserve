@@ -57,8 +57,8 @@ Deliberately not used, and why:
 
 | What | Version (machine) | License | Used by |
 |---|---|---|---|
-| Rust (rustup, official) | 1.100.1, pinned in `rust-toolchain.toml` (both) | MIT / Apache-2.0 | everything |
-| curl | system package (both) | curl license (MIT-style) | server: Hugging Face downloads |
+| Rust (rustup, official) | 1.100.1, pinned in `rust-toolchain.toml` (every machine) | MIT / Apache-2.0 | everything |
+| curl | system package (every machine) | curl license (MIT-style) | server: Hugging Face downloads |
 | CUDA toolkit: nvcc, cuBLAS | 13.0 on Sparky | NVIDIA CUDA EULA (proprietary; installed separately) | cuda crate only: nvcc builds the kernels, cuBLAS does the bf16 matrix products |
 | NVIDIA driver (libcuda) | 580.173 on Sparky | NVIDIA driver license (proprietary; installed separately) | cuda crate only |
 | Vulkan loader (libvulkan.so.1) and driver (Mesa RADV on Halo) | Fedora packages on Halo: vulkan-loader 1.4.341, mesa-vulkan-drivers 26.2.5 | Apache-2.0 (loader) / MIT (Mesa) | vulkan crate only, opened at run time |
@@ -66,18 +66,27 @@ Deliberately not used, and why:
 | HIP runtime (libamdhip64.so.7) | Fedora package rocm-hip 7.1.1 on Halo | MIT | rocm crate only, opened at run time |
 | rocBLAS (librocblas.so.5) | Fedora package rocblas 7.1.1 on Halo | MIT AND BSD-3-Clause | rocm crate only, opened at run time: bf16 matrix products for prompts |
 | hipcc (ROCm clang) | Fedora package hipcc rocm 7.1.1 on Halo | (Apache-2.0 WITH LLVM-exception OR NCSA) AND NCSA AND MIT | rocm crate build only; without it the checked-in code object `rocm/kernels/prebuilt/kernels.gfx1151.hsaco` is used |
+| Metal framework, libobjc (macOS system frameworks) | macOS 27.2 on the Studio | Apple system software (part of macOS; nothing installed) | metal crate only: GPU access, kernels compiled from source at start |
 
 The CUDA pieces are linked from the machine's own installation at build
 and run time and are not part of the SquatchServe repository. The Vulkan
 loader and driver are opened at run time (`dlopen`), so building the
 Vulkan crate needs neither. The same goes for ROCm: the HIP runtime and
-rocBLAS are opened at run time, nothing is linked. The Metal stub has no dependencies yet.
+rocBLAS are opened at run time, nothing is linked. The Metal backend adds
+no crates: Metal and the Objective-C runtime are called through
+hand-written declarations in `metal/src/ffi.rs`, and the kernels
+(`metal/src/kernels.metal`) are our own; nothing from MLX is used.
 
 ## Model and test data
 
 - Qwen/Qwen4-35B-A3B-FP8 (Apache-2.0), revision
   4d35041fcd017a5608bd83bb65388757919d029c: weights, `tiktoken.model`,
   `tokenizer_config.json`, `config.json`. Not in the repository.
+- Unsloth's MLX 4-bit upload of Qwen4-35B-A3B (Apache-2.0; its
+  `README.md` names Unsloth and base model Qwen/Qwen4-35B-A3B), revision
+  a24adf00bacd9ff46c46471bc98c6985fca48b9d, in `~/models/Qwen4-35B-A3B-MLX-4bit`
+  on the Studio: weights, `tokenizer.json`, `config.json`. Not in the
+  repository. It has no MTP head; drafting uses the FP8 checkpoint's.
 - `tests/reference/reference.json` was made with transformers 5.26.0
   (Apache-2.0) and PyTorch 2.14 inside the pinned vLLM container image
   `vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67`.

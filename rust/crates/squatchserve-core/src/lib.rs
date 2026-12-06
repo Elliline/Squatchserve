@@ -19,6 +19,7 @@ pub mod engine;
 pub mod error;
 pub mod fused;
 pub mod spec;
+pub mod spec_check;
 pub mod json;
 pub mod model;
 pub mod numerics;
@@ -29,6 +30,7 @@ pub mod reference;
 pub mod rollback;
 pub mod safetensors;
 pub mod sampling;
+pub mod speculative;
 pub mod tokenizer;
 pub mod weight_cache;
 

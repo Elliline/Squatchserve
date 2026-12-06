@@ -566,6 +566,7 @@ impl VulkanBackend {
         let cm = self.gpu.sh.coopmat && n >= CM_MIN_ROWS && k.is_multiple_of(32);
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
+            LinearWeight::Affine { .. } => Err(Error::backend("MLX affine weights are only supported by the Metal and CPU backends")),
             LinearWeight::Bf16(t) => {
                 if cm && let Some(we) = self.weight_exp(t)? {
                     let xe = self.row_scale(x, n, k)?;
@@ -623,6 +624,13 @@ impl VulkanBackend {
 }
 
 impl Backend for VulkanBackend {
+    /// 1-2 rows give each row exactly what it gets alone (checked on the
+    /// Halo with 1 MTP draft, token-identical greedy output). 3-4 rows use
+    /// another kernel (`gemv_n4`), not yet checked: see MERGE-CHECK.md.
+    fn invariant_rows(&self) -> usize {
+        2
+    }
+
     fn name(&self) -> &'static str {
         "vulkan"
     }

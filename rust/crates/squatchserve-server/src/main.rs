@@ -2,11 +2,13 @@
 //!
 //!   squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal]
 //!                [--models-dir ~/models] [--config-dir ~/.config/squatchserve]
-//!                [--max-context 262144] [--mtp 0-7|aN] [--no-mtp] [--weights bf16|fp8|q8|q4]
-//!                [--ple-prefetch auto|on|off] [--load NAME]
+//!                [--max-context 262144] [--no-mtp] [--mtp 0-7|aN] [--mtp-sampled-drafts 0-7]
+//!                [--mtp-dir DIR] [--weights bf16|fp8|q8|q4] [--ple-prefetch auto|on|off] [--load NAME]
 //!
 //! Settings can also come from SQUATCHSERVE_HOST, SQUATCHSERVE_BACKEND,
-//! SQUATCHSERVE_MODELS_DIR and SQUATCHSERVE_CONFIG_DIR.
+//! SQUATCHSERVE_MODELS_DIR, SQUATCHSERVE_CONFIG_DIR, SQUATCHSERVE_MTP,
+//! SQUATCHSERVE_MTP_SAMPLED, SQUATCHSERVE_WEIGHTS and SQUATCHSERVE_PLE_PREFETCH.
+//! Drafting defaults per backend: `squatchserve_core::spec::default_drafts`.
 
 use squatchserve_server::api::{App, Limits, Request};
 use squatchserve_server::hub::CurlHub;
@@ -33,6 +35,12 @@ pub struct Args {
     /// off); None: the backend's default.
     pub mtp_drafts: Option<usize>,
     pub mtp_adaptive: bool,
+    /// Drafts per step for sampled requests (Some(0) = off; None: the
+    /// backend's default), checked by speculative sampling (same output
+    /// distribution as without drafting).
+    pub mtp_sampled_drafts: Option<usize>,
+    /// Where to take the MTP head from if the model's files have none.
+    pub mtp_dir: Option<PathBuf>,
     /// How bf16 weights are kept (bf16 = exact; fp8, q8 = 8-bit and q4 = 4-bit: faster, lossy).
     pub weights: WeightFormat,
     pub load: Option<String>,
@@ -67,6 +75,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         ple_prefetch: PlePrefetch::from_env(),
         mtp_drafts: None,
         mtp_adaptive: false,
+        mtp_sampled_drafts: None,
+        mtp_dir: None,
         weights: match env_nonempty("SQUATCHSERVE_WEIGHTS") {
             Some(v) => WeightFormat::parse(&v).ok_or_else(|| "SQUATCHSERVE_WEIGHTS must be bf16, fp8, q8 or q4".to_string())?,
             None => WeightFormat::Bf16,
@@ -76,6 +86,13 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     if let Some(v) = env_nonempty("SQUATCHSERVE_MTP") {
         let (n, ad) = parse_mtp(&v).map_err(|e| format!("SQUATCHSERVE_MTP: {e}"))?;
         (a.mtp_drafts, a.mtp_adaptive) = (Some(n), ad);
+    }
+    if let Some(v) = env_nonempty("SQUATCHSERVE_MTP_SAMPLED") {
+        let (n, ad) = parse_mtp(&v).map_err(|e| format!("SQUATCHSERVE_MTP_SAMPLED: {e}"))?;
+        if ad {
+            return Err("SQUATCHSERVE_MTP_SAMPLED takes a fixed number of drafts (0-7)".into());
+        }
+        a.mtp_sampled_drafts = Some(n);
     }
     let mut i = 0;
     while i < argv.len() {
@@ -114,6 +131,14 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 let (n, ad) = parse_mtp(&value()?).map_err(|e| format!("{flag}: {e}"))?;
                 (a.mtp_drafts, a.mtp_adaptive) = (Some(n), ad);
             }
+            "--mtp-sampled-drafts" => {
+                let (n, ad) = parse_mtp(&value()?).map_err(|e| format!("{flag}: {e}"))?;
+                if ad {
+                    return Err("--mtp-sampled-drafts takes a fixed number of drafts (0-7)".into());
+                }
+                a.mtp_sampled_drafts = Some(n);
+            }
+            "--mtp-dir" => a.mtp_dir = Some(PathBuf::from(value()?)),
             "--load" => a.load = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other:?}")),
@@ -123,11 +148,11 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     if !backends::NAMES.contains(&a.backend.as_str()) {
         return Err(format!("unknown backend {:?}; choose one of {}", a.backend, backends::NAMES.join(", ")));
     }
-    if a.mtp_drafts.is_some_and(|n| n > 0) && !a.load_mtp {
-        return Err("--mtp needs the MTP head (drop --no-mtp)".into());
+    if (a.mtp_drafts.is_some_and(|n| n > 0) || a.mtp_sampled_drafts.is_some_and(|n| n > 0)) && !a.load_mtp {
+        return Err("--mtp / --mtp-sampled-drafts need the MTP head (drop --no-mtp)".into());
     }
     if !a.load_mtp {
-        a.mtp_drafts = Some(0);
+        (a.mtp_drafts, a.mtp_sampled_drafts) = (Some(0), Some(0));
     }
     if a.max_context < 1024 {
         return Err("--max-context must be at least 1024".into());
@@ -136,8 +161,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 const USAGE: &str = "usage: squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal] \
-[--models-dir DIR] [--config-dir DIR] [--max-context N] [--mtp 0-7|aN] [--no-mtp] [--weights bf16|fp8|q8|q4] \
-[--ple-prefetch auto|on|off] [--load NAME]";
+[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--mtp 0-7|aN] [--mtp-sampled-drafts 0-7] [--mtp-dir DIR] \
+[--weights bf16|fp8|q8|q4] [--ple-prefetch auto|on|off] [--load NAME]";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -170,10 +195,16 @@ fn main() {
         ple_prefetch: args.ple_prefetch,
         mtp_drafts: args.mtp_drafts,
         mtp_adaptive: args.mtp_adaptive,
+        mtp_sampled_drafts: args.mtp_sampled_drafts,
+        mtp_dir: args.mtp_dir.clone(),
         weights: args.weights,
         max_context: args.max_context,
         max_queue: 32,
+        log: Some(log.clone()),
     });
+    if args.mtp_dir.is_some() && (!args.load_mtp || (args.mtp_drafts == Some(0) && args.mtp_sampled_drafts == Some(0))) {
+        log.warn("--mtp-dir is only used while drafting is on (and without --no-mtp)");
+    }
     let app = Arc::new(App::new(paths, log.clone(), Arc::new(CurlHub::default()), loader, Limits::default()));
     if let Some(w) = app.hosts.add_configured_host(&args.host) {
         log.warn(&w);

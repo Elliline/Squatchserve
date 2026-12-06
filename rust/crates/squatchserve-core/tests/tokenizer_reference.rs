@@ -44,3 +44,22 @@ fn chat_prompts_match_qwen() {
         assert_eq!(ids, p.prompt_ids, "prompt {}", p.id);
     }
 }
+
+/// An MLX folder's tokenizer.json must give exactly the tokenizer of Qwen's
+/// tiktoken.model (both folders needed).
+#[test]
+#[ignore = "needs SQUATCHSERVE_MODEL_DIR (FP8) and SQUATCHSERVE_MLX_DIR"]
+fn hf_json_tokenizer_matches_tiktoken() {
+    use squatchserve_core::tokenizer::Tokenizer;
+    let a = Tokenizer::from_dir(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("FP8 folder").as_ref()).unwrap();
+    let b = Tokenizer::from_dir(std::env::var_os("SQUATCHSERVE_MLX_DIR").expect("MLX folder").as_ref()).unwrap();
+    assert_eq!(a.vocab_size(), b.vocab_size());
+    let r = squatchserve_core::reference::Reference::load(&squatchserve_core::reference::reference_dir()).unwrap();
+    for (text, plain, special) in &r.tokenizer_cases {
+        assert_eq!(&b.encode(text, false), plain, "{text:?}");
+        assert_eq!(&b.encode(text, true), special, "{text:?}");
+    }
+    for id in 0..a.vocab_size() as u32 {
+        assert_eq!(a.decode(&[id]), b.decode(&[id]), "token {id}");
+    }
+}

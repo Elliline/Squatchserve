@@ -250,3 +250,182 @@ fn scheduler_late_arrivals_match_alone() {
     }
     eprintln!("late arrivals: all three outputs identical to running alone");
 }
+
+/// Lossy weight formats against the exact model (perplexity, KL, top-1,
+/// fact answers) and their recorded baselines; see squatchserve_core::quality.
+/// CUDA runs FP8 (the default here; q8/q4 aren't supported by this backend):
+///   SQUATCHSERVE_QUALITY_MODES=fp8 (default) SQUATCHSERVE_QUALITY_OUT=<json>
+#[test]
+#[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn quality_against_baselines() {
+    let _gpu = one_at_a_time();
+    let backend = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let (reports, worse) = squatchserve_core::quality::run_from_env(backend, &mut std::io::stderr()).unwrap();
+    for r in &reports {
+        eprintln!("{}", squatchserve_core::quality::line(r));
+        for (id, ok, text) in &r.facts {
+            if !ok {
+                eprintln!("  {} {id}: fact missing in {text:?}", r.mode);
+            }
+        }
+    }
+    assert!(worse.is_empty(), "worse than the baseline: {worse:#?}");
+}
+
+/// MTP rollback: forced rejections at every position, 1-3 drafts, short and
+/// long prompts; the state after the rollback must equal, bit for bit, that
+/// of a sequence that only saw the kept tokens (see squatchserve_core::rollback).
+#[test]
+#[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_rollback_restores_state() {
+    let _gpu = one_at_a_time();
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let model = squatchserve_core::model::Model::load(dir.as_ref(), be, &squatchserve_core::model::LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
+    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], 3, 4).unwrap();
+    let (table, ok) = squatchserve_core::rollback::report(&cases);
+    println!("{table}");
+    assert!(ok, "a rollback left a different state");
+}
+
+/// Drafting through the engine (`Generator`, as the server decodes a
+/// request running alone) gives exactly the plain greedy tokens with 1-3
+/// drafts, on a short and a 3,500-token prompt (the Studio's test, shared
+/// in squatchserve_core::spec_check).
+#[test]
+#[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_drafting_matches_plain_greedy() {
+    let _gpu = one_at_a_time();
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let prompts = reference_prompts();
+    let short = prompts.iter().find(|p| p.0 == "prose").expect("prose prompt").1.clone();
+    let mut long = Vec::new();
+    while long.len() < 3500 {
+        for (_, p, o) in &prompts {
+            long.extend(p.iter().chain(o));
+        }
+    }
+    long.truncate(3500);
+    squatchserve_core::spec_check::greedy_drafting_matches_plain(&engine, &[("short", short), ("3,500 tokens", long)], 96).unwrap();
+}
+
+/// Sampled requests with drafting have exactly the plain sampling
+/// distribution (speculative sampling): the Studio's chi-square test,
+/// shared in squatchserve_core::spec_check. SQUATCHSERVE_SPEC_RUNS replies
+/// per setting (default 600).
+#[test]
+#[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_sampled_drafting_matches_plain_sampling() {
+    let _gpu = one_at_a_time();
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
+}
+
+/// A sampled request drafts while it runs alone and switches to batched
+/// decoding (no drafting) when others arrive. With temperature 0 and
+/// penalties the sampled path is deterministic (each distribution is one
+/// token), so the switch can be checked exactly: the request's tokens must
+/// equal plain decoding without drafting, both alone and with late arrivals.
+/// (A wrong handover of the state or of the penalties' history would show
+/// as a different token.)
+#[test]
+#[ignore = "needs an NVIDIA GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn scheduler_sampled_drafting_switch_matches_plain() {
+    let _gpu = one_at_a_time();
+    use squatchserve_core::chat::ChatOptions;
+    use squatchserve_core::engine::{Engine, Event, GenRequest, Scheduler, SchedulerConfig};
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::Reference;
+    use squatchserve_core::sampling::SamplingParams;
+    use std::sync::atomic::AtomicBool;
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let mut engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    engine.mtp_drafts_sampled = 2;
+    let engine = Arc::new(engine);
+    let params = SamplingParams { temperature: 0.0, repetition_penalty: 1.1, presence_penalty: 0.5, top_k: 20, ..SamplingParams::greedy() };
+    let mtp = engine.drafts_for(&params).expect("sampled drafting is on");
+    assert!(mtp.sampled, "temperature 0 with penalties must take the sampled path");
+    let refdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference");
+    let reference = Reference::load(&refdir).unwrap();
+    let reqs: Vec<GenRequest> = reference
+        .prompts
+        .iter()
+        .take(3)
+        .map(|p| GenRequest {
+            messages: p.messages.clone(),
+            tools: p.tools.clone(),
+            chat: ChatOptions { reasoning_effort: Some(p.effort), ..Default::default() },
+            sampling: Some(params.clone()),
+            max_tokens: 64,
+            stop: vec![],
+        })
+        .collect();
+    // plain decoding (no drafting) of each request's prompt
+    let plain: Vec<Vec<u32>> = reqs
+        .iter()
+        .map(|r| {
+            let (ids, _) = engine.prompt_ids(r).unwrap();
+            squatchserve_core::spec_check::reply(&engine, &ids, 64, &params, 1, None).unwrap().0
+        })
+        .collect();
+    let check = |what: &str, k: usize, out: &[u32]| {
+        assert!(!out.is_empty() && out.len() <= 64, "{what}: request {k} gave {} tokens", out.len());
+        assert_eq!(out, &plain[k][..out.len()], "{what}: request {k} differs from plain decoding");
+    };
+    let never = AtomicBool::new(false);
+    for (k, r) in reqs.iter().enumerate() {
+        let g = engine.generate(r, &never, &mut |_| {}).unwrap();
+        eprintln!("alone {k}: {} tokens, {} of {} drafts accepted", g.output_ids.len(), g.accepted, g.drafted);
+        assert!(g.drafted > 0, "request {k} didn't draft while alone");
+        check("alone", k, &g.output_ids);
+    }
+    let sched = Arc::new(Scheduler::start(engine.clone(), SchedulerConfig::default()));
+    let (note_tx, note_rx) = std::sync::mpsc::channel::<usize>();
+    let collect = |s: squatchserve_core::engine::Submission, note: Option<std::sync::mpsc::Sender<usize>>| {
+        std::thread::spawn(move || {
+            let mut texts = 0usize;
+            for e in s.events.iter() {
+                match e {
+                    Event::Text { .. } => {
+                        texts += 1;
+                        if let Some(n) = &note {
+                            let _ = n.send(texts);
+                        }
+                    }
+                    Event::Done(r) => return r,
+                    Event::Error(e) => panic!("request failed: {e}"),
+                    _ => {}
+                }
+            }
+            panic!("no result")
+        })
+    };
+    let a = collect(sched.submit(reqs[0].clone()).unwrap(), Some(note_tx));
+    let mut others = Vec::new();
+    for (k, after) in [(1usize, 3usize), (2, 12)] {
+        while let Ok(n) = note_rx.recv() {
+            if n >= after {
+                break;
+            }
+        }
+        others.push((k, collect(sched.submit(reqs[k].clone()).unwrap(), None)));
+    }
+    let ra = a.join().unwrap();
+    eprintln!("A with late arrivals: {} tokens, {} of {} drafts accepted before the switch", ra.output_ids.len(), ra.accepted, ra.drafted);
+    assert!(ra.drafted > 0, "A didn't draft before the others arrived");
+    check("late arrivals", 0, &ra.output_ids);
+    for (k, h) in others {
+        check("late arrivals", k, &h.join().unwrap().output_ids);
+    }
+    eprintln!("sampled drafting -> batched switch: all outputs identical to plain decoding");
+}

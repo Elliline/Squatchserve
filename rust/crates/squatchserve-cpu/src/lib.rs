@@ -337,6 +337,36 @@ impl<E: Elem> CpuBackend<E> {
                 });
                 Ok(transpose_cols(&cols, n, m))
             }
+            LinearWeight::Affine { w, scales, biases, bits, group, .. } => {
+                let (bits, group) = (*bits, *group);
+                if !(2..=8).contains(&bits) || group == 0 || k % group != 0 || (k * bits) % 32 != 0 {
+                    return Err(Error::backend("affine weight: unsupported bits or group size"));
+                }
+                let row_bytes = k * bits / 8;
+                let wb = self.buf(w)?.bytes().ok_or_else(|| Error::backend("affine weight without bytes"))?;
+                let sc: Vec<f32> = self.read(scales)?.into_iter().map(|v| v.f32()).collect();
+                let bi: Vec<f32> = self.read(biases)?.into_iter().map(|v| v.f32()).collect();
+                let groups = k / group;
+                if wb.len() < m * row_bytes || sc.len() < m * groups || bi.len() < m * groups {
+                    return Err(Error::backend("affine weight: sizes don't match its shape"));
+                }
+                let cols = self.par_map(m, n * m * k, |r| {
+                    let mut by_col = Vec::with_capacity(n * r.len());
+                    let mut wrow = vec![E::zero(); k];
+                    for j in r {
+                        let packed = &wb[j * row_bytes..(j + 1) * row_bytes];
+                        for (i, wv) in wrow.iter_mut().enumerate() {
+                            let g = j * groups + i / group;
+                            *wv = E::of32(affine_value(packed, i, bits, sc[g], bi[g]));
+                        }
+                        for t in 0..n {
+                            by_col.push(dot(&x[t * k..(t + 1) * k], &wrow).rb());
+                        }
+                    }
+                    by_col
+                });
+                Ok(transpose_cols(&cols, n, m))
+            }
         }
     }
 
@@ -427,7 +457,7 @@ impl<E: Elem> Backend for CpuBackend<E> {
         let v = &w.view;
         let (file, start, end) = v.mapping();
         match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) | (StDtype::F32, DType::F32) => {
+            (StDtype::BF16, DType::BF16) | (StDtype::F8E4M3 | StDtype::U8 | StDtype::U32, DType::U8) | (StDtype::F32, DType::F32) => {
                 Ok(Tensor::new(dtype, v.shape.clone(), Arc::new(CpuBuf::<E>::Mapped { file, start, end, dtype: v.dtype })))
             }
             (StDtype::BF16, DType::F32) => self.upload(HostData::F32(&v.to_f32()?), &v.shape),
