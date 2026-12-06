@@ -4,11 +4,12 @@
 //! - Kernels: `kernels/kernels.hip`, compiled to a code object by build.rs
 //!   (hipcc, or the checked-in prebuilt one) and loaded with the HIP module API.
 //! - The HIP runtime and rocBLAS are opened at run time (dlopen; see ffi.rs).
-//! - bf16 matrix products: rocBLAS (bf16 in, float32 accumulate, bf16 out).
-//! - FP8 experts stay FP8 on the GPU (31 GB instead of 63 GB). Small batches
-//!   (decoding) read them directly in `fp8_route_gemv`, turning each value
-//!   into the exact bf16 the reference uses; big batches (prompt reading)
-//!   expand one expert at a time to bf16 and use rocBLAS.
+//! - Decoding (up to 8 rows): our own GEMV kernels (bf16, FP8, int8/int4).
+//! - Prompts: rocBLAS (bf16 in, float32 accumulate, bf16 out) for linears;
+//!   the experts use `gemm_t64`, one grouped launch per projection.
+//! - FP8 experts stay FP8 on the GPU (31 GB instead of 63 GB); kernels turn
+//!   each value into the exact bf16 the reference uses. Routing happens on
+//!   the GPU while decoding (`moe_route`).
 //! - Memory: a simple caching pool, so the many small activation buffers of
 //!   a forward pass are reused instead of allocated each time.
 //!
@@ -52,10 +53,11 @@ struct Handles {
 unsafe impl Send for Handles {}
 unsafe impl Sync for Handles {}
 
-/// Device memory pool: freed buffers are kept by size and reused.
+/// Device memory pool: freed buffers are kept by size and reused. One lock
+/// for the lists and the byte count (two locks taken in different orders
+/// by `take` and `give` could deadlock).
 struct Pool {
-    free: Mutex<HashMap<usize, Vec<u64>>>,
-    cached: Mutex<usize>,
+    inner: Mutex<(HashMap<usize, Vec<u64>>, usize)>,
     ctx: usize,
 }
 
@@ -65,40 +67,50 @@ const ZEROS_POOL_MAX: usize = 64 << 20;
 
 impl Pool {
     fn take(&self, bytes: usize) -> Option<u64> {
-        let mut f = self.free.lock().ok()?;
-        let p = f.get_mut(&bytes)?.pop()?;
-        if let Ok(mut c) = self.cached.lock() {
-            *c -= bytes;
-        }
+        let mut g = self.inner.lock().ok()?;
+        let p = g.0.get_mut(&bytes)?.pop()?;
+        g.1 -= bytes;
         Some(p)
     }
     fn give(&self, ptr: u64, bytes: usize) {
-        let mut c = match self.cached.lock() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        if *c + bytes > POOL_LIMIT {
-            drop(c);
-            // SAFETY: ptr came from hipMalloc on this device; select it first.
-            unsafe {
-                hipSetDevice(self.ctx as i32);
-                hipFree(ptr as *mut c_void);
-            }
+        if let Ok(mut g) = self.inner.lock()
+            && g.1 + bytes <= POOL_LIMIT
+        {
+            g.1 += bytes;
+            g.0.entry(bytes).or_default().push(ptr);
             return;
         }
-        *c += bytes;
-        if let Ok(mut f) = self.free.lock() {
-            f.entry(bytes).or_default().push(ptr);
+        // SAFETY: ptr came from hipMalloc on this device; select it first.
+        unsafe {
+            hipSetDevice(self.ctx as i32);
+            hipFree(ptr as *mut c_void);
+        }
+    }
+    /// Free every cached buffer (before retrying an allocation that failed).
+    fn clear(&self) {
+        let ptrs: Vec<u64> = match self.inner.lock() {
+            Ok(mut g) => {
+                g.1 = 0;
+                g.0.drain().flat_map(|(_, v)| v).collect()
+            }
+            Err(_) => return,
+        };
+        // SAFETY: as in give.
+        unsafe {
+            hipSetDevice(self.ctx as i32);
+            for p in ptrs {
+                hipFree(p as *mut c_void);
+            }
         }
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        if let Ok(f) = self.free.lock() {
+        if let Ok(g) = self.inner.lock() {
             // SAFETY: all pointers came from hipMalloc on this device.
             unsafe { hipSetDevice(self.ctx as i32) };
-            for ptrs in f.values() {
+            for ptrs in g.0.values() {
                 for &p in ptrs {
                     unsafe { hipFree(p as *mut c_void) };
                 }
@@ -190,7 +202,7 @@ const FUNCS: &[&str] = &[
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "fp8_gemv", "moe_route", "moe_combine_fixed", "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8",
-    "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "quant_dequant", "f32_to_bf16", "gemm_t128", "gemm_t64", "qgemv4_route",
+    "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "gemm_t128", "gemm_t64", "qgemv4_route",
 ];
 
 /// Largest batch the bf16 GEMV handles (more rows: rocBLAS).
@@ -203,7 +215,6 @@ fn grid2(n: usize) -> (u32, u32) {
     if n <= 65535 { (n.max(1) as u32, 1) } else { (65535, n.div_ceil(65535) as u32) }
 }
 
-/// Output rows per block of the FP8 GEMV (measured on Halo with Vulkan's twin).
 /// Rows per block of the integer GEMVs: enough that a row's 16-byte chunks
 /// (`chunks`) roughly fill the 256/R threads it gets.
 fn quant_rows_per_group(chunks: usize) -> usize {
@@ -214,6 +225,7 @@ fn quant_rows_per_group(chunks: usize) -> usize {
     r
 }
 
+/// Output rows per block of the FP8 GEMV (measured on Halo with Vulkan's twin).
 fn fp8_rows_per_group(m: usize) -> usize {
     match m {
         0..=511 => 1,
@@ -262,7 +274,7 @@ impl RocmBackend {
             }
             let mut blas = std::ptr::null_mut();
             check_blas(rocblas_create_handle(&mut blas), "create")?;
-            let pool = Arc::new(Pool { free: Mutex::new(HashMap::new()), cached: Mutex::new(0), ctx: ordinal as usize });
+            let pool = Arc::new(Pool { inner: Mutex::new((HashMap::new(), 0)), ctx: ordinal as usize });
             let mut ring: *mut c_void = std::ptr::null_mut();
             check(hipHostMalloc(&mut ring, STAGING_BYTES, 0), "pinned staging memory")?;
             let staging = Mutex::new(Staging { base: ring as usize, cap: STAGING_BYTES, off: 0 });
@@ -279,14 +291,19 @@ impl RocmBackend {
 
     fn alloc_raw(&self, bytes: usize, pooled: bool) -> Result<RocmBuf> {
         let bytes = bytes.max(1).next_multiple_of(256);
-        if pooled {
-            if let Some(ptr) = self.pool.take(bytes) {
-                return Ok(RocmBuf { ptr, bytes, pool: Some(self.pool.clone()), ctx: self.h.ordinal as usize });
-            }
+        if pooled && let Some(ptr) = self.pool.take(bytes) {
+            return Ok(RocmBuf { ptr, bytes, pool: Some(self.pool.clone()), ctx: self.h.ordinal as usize });
         }
         let mut raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: valid out-pointer; the device is selected (callers hold `enter`).
-        let r = unsafe { hipMalloc(&mut raw, bytes) };
+        let mut r = unsafe { hipMalloc(&mut raw, bytes) };
+        if r != HIP_SUCCESS || raw.is_null() {
+            // out of memory: give back the pool's cached buffers and try once more
+            self.pool.clear();
+            raw = std::ptr::null_mut();
+            // SAFETY: as above.
+            r = unsafe { hipMalloc(&mut raw, bytes) };
+        }
         let ptr = raw as u64;
         if r != HIP_SUCCESS || raw.is_null() {
             return Err(Error::backend(format!(
@@ -367,7 +384,7 @@ impl RocmBackend {
             })
             .collect();
         let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v.as_mut_ptr() as *mut c_void).collect();
-        // SAFETY: argument types match the kernel signature (see kernels.cu); every
+        // SAFETY: argument types match the kernel signature (see kernels.hip); every
         // pointer argument is a live device allocation held by the caller.
         check(
             unsafe { hipModuleLaunchKernel(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
@@ -457,43 +474,6 @@ impl RocmBackend {
         )
     }
 
-    /// y[n, m] = x[n, k] · w[m, k]ᵀ, all float32.
-    fn gemm_f32(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
-        let (alpha, beta) = (1.0f32, 0.0f32);
-        // SAFETY: device pointers sized n*k, m*k and n*m float32 by the caller.
-        check_blas(
-            unsafe {
-                rocblas_gemm_ex(
-                    self.h.blas,
-                    ROCBLAS_OPERATION_TRANSPOSE,
-                    ROCBLAS_OPERATION_NONE,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    &alpha as *const f32 as *const c_void,
-                    w as *const c_void,
-                    ROCBLAS_DATATYPE_F32_R,
-                    k as i32,
-                    x as *const c_void,
-                    ROCBLAS_DATATYPE_F32_R,
-                    k as i32,
-                    &beta as *const f32 as *const c_void,
-                    y as *const c_void,
-                    ROCBLAS_DATATYPE_F32_R,
-                    m as i32,
-                    y as *mut c_void,
-                    ROCBLAS_DATATYPE_F32_R,
-                    m as i32,
-                    ROCBLAS_DATATYPE_F32_R,
-                    ROCBLAS_GEMM_ALGO_STANDARD,
-                    0,
-                    0,
-                )
-            },
-            "gemm (float32)",
-        )
-    }
-
     fn dequant(&self, w: &Tensor, scale: &Tensor, block: [usize; 2], out: u64) -> Result<()> {
         let (m, k) = (w.shape[0], w.shape[1]);
         self.launch(
@@ -504,9 +484,6 @@ impl RocmBackend {
         )
     }
 
-    /// FP8 matrix-vector products, one per route (see `fp8_gemv` in kernels.hip);
-    /// `rows`/`experts` are device u32 arrays, `wtab`/`stab` per-expert pointer tables.
-    #[allow(clippy::too_many_arguments)]
     /// One matrix-vector product per route with packed experts (FP8 or int4):
     /// `which` 0 gate, 1 up, 2 down.
     #[allow(clippy::too_many_arguments)]
@@ -534,6 +511,8 @@ impl RocmBackend {
         )
     }
 
+    /// FP8 matrix-vector products, one per route (see `fp8_gemv` in kernels.hip);
+    /// `rows`/`experts` are device u32 arrays, `wtab`/`stab` per-expert pointer tables.
     #[allow(clippy::too_many_arguments)]
     fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, b: [usize; 2]) -> Result<()> {
         if k.is_multiple_of(16) && b[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
@@ -566,7 +545,7 @@ impl RocmBackend {
                 self.launch(name, grid2(m), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(t)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)])
             }
             LinearWeight::Bf16(t) => self.gemm(x, n, k, self.ptr(t)?, m, y),
-            LinearWeight::Fp8Block { w, scale, block } if n <= ROUTE_GEMV_MAX => {
+            LinearWeight::Fp8Block { w, scale, block } if n <= ROUTE_GEMV_MAX && k % 4 == 0 && block[1] % 4 == 0 => {
                 // one "route" per row, all with expert 0 = this weight
                 let wp = self.stage(&self.ptr(w)?.to_le_bytes())?;
                 let sp = self.stage(&self.ptr(scale)?.to_le_bytes())?;
@@ -594,18 +573,9 @@ impl RocmBackend {
                     let r = quant_rows_per_group(k / per);
                     return self.launch(name, grid2(m.div_ceil(r)), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32), Arg::I(r as i32)]);
                 }
-                if k.is_multiple_of(16) {
-                    return self.tile_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group));
-                }
-                // otherwise: float32 weights (q · scale, unrounded) and
-                // inputs, a float32 rocBLAS product, then one rounding to bf16
-                let wf = self.alloc_raw(m * k * 4, true)?;
-                self.launch("quant_dequant", Self::grid_for(m * k), 256, &[Arg::P(wf.ptr), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32), Arg::I(*bits as i32)])?;
-                let xf = self.alloc_raw(n * k * 4, true)?;
-                self.launch("bf16_to_f32", Self::grid_for(n * k), 256, &[Arg::P(xf.ptr), Arg::P(x), Arg::Z((n * k) as u64)])?;
-                let yf = self.alloc_raw(n * m * 4, true)?;
-                self.gemm_f32(xf.ptr, n, k, wf.ptr, m, yf.ptr)?;
-                self.launch("f32_to_bf16", Self::grid_for(n * m), 256, &[Arg::P(y), Arg::P(yf.ptr), Arg::Z((n * m) as u64)])
+                // prompts: the tiled GEMM reads the integers directly (the
+                // layout check above guarantees k % 16 == 0)
+                self.tile_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group))
             }
             LinearWeight::Fp8Block { w, scale, block } => {
                 let tmp = self.alloc_raw(m * k * 2, true)?;
@@ -723,7 +693,7 @@ impl Backend for RocmBackend {
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
         // every projection FP8, or every one int4 with the same group
         let mut kind: Option<(u32, usize)> = None;
-        let mut all_fp8 = true;
+        let mut packable = true;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
                 let (k, wt, sc) = match lw {
@@ -740,19 +710,19 @@ impl Backend for RocmBackend {
                         ((4, *group), w, scale)
                     }
                     _ => {
-                        all_fp8 = false;
+                        packable = false;
                         continue;
                     }
                 };
                 if *kind.get_or_insert(k) != k {
-                    all_fp8 = false;
+                    packable = false;
                 }
                 cols[2 * i].push(self.ptr(wt)?);
                 cols[2 * i + 1].push(self.ptr(sc)?);
             }
         }
         let quant = kind.unwrap_or((0, 0));
-        let packed = match (all_fp8, meta) {
+        let packed = match (packable, meta) {
             (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (quant.0 != 0 || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<RocmBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -824,6 +794,9 @@ impl Backend for RocmBackend {
         let _g = self.enter()?;
         check_same_shape(x, z, "gated_rms_norm")?;
         let (n, c) = shape2(x);
+        if group == 0 || c % group != 0 {
+            return Err(Error::backend("gated_rms_norm: columns not a multiple of the group"));
+        }
         let out = self.act(&[n, c])?;
         self.launch(
             "gated_rms_norm",
@@ -926,6 +899,9 @@ impl Backend for RocmBackend {
         let _g = self.enter()?;
         check_same_shape(x, w, "hc_mix")?;
         let (n, c) = shape2(x);
+        if streams == 0 || c % streams != 0 {
+            return Err(Error::backend("hc_mix: columns not a multiple of the streams"));
+        }
         let d = c / streams;
         let out = self.act(&[n, d])?;
         self.launch("hc_mix", Self::grid_for(n * d), 256, &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(x)?), Arg::P(self.ptr(w)?), Arg::I(n as i32), Arg::I(streams as i32), Arg::I(d as i32)])?;
@@ -953,6 +929,9 @@ impl Backend for RocmBackend {
         let _g = self.enter()?;
         let (n, c) = shape2(x);
         let (wc, k) = shape2(w);
+        if k == 0 {
+            return Err(Error::backend("conv1d: empty kernel"));
+        }
         let hist = (k - 1) * dilation;
         if wc != c || state.cols() != c || state.rows() != hist {
             return Err(Error::backend("conv1d: shapes don't fit"));
@@ -996,7 +975,7 @@ impl Backend for RocmBackend {
         if dk != 128 || dv != 128 {
             return Err(Error::backend(format!("the ROCm delta-rule kernel supports head size 128 (got key {dk}, value {dv})")));
         }
-        if c != 2 * hk * dk + hv * dv || state.numel() != hv * dk * dv {
+        if hk == 0 || !hv.is_multiple_of(hk) || c != 2 * hk * dk + hv * dv || state.numel() != hv * dk * dv {
             return Err(Error::backend("delta_rule: shapes don't fit"));
         }
         let out = self.act(&[n, hv * dv])?;
@@ -1012,7 +991,7 @@ impl Backend for RocmBackend {
     fn rope(&self, x: &Tensor, positions: &[u32], head_dim: usize, rot_dim: usize, inv_freq: &[f32]) -> Result<Tensor> {
         let _g = self.enter()?;
         let (n, c) = shape2(x);
-        if positions.len() != n || c % head_dim != 0 || inv_freq.len() * 2 != rot_dim {
+        if positions.len() != n || head_dim == 0 || c % head_dim != 0 || rot_dim > head_dim || inv_freq.len() * 2 != rot_dim {
             return Err(Error::backend("rope: shapes don't fit"));
         }
         let pb = self.upload_u32(positions)?;
@@ -1052,14 +1031,17 @@ impl Backend for RocmBackend {
     ) -> Result<Tensor> {
         let _g = self.enter()?;
         let (n, qc) = shape2(q);
-        if qc != heads * head_dim || queries.len() != n || head_dim % 32 != 0 || head_dim > 512 {
+        if qc != heads * head_dim || queries.len() != n || head_dim % 32 != 0 || head_dim > 512 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
             return Err(Error::backend("attention: shapes don't fit (head size must be a multiple of 32, at most 512)"));
+        }
+        if k_cache.cols() != kv_heads * head_dim || v_cache.cols() != kv_heads * head_dim {
+            return Err(Error::backend("attention: cache width doesn't fit"));
         }
         let mut keys: Vec<u32> = Vec::new();
         let mut off: Vec<u32> = vec![0];
         for qr in queries {
             let ks = selected_keys(qr, group_size);
-            if ks.iter().any(|&p| p >= k_cache.rows()) {
+            if ks.iter().any(|&p| p >= k_cache.rows() || p >= v_cache.rows()) {
                 return Err(Error::backend("attention: key outside the cache"));
             }
             keys.extend(ks.iter().map(|&p| p as u32));

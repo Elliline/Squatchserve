@@ -109,7 +109,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     if !backends::NAMES.contains(&a.backend.as_str()) {
         return Err(format!("unknown backend {:?}; choose one of {}", a.backend, backends::NAMES.join(", ")));
     }
-    if a.mtp_drafts > 4 {
+    if a.mtp_drafts > squatchserve_core::engine::MAX_MTP_DRAFTS {
         return Err("--mtp must be 0 (off) to 4 drafts".into());
     }
     if a.mtp_drafts > 0 && !a.load_mtp {

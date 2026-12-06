@@ -745,24 +745,6 @@ QGEMV(qgemv4_n1, 1, 4)
 QGEMV(qgemv4_n2, 2, 4)
 QGEMV(qgemv4_n4, 4, 4)
 QGEMV(qgemv4_n8, 8, 4)
-// Expand integer weights to float32 for rocBLAS (prompts): out = q * scale (not rounded).
-__global__ void quant_dequant(float* out, const uint8_t* w, const float* scale, int m, int k, int group, int bits) {
-    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < (size_t)m * k; idx += (size_t)gridDim.x * blockDim.x) {
-        size_t r = idx / k, c = idx % k;
-        int q;
-        if (bits == 8) q = (int8_t)w[idx];
-        else {
-            uint8_t b = w[r * (k / 2) + c / 2];
-            int nib = (c & 1) ? (b >> 4) : (b & 15);
-            q = (nib ^ 8) - 8;
-        }
-        out[idx] = (float)q * scale[r * (k / group) + c / group];
-    }
-}
-// float32 -> bf16 (round to nearest even)
-__global__ void f32_to_bf16(bf16* out, const float* x, size_t n) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) out[i] = f2b(x[i]);
-}
 }  // extern "C"
 
 // ---------------------------------------------------------------- tiled GEMM (prompts)

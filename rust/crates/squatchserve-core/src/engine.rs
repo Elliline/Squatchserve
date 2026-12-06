@@ -309,6 +309,9 @@ pub struct Generator<'a> {
     pub accepted: usize,
 }
 
+/// Most drafts per step (the server's `--mtp` limit too).
+pub const MAX_MTP_DRAFTS: usize = 4;
+
 struct MtpRun {
     ms: MtpState,
     drafts: usize,
@@ -322,9 +325,15 @@ struct MtpRun {
 
 impl<'a> Generator<'a> {
     pub fn new(engine: &'a Engine, room: usize) -> Result<Generator<'a>> {
+        // at most MAX_MTP_DRAFTS (the batched kernels give the same numbers
+        // as one row only up to a few rows); verifying drafts may write up
+        // to `drafts + 1` positions past the last token, so the caches get
+        // that much extra room instead of growing (doubling) at the end
+        let drafts = engine.mtp_drafts.min(MAX_MTP_DRAFTS);
+        let room = room + if drafts > 0 { drafts + 1 } else { 0 };
         let st = engine.model.new_state(room)?;
-        let mtp = if engine.mtp_drafts > 0 {
-            engine.model.new_mtp_state(room)?.map(|ms| MtpRun { ms, drafts: engine.mtp_drafts.min(8), rows: None, p0: 0, next: Vec::new() })
+        let mtp = if drafts > 0 {
+            engine.model.new_mtp_state(room)?.map(|ms| MtpRun { ms, drafts, rows: None, p0: 0, next: Vec::new() })
         } else {
             None
         };

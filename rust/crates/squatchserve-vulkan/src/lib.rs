@@ -64,8 +64,6 @@ fn shape2(t: &Tensor) -> (usize, usize) {
     (t.rows(), t.cols())
 }
 
-/// Output rows per FP8 GEMV workgroup (the rest of the 8 subgroups split
-/// each row's k range); measured on Halo with the model's expert shapes.
 /// Rows per workgroup of the integer GEMVs: enough that a row's 16-byte
 /// chunks (`chunks`) roughly fill the 256/R threads it gets.
 fn quant_rows_per_group(chunks: usize) -> usize {
@@ -76,6 +74,8 @@ fn quant_rows_per_group(chunks: usize) -> usize {
     r
 }
 
+/// Output rows per FP8 GEMV workgroup (the rest of the 8 subgroups split
+/// each row's k range); measured on Halo with the model's expert shapes.
 fn fp8_rows_per_group(m: usize) -> usize {
     match m {
         0..=511 => 1,
@@ -338,8 +338,11 @@ impl Backend for VulkanBackend {
 
     fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
         let numel: usize = shape.iter().product();
-        // caches are long-lived: not pooled
-        let b = self.gpu.alloc(numel * dsize(dtype), false)?;
+        // Big buffers (caches) get their own place; small ones (the per-step
+        // undo snapshots of MTP) come from the pool, so drafting doesn't
+        // churn through fresh memory every step.
+        let bytes = numel * dsize(dtype);
+        let b = self.gpu.alloc(bytes, bytes < (64 << 20))?;
         self.gpu.zero(&b)?;
         Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
     }
@@ -368,7 +371,7 @@ impl Backend for VulkanBackend {
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
         // every projection FP8, or every one int4 with the same group
         let mut kind: Option<(u32, usize)> = None;
-        let mut all_fp8 = true;
+        let mut packable = true;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
                 let (k, wt, sc) = match lw {
@@ -385,19 +388,19 @@ impl Backend for VulkanBackend {
                         ((4, *group), w, scale)
                     }
                     _ => {
-                        all_fp8 = false;
+                        packable = false;
                         continue;
                     }
                 };
                 if *kind.get_or_insert(k) != k {
-                    all_fp8 = false;
+                    packable = false;
                 }
                 cols[2 * i].push(self.ptr(wt)?);
                 cols[2 * i + 1].push(self.ptr(sc)?);
             }
         }
         let quant = kind.unwrap_or((0, 0));
-        let packed = match (all_fp8, meta) {
+        let packed = match (packable, meta) {
             (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (quant.0 != 0 || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<VkBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();

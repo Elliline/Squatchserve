@@ -313,6 +313,32 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
             ra => c.compare(&name, ra, c.b.moe_routed(&mxb, &lb, &qsb, 3, true), true),
         }
     }
+
+    // more linear shapes (added last, so the cases above keep their inputs):
+    // 2 rows (MTP's verify step with one draft), 8 rows (the largest GEMV
+    // batch), 130 rows (two tiles), outputs not a multiple of 128
+    for (rows, k, m) in [(2usize, 512usize, 200usize), (8, 256, 200), (130, 256, 200)] {
+        let (xa, xb) = c.bf(&[rows, k], 1.0)?;
+        let (wa, wb) = c.bf(&[m, k], 0.05)?;
+        c.compare(&format!("linear bf16 {rows}x{k}->{m}"), c.a.linear(&xa, &LinearWeight::Bf16(wa)), c.b.linear(&xb, &LinearWeight::Bf16(wb)), true);
+        let (fa, fb) = c.fp8(m, k, [128, 128])?;
+        c.compare(&format!("linear fp8 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
+        for (bits, group) in [(8u32, 128usize), (4, 32)] {
+            let (qa, qb) = c.quant(m, k, bits, group)?;
+            let name = format!("linear q{bits} {rows}x{k}->{m}");
+            match c.a.linear(&xa, &qa) {
+                Err(e) if e.message.contains("not supported") => c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
+                ra => c.compare(&name, ra, c.b.linear(&xb, &qb), true),
+            }
+        }
+    }
+    // attention for a prompt-sized batch (more than 16 query rows: the
+    // unchunked path on Vulkan)
+    let qn = 20usize;
+    let (pqa, pqb) = c.bf(&[qn, h * hd], 1.0)?;
+    let pq: Vec<AttnQuery> = (0..qn).map(|i| AttnQuery { pos: 30 + i, keys: KeySelection::Causal }).collect();
+    c.compare("attention 20 rows", c.a.attention(&pqa, &kca, &vca, &pq, h, hkv, hd, 4, 0.0625), c.b.attention(&pqb, &kcb, &vcb, &pq, h, hkv, hd, 4, 0.0625), true);
+
     let _ = c.f32s(&[0.0], &[1]);
     Ok(c.out)
 }

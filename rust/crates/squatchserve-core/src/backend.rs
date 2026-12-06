@@ -105,8 +105,9 @@ pub enum LinearWeight {
     /// the reference gets when it dequantizes the checkpoint at load time.
     Fp8Block { w: Tensor, scale: Tensor, block: [usize; 2] },
     /// Signed integers of `bits` (8 or 4) with one float32 scale per `group`
-    /// columns of a row: `y[r, o] = rb(Σ_g scale[o, g] · Σ_{i in g} x[r, i] · q[o, i])`
-    /// (float32 sums in any order). A lossy format chosen at load
+    /// columns of a row: `y[r, o] = rb(Σ_i x[r, i] · q[o, i] · scale[o, i / group])`
+    /// in float32, with the sums in any order and the scale applied per
+    /// weight or once per group's partial sum (both are float32-close). A lossy format chosen at load
     /// (`model::WeightFormat::Q8` / `Q4`), never in the checkpoint, so the
     /// weight `q · scale` is not rounded to bf16. `w` is U8 `[out, cols·bits/8]`:
     /// int8 two's complement, or int4 two's complement two per byte (low

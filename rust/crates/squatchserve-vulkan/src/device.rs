@@ -57,6 +57,8 @@ pub struct Shared {
     pub max_alloc: u64,
     /// Nanoseconds per timestamp tick (0: no timestamps on this queue).
     pub ts_period: f32,
+    /// maxComputeWorkGroupCount: dispatches above it are refused, never cut short
+    pub max_groups: [u32; 3],
     /// (memory, buffer) pairs whose last user is gone; freed at the next full
     /// wait, when the GPU is known to be done with them.
     graveyard: Mutex<Vec<(vk::DeviceMemory, vk::Buffer)>>,
@@ -389,6 +391,7 @@ impl Gpu {
                 heap_size,
                 max_alloc,
                 ts_period: if qprops[qfam as usize].timestamp_valid_bits > 0 { props.limits.timestamp_period } else { 0.0 },
+                max_groups: props.limits.max_compute_work_group_count,
                 graveyard: Mutex::new(Vec::new()),
             });
             let d = &sh.dev;
@@ -662,6 +665,10 @@ impl Gpu {
     /// Record one dispatch of `name` with `groups` workgroups.
     pub fn dispatch(&self, name: &str, groups: (u32, u32, u32), args: &[Arg]) -> Result<()> {
         let (&kname, &(pipe, layout)) = self.pipes.get_key_value(name).ok_or_else(|| Error::backend(format!("no shader {name}")))?;
+        let mg = self.sh.max_groups;
+        if groups.0 > mg[0] || groups.1 > mg[1] || groups.2 > mg[2] {
+            return Err(Error::backend(format!("{name}: {groups:?} workgroups is more than this GPU allows ({mg:?}); use a shorter prompt chunk")));
+        }
         let mut pc = [0u8; PUSH_BYTES];
         if args.len() * 8 > PUSH_BYTES {
             return Err(Error::backend(format!("{name}: too many arguments")));
@@ -675,16 +682,16 @@ impl Gpu {
             }
         }
         let mut s = self.stream.lock().map_err(|_| Error::backend("Vulkan stream lock poisoned"))?;
-        if s.prof.as_ref().is_some_and(|p| p.used >= p.cap) {
-            self.wait_all(&mut s)?;
-        }
+        // (no flush when the profiler's query pool is full: waiting here, in
+        // the middle of an op, would free staging memory the op still uses;
+        // dispatches past the pool's size are simply not timed)
         let cmd = self.begin(&mut s)?;
         self.barrier(cmd);
         // SAFETY: recording under the lock; the push-constant range covers PUSH_BYTES;
         // query indices are below the pool size.
         unsafe {
             let d = &self.sh.dev;
-            let q = s.prof.as_mut().map(|p| {
+            let q = s.prof.as_mut().filter(|p| p.used < p.cap).map(|p| {
                 p.used += 1;
                 p.names.push(kname);
                 (p.pool, 2 * (p.used - 1))
