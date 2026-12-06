@@ -77,10 +77,9 @@ fn long_attention_matches_the_cpu_backend() {
         let (a, b) = (run(&gpu), run(&cpu));
         if nq == 24 {
             // the shared-head prompt kernel gives exactly what the per-head one gives
-            // SAFETY (set_var): this test is the only one in the binary that reads this variable.
-            unsafe { std::env::set_var("SQUATCHSERVE_ATTN_SIMPLE", "1") };
+            gpu.attn_simple.store(true, std::sync::atomic::Ordering::Relaxed);
             let simple = run(&gpu);
-            unsafe { std::env::remove_var("SQUATCHSERVE_ATTN_SIMPLE") };
+            gpu.attn_simple.store(false, std::sync::atomic::Ordering::Relaxed);
             let same = a.iter().zip(&simple).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
             assert_eq!(same, a.len(), "prompt attention kernels differ in {} values", a.len() - same);
         }
@@ -98,7 +97,7 @@ fn long_attention_matches_the_cpu_backend() {
 fn gpu_group_choice_matches_the_host() {
     use squatchserve_core::backend::*;
     let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
-    let (h, hkv, hd, cap, gs, budget) = (16usize, 2usize, 256usize, 3200usize, 4usize, 100usize);
+    let (h, hkv, hd, cap, gs, budget) = (16usize, 2usize, 256usize, 5200usize, 4usize, 100usize);
     let mut seed = 11u64;
     let mut next = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -106,12 +105,13 @@ fn gpu_group_choice_matches_the_host() {
     };
     let k: Vec<u16> = (0..cap * hkv * hd).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 1000) as f32 / 250.0 - 2.0)).collect();
     let v: Vec<u16> = (0..cap * hkv * hd).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 1000) as f32 / 250.0 - 2.0)).collect();
-    let positions = [3001usize, 2999, 350, 401];
+    // 5101: 1,275 groups (more than one 1,024-wide block in the select)
+    let positions = [5101usize, 3001, 2999, 350, 401];
     let q: Vec<u16> = (0..positions.len() * h * hd).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 1000) as f32 / 250.0 - 2.0)).collect();
     let ncols = (positions[0] + 1) / gs;
-    // few distinct values: many equal scores at the cut-off (and some -0.0)
-    let vals = [0.0f32, -0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
-    let scores: Vec<f32> = (0..positions.len() * ncols).map(|_| vals[(next() % 7) as usize]).collect();
+    // few distinct values: many equal scores at the cut-off (and some -0.0, NaN, inf)
+    let vals = [0.0f32, -0.0, 0.5, 1.0, 1.5, 2.0, 2.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let scores: Vec<f32> = (0..positions.len() * ncols).map(|_| vals[(next() % 10) as usize]).collect();
     let kt = gpu.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
     let vt = gpu.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
     let qt = gpu.upload(HostData::Bf16(&q), &[positions.len(), h * hd]).unwrap();
@@ -137,4 +137,58 @@ fn gpu_group_choice_matches_the_host() {
     let (a, b) = (gpu.to_host_f32(&on_gpu).unwrap(), gpu.to_host_f32(&on_host).unwrap());
     let differ = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
     assert_eq!(differ, 0, "{differ} of {} values differ", a.len());
+}
+
+/// MTP drafting gives exactly the tokens of plain greedy decoding, with 1, 2
+/// and 3 drafts, for a short prompt and one of 3,500 tokens (past 2,048 the
+/// indexer chooses key groups, and rejected drafts can leave half-written
+/// groups behind for the rollback to clean up). Prompts are the reference
+/// conversations' own tokens (varied text, so drafts are often rejected).
+///   SQUATCHSERVE_MODEL_DIR=<FP8 folder> (or an MLX folder with
+///   SQUATCHSERVE_MTP_DIR=<FP8 folder>) cargo test --release -p squatchserve-metal -- --ignored mtp
+#[test]
+#[ignore = "needs the metal device and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_drafting_matches_plain_greedy() {
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    use squatchserve_core::sampling::argmax;
+    let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
+    let mtp_dir = std::env::var_os("SQUATCHSERVE_MTP_DIR").map(std::path::PathBuf::from);
+    let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let engine = Engine::load(&dir, backend, &LoadOptions { load_mtp: true, mtp_dir }).expect("load");
+    assert!(engine.model.mtp.is_some(), "no MTP head (set SQUATCHSERVE_MTP_DIR for MLX files)");
+    let r = Reference::load(&reference_dir()).expect("reference");
+    let short = r.prompts.iter().find(|p| p.id == "prose").expect("prose prompt").prompt_ids.clone();
+    let mut long = Vec::new();
+    while long.len() < 3500 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(3500);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let n = 96;
+    for (name, ids) in [("short", &short), ("3,500 tokens", &long)] {
+        let mut st = engine.model.new_state(ids.len() + n + 8).unwrap();
+        let mut id = argmax(&engine.prefill(&mut st, ids, None).unwrap());
+        let mut plain = vec![id];
+        while plain.len() < n {
+            id = argmax(&engine.model.forward(&mut st, &[id], None).unwrap());
+            plain.push(id);
+        }
+        for drafts in 1..=3 {
+            let mut st = engine.model.new_state(ids.len() + n + 8).unwrap();
+            let mut dec = engine.prefill_mtp(&mut st, ids, drafts, &cancel).unwrap();
+            let mut out = Vec::new();
+            while out.len() < n {
+                out.extend(engine.mtp_step(&mut st, &mut dec).unwrap());
+            }
+            out.truncate(n);
+            let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+            eprintln!("{name}, {drafts} drafts: {} of {} drafts accepted; same as plain for {same} of {n} tokens", dec.accepted, dec.steps * drafts);
+            assert_eq!(out, plain, "{name}, {drafts} drafts: differs from plain greedy at token {same}");
+            assert!(dec.accepted < dec.steps * drafts, "{name}: no draft was ever rejected, so rollback went untested");
+        }
+    }
 }

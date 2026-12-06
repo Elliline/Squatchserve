@@ -31,6 +31,8 @@ pub struct EngineLoader {
     pub mtp_dir: Option<std::path::PathBuf>,
     pub max_context: usize,
     pub max_queue: usize,
+    /// Where to warn that drafting is off for a model without an MTP head.
+    pub log: Option<Arc<log::Log>>,
 }
 
 pub struct LoadedEngine {
@@ -65,6 +67,11 @@ impl Loader for EngineLoader {
         let mut engine = Engine::load(path, backend, &opts).map_err(|e| e.message)?;
         engine.max_context = self.max_context;
         engine.mtp_drafts = if engine.model.mtp.is_some() { self.mtp_drafts } else { 0 };
+        if self.mtp_drafts > 0 && engine.model.mtp.is_none() {
+            if let Some(log) = &self.log {
+                log.warn(&format!("{}: no MTP head (MLX files have none: --mtp-dir <FP8 checkpoint>), so --mtp-drafts is off for this model", path.display()));
+            }
+        }
         let engine = Arc::new(engine);
         let scheduler = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: self.max_queue });
         Ok(Arc::new(LoadedEngine { engine, scheduler }))

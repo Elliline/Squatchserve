@@ -112,6 +112,15 @@ struct Chunk {
     _file: Arc<MappedFile>,
 }
 
+/// Remember the checkpoint mapping behind `mb` (if any) until the next sync.
+fn keep_mapped(list: &mut Vec<Arc<Chunk>>, mb: &MetalBuf) {
+    if let Some(c) = &mb.chunk {
+        if !list.iter().rev().take(8).any(|k| Arc::ptr_eq(k, c)) {
+            list.push(c.clone());
+        }
+    }
+}
+
 /// A device buffer (or a view into one).
 pub struct MetalBuf {
     obj: Option<Obj>,
@@ -158,6 +167,9 @@ struct Rec {
     enc: Option<Obj>,
     dispatches: usize,
     inflight: Vec<Obj>,
+    /// Checkpoint mappings used by recorded or in-flight work: kept alive
+    /// until `sync` has waited for it, whatever the caller drops meanwhile.
+    mapped: Vec<Arc<Chunk>>,
     /// GPU seconds of finished command buffers (for the speed report).
     gpu_seconds: f64,
     /// Profiling (SQUATCHSERVE_METAL_PROFILE=1): GPU seconds and calls per kernel.
@@ -194,6 +206,9 @@ pub struct MetalBackend {
     pub dispatch_count: AtomicU64,
     /// Bytes of mapped checkpoint wrapped as GPU buffers (for the memory report).
     pub mapped_bytes: AtomicU64,
+    /// Use the per-head prompt attention kernel instead of `attention_gqa8`
+    /// (same results; for tests). Starts from `SQUATCHSERVE_ATTN_SIMPLE`.
+    pub attn_simple: std::sync::atomic::AtomicBool,
 }
 
 /// A buffer argument for a dispatch.
@@ -267,6 +282,7 @@ impl MetalBackend {
                     page: page_size(),
                     dispatch_count: AtomicU64::new(0),
                     mapped_bytes: AtomicU64::new(0),
+                    attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
                 })
             }
         })
@@ -446,6 +462,7 @@ impl MetalBackend {
             }
         }
         self.pool.done_seq.store(self.pool.open_seq.load(Ordering::Acquire) - 1, Ordering::Release);
+        r.mapped.clear();
         match first_err {
             Some(e) => Err(Error::backend(format!("Metal GPU work failed: {e}"))),
             None => Ok(()),
@@ -476,9 +493,13 @@ impl MetalBackend {
                 match b {
                     B::T(t) => {
                         let mb = self.buf(t)?;
+                        keep_mapped(&mut r.mapped, mb);
                         msg!(enc, self.s.set_buffer, mb.id() => Id, mb.offset => usize, i => usize; ());
                     }
-                    B::M(mb) => msg!(enc, self.s.set_buffer, mb.id() => Id, mb.offset => usize, i => usize; ()),
+                    B::M(mb) => {
+                        keep_mapped(&mut r.mapped, mb);
+                        msg!(enc, self.s.set_buffer, mb.id() => Id, mb.offset => usize, i => usize; ())
+                    }
                     B::H(bytes) if bytes.len() <= INLINE_BYTES => {
                         let pad = [0u8; 16];
                         let data: &[u8] = if bytes.is_empty() { &pad } else { bytes };
@@ -574,7 +595,7 @@ impl MetalBackend {
                 self.dispatch(r, if small { "gemv_bf16" } else { "gemm_bf16" }, &[B::T(y), B::T(x), B::T(t)], &[ni, mi, ki, 0, 0, 0, 0, 0, 0, 0, e0, e1, e2, e3, e4, v8], &fl, grid, threads, &[])?
             }
             LinearWeight::Fp8Block { w: wt, scale, block } => {
-                if wt.dtype != DType::U8 || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || block[0] == 0 || block[1] == 0 {
+                if wt.dtype != DType::U8 || scale.dtype != DType::F32 || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || block[0] == 0 || block[1] == 0 {
                     return Err(Error::backend("linear: FP8 weight or scales have the wrong shape"));
                 }
                 let (b0, b1) = (i32_of(block[0], "block")?, i32_of(block[1], "block")?);
@@ -658,7 +679,7 @@ impl MetalBackend {
                 }
                 match (kind, lw) {
                     (0, LinearWeight::Fp8Block { w, scale, block }) => {
-                        if w.dtype != DType::U8 || [i32_of(block[0], "block")?, i32_of(block[1], "block")?] != [q[0], q[1]] || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || w.numel() != m * k {
+                        if w.dtype != DType::U8 || scale.dtype != DType::F32 || [i32_of(block[0], "block")?, i32_of(block[1], "block")?] != [q[0], q[1]] || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || w.numel() != m * k {
                             return Err(bad());
                         }
                         add(w, &mut words)?;
@@ -1188,7 +1209,7 @@ impl Backend for MetalBackend {
             return Ok(out);
         }
         // many queries (prompts): read each key once for the 8 heads that share it
-        if head_dim == 256 && heads == 8 * kv_heads && std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_none() {
+        if head_dim == 256 && heads == 8 * kv_heads && !self.attn_simple.load(Ordering::Relaxed) {
             self.dispatch(
                 &mut r,
                 "attention_gqa8",
@@ -1257,14 +1278,15 @@ impl Backend for MetalBackend {
             self.zero_fill(&mut r, ob, n * d * 2)?;
             return Ok(out);
         }
-        // the kernels read `I` as [inter, hidden, b0, b1, bits_gu, bits_d, gs, kind, which]
+        // the kernels read `I` as [inter, hidden, b0, b1, bits_gu, bits_d, gs, kind, which, experts]
         let (inter_i, d_i) = (i32_of(inter, "inter")?, i32_of(d, "hidden")?);
+        let ne_i = i32_of(ne, "experts")?;
         // I[15] = 1: packing checked that 8-wide reads are safe
         let ints = |which: i32| -> [i32; 16] {
             if pe.kind == 0 {
-                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which, 0, 0, 0, 0, 0, 0, 1]
+                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which, ne_i, 0, 0, 0, 0, 0, 1]
             } else {
-                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which, 0, 0, 0, 0, 0, 0, 1]
+                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which, ne_i, 0, 0, 0, 0, 0, 1]
             }
         };
         // y_row[i]: the row of Y holding route i's expert output
@@ -1474,12 +1496,13 @@ impl Backend for MetalBackend {
             return Ok(None);
         }
         let inter = pe.inter;
+        let ne_i = i32_of(ne, "experts")?;
         let (inter_i, d_i) = (i32_of(inter, "inter")?, i32_of(d, "hidden")?);
         let ints = |which: i32| -> [i32; 16] {
             if pe.kind == 0 {
-                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which, 0, 0, 0, 0, 0, 0, 1]
+                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which, ne_i, 0, 0, 0, 0, 0, 1]
             } else {
-                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which, 0, 0, 0, 0, 0, 0, 1]
+                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which, ne_i, 0, 0, 0, 0, 0, 1]
             }
         };
         // route i = token * k + slot: its token, and per-token offsets for the combine

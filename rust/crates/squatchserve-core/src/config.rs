@@ -240,6 +240,8 @@ impl Qwen4Config {
             ("vocab_size", self.vocab_size),
             ("num_hidden_layers", self.num_layers),
             ("split_ngram_parts", self.split_ngram_parts),
+            ("ple_embed_dim", self.ple_embed_dim),
+            ("hc_lowrank", self.hc_lowrank),
         ] {
             if v == 0 {
                 return Err(Error::model(format!("unsupported Qwen4 layout: {name} is 0")));

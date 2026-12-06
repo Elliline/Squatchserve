@@ -29,8 +29,10 @@ inline ushort f2b(float x) {
 inline float rb(float x) { return b2f(f2b(x)); }
 // Hardware float -> bfloat (round to nearest even; checked over all 2^32
 // floats: identical to rb except subnormal inputs, which it flushes to zero).
-// Only for values that cannot be subnormal, such as a dequantized weight
-// scale·q + bias of normal bf16 scale and bias (nonzero results >= 2^-31).
+// Only for values that cannot be subnormal: dequantized MLX weights. The
+// loader refuses any nonzero scale or bias below 2^-119, so both are
+// multiples of 2^-126 (bf16 has 8 significant bits) and scale·q + bias is 0
+// or at least 2^-126 in magnitude: never subnormal, and rb_normal = rb.
 inline float rb_normal(float x) { return float(bfloat(x)); }
 inline float silu_f(float x) { return x / (1.0f + precise::exp(-x)); }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + precise::exp(-x)); }
@@ -493,10 +495,10 @@ kernel void moe_gate_up(device ushort* a [[buffer(0)]], device const ushort* x [
     device const ushort* xr = x + (ulong)rtok[r] * hidden;
     float g, u;
     if (I[7] == 0) {
-        device const ExpertFp8& e = ef[rexp[r]];
+        device const ExpertFp8& e = ef[min(rexp[r], uint(I[9] - 1))];
         gate_up_row(fp8_of(e, 0, inter, hidden, I[2], I[3]), fp8_of(e, 1, inter, hidden, I[2], I[3]), xr, hidden, lane, g, u, row);
     } else {
-        device const ExpertAffine& e = ea[rexp[r]];
+        device const ExpertAffine& e = ea[min(rexp[r], uint(I[9] - 1))];
         gate_up_row(aff_of(e, 0, inter, hidden, I[4], I[5], I[6]), aff_of(e, 1, inter, hidden, I[4], I[5], I[6]), xr, hidden, lane, g, u, row);
     }
     if (lane == 0) a[(ulong)r * inter + row] = f2b(rb(silu_f(rb(g))) * rb(u));
@@ -511,8 +513,9 @@ kernel void moe_down(device ushort* y [[buffer(0)]], device const ushort* a [[bu
     if (row >= hidden) return;
     int r = tg.y;
     device const ushort* ar = a + (ulong)r * inter;
-    if (I[7] == 0) gemv_row(fp8_of(ef[rexp[r]], 2, inter, hidden, I[2], I[3]), ar, inter, 1, inter, y + (ulong)r * hidden, hidden, row, lane);
-    else gemv_row(aff_of(ea[rexp[r]], 2, inter, hidden, I[4], I[5], I[6]), ar, inter, 1, inter, y + (ulong)r * hidden, hidden, row, lane);
+    uint ex = min(rexp[r], uint(I[9] - 1));  // never past the table (bad routes give wrong numbers, not bad reads)
+    if (I[7] == 0) gemv_row(fp8_of(ef[ex], 2, inter, hidden, I[2], I[3]), ar, inter, 1, inter, y + (ulong)r * hidden, hidden, row, lane);
+    else gemv_row(aff_of(ea[ex], 2, inter, hidden, I[4], I[5], I[6]), ar, inter, 1, inter, y + (ulong)r * hidden, hidden, row, lane);
 }
 
 // Prompt reading: grouped GEMM over all experts in one dispatch. Routes are
@@ -622,11 +625,13 @@ kernel void moe_route(device uint* oe [[buffer(0)]], device float* ow [[buffer(1
             float v = p[e];
             if (v > best) { best = v; bi = e; }
         }
+        // (NaN or all -inf logits leave bi = ne: fall back below)
         for (ushort off = 16; off > 0; off /= 2) {
             float ob = simd_shuffle_xor(best, off);
             int oi = simd_shuffle_xor(bi, off);
             if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
         }
+        if (bi >= ne) bi = s;  // only with NaN/inf logits: any valid expert (k <= ne)
         cp[s] = best;
         ci[s] = uint(bi);
         threadgroup_barrier(mem_flags::mem_threadgroup);

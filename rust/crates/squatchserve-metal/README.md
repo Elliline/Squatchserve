@@ -8,11 +8,11 @@ through the same kernels.
 ## How it is built
 
 - **No crates.** Metal is called through hand-written Objective-C runtime
-  calls (`objc_msgSend`) in `src/metal.rs`; the system Metal framework and
+  calls (`objc_msgSend`, declared in `src/ffi.rs`, used in `src/metal.rs`); the system Metal framework and
   libobjc are the only things linked. Kernels are Metal Shading Language in
   `src/kernels.metal`, compiled when the backend starts (well under a
   second), with
-  fast math **off** and `#pragma METAL fp_contract(off)` so float32
+  fast math **off** and `#pragma METAL fp contract(off)` so float32
   arithmetic happens exactly as written (no fused multiply-adds the CPU
   backend wouldn't do).
 - **Weights are not copied.** The safetensors files are memory-mapped and
@@ -23,8 +23,12 @@ through the same kernels.
   explicit barriers. Small integers go in buffer 20 (at most 16), floats in
   buffer 21 (at most 4); `dispatch` checks both before it encodes anything.
 - **Weights it reads directly**: bf16, FP8 (block-scaled, the official
-  checkpoint) and MLX affine 2- to 8-bit (scales + biases per group; 4-bit
-  and 8-bit have fast paths and are what the op tests cover).
+  checkpoint) and MLX affine 2- to 8-bit except 7 (scales + biases per
+  group; 4-bit and 8-bit have fast paths; the op tests cover 4, 5 and 8
+  bits against our CPU reader, and only 4-bit was checked against a real
+  model). The loader refuses scales or biases below 2^-119 so no
+  dequantized weight can be subnormal (the hardware rounding flushes
+  those); scanning them adds about half a second to loading.
   Dequantization is exact: `fma(scale, q, bias)` (scale·q is exact in
   float32), then rounded to bf16 by the hardware conversion, which was
   checked against round-to-nearest-even over all 2³² floats (identical
@@ -36,7 +40,7 @@ through the same kernels.
 |---|---|---|
 | decoding, linear layers | `gemv_*` | 8 rows per simdgroup, 8-wide weight reads, 4× unrolled, optional fused elementwise ops (`Backend::linear_unary`) |
 | prompts, linear layers | `gemm_tile` | bf16 8×8 simdgroup products, double-buffered tiles, float32 sums |
-| MoE, decoding | `moe_route`, `moe_gate_up`, `moe_down` | routing on the GPU (no host round trip); `exp_exact` gives correctly rounded exp so it picks exactly the host's experts |
+| MoE, decoding | `moe_route`, `moe_gate_up`, `moe_down` | routing on the GPU (no host round trip); `exp_exact` (float-float, one rounding) instead of Metal's exp; tests compare it bit for bit with routing on the host |
 | MoE, prompts | `moe_gemm` | experts grouped: each expert's tokens in one tile job |
 | attention, decoding | `index_select`, `attention_part`, `attention_merge` | top-k group choice on the GPU (exact radix select, host's tie order); keys split 32 ways then merged |
 | attention, prompts | `attention_gqa8` | each key read once for the 8 query heads sharing it; arithmetic identical to the per-head kernel (tested bit for bit) |
@@ -45,7 +49,9 @@ through the same kernels.
 Two GPU results are deliberately bit-identical to what the host would
 compute, because the reference suite showed the alternative moved ties:
 the MoE routing (Metal's `precise::exp` differs from the host's `expf` on
-40% of inputs, so `exp_exact` is used) and the prompt attention (a faster
+40% of inputs; `exp_exact` agrees with macOS's `expf` on all but a small
+fraction, `tools/exp_check.swift` checks all of them, and the suite and
+op tests pick the same experts as the host) and the prompt attention (a faster
 version using bf16 matrix products for the scores moved one prompt over
 the tie limit and was not kept).
 
@@ -79,20 +85,25 @@ The MLX files have no MTP head: set `SQUATCHSERVE_MTP_DIR` to the FP8
 checkpoint (its BF16 MTP layers are used; about 1.9 GB more mapped).
 `examples/kbench.rs` times single matrix shapes.
 
-Switches (testing only): `SQUATCHSERVE_METAL_PROFILE=1` times every kernel
-(slow); `SQUATCHSERVE_ATTN_SIMPLE=1` uses the per-head prompt attention
-kernel (the tests compare the two).
+Switches (testing only, read once at start): `SQUATCHSERVE_METAL_PROFILE=1`
+times every kernel (it waits for the GPU after each one: never in
+production); `SQUATCHSERVE_ATTN_SIMPLE=1` uses the per-head prompt
+attention kernel (tests flip `MetalBackend::attn_simple` instead);
+`SQUATCHSERVE_MTP_TIMING=1` (core) times each phase of a drafting step.
 
 ## Known limits
 
 - One sequence at a time (no batching across requests).
 - Prompt reading is about 870 tokens/s at 2,048 tokens and 720 at 8,192:
-  `gemm_tile` reaches about a third of the GPU's bf16 peak, and
-  `delta_rule` is sequential over tokens (a chunked version is the next
-  step).
+  `gemm_tile` and `moe_gemm` take 65% of it (not yet measured against the
+  GPU's peak), and `delta_rule` is sequential over tokens (a chunked
+  version is the next step).
 - Writing is bound by reading the 4-bit weights (`gemv_affine` is ~57% of
   GPU time per token).
 - MTP output is identical to plain greedy decoding only because every
-  kernel treats rows independently when checking ≤ 8 tokens. A kernel that
+  kernel treats rows independently when checking up to 4 tokens (3
+  drafts; the server's limit): the matrix-vector kernels take up to 32
+  rows, GPU routing up to 256 routes, and split attention is used while
+  rows × heads < 256. A kernel that
   mixes rows (or changes its split by row count) would break that; the
   bench's `SQUATCHSERVE_SAVE_IDS` comparison catches it.

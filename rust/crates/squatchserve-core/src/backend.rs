@@ -437,7 +437,7 @@ pub trait Backend: Send + Sync {
     /// renormalization summed in slot order, weights rounded to bf16) followed
     /// by `moe_experts` gives, with one allowance: `exp` may differ from the
     /// host's `expf` in the last bit (the host's is not correctly rounded
-    /// either; Metal uses a correctly rounded one). `Ok(None)`: not offered
+    /// either; Metal uses a float-float one with a single final rounding). `Ok(None)`: not offered
     /// for this call, and the model routes on the host instead (the default).
     fn moe_routed(&self, x: &Tensor, router_logits: &Tensor, k: usize, normalize: bool, experts: &ExpertSet) -> Result<Option<Tensor>> {
         let _ = (x, router_logits, k, normalize, experts);

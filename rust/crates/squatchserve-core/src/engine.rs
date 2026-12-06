@@ -50,6 +50,9 @@ pub struct MtpDecoder {
     pub accepted: usize,
     /// Seconds in: drafting, checking (main model), rollback, the head's catch-up.
     pub seconds: [f64; 4],
+    /// `SQUATCHSERVE_MTP_TIMING` was set: wait for the device after each
+    /// phase so `seconds` is accurate (slower; for measuring only).
+    timed: bool,
 }
 
 /// What to generate.
@@ -167,6 +170,10 @@ impl Engine {
         if drafts == 0 || self.model.mtp.is_none() {
             return Err(Error::invalid("MTP drafting needs the MTP head and at least one draft"));
         }
+        if !st.tokens.is_empty() {
+            return Err(Error::invalid("MTP drafting starts from a fresh state"));
+        }
+        self.model.enable_mtp(st)?;
         let chunk = self.prefill_chunk.max(1);
         let opts = FwdOpts { streams: true, ..Default::default() };
         let mut start = 0;
@@ -186,7 +193,7 @@ impl Engine {
             let mut toks = ids[start + 1..].to_vec();
             toks.push(next);
             let (lg, hs) = self.model.mtp_forward(st, &toks, &streams)?;
-            return Ok(MtpDecoder { drafts, next, guess: argmax(&lg), guess_streams: self.last_row(&hs)?, steps: 0, accepted: 0, seconds: [0.0; 4] });
+            return Ok(MtpDecoder { drafts, next, guess: argmax(&lg), guess_streams: self.last_row(&hs)?, steps: 0, accepted: 0, seconds: [0.0; 4], timed: std::env::var_os("SQUATCHSERVE_MTP_TIMING").is_some() });
         }
     }
 
@@ -206,7 +213,7 @@ impl Engine {
         let m = &self.model;
         let k = dec.drafts.max(1);
         let p = st.pos();
-        let timed = std::env::var_os("SQUATCHSERVE_MTP_TIMING").is_some();
+        let timed = dec.timed;
         let mut clock = Instant::now();
         let mut lap = |i: usize, dec: &mut MtpDecoder| {
             if timed {
@@ -299,9 +306,11 @@ impl Engine {
         on_event(Event::Started { prompt_tokens: ids.len(), effort });
         let t0 = Instant::now();
         // room for the prompt and a first stretch of output; the caches grow if needed
-        let mut st = self.model.new_state(ids.len() + req.max_tokens.min(4096))?;
         // greedy requests can use the MTP head: same tokens, fewer passes
         let pure_greedy = params.temperature == 0.0 && params.repetition_penalty == 1.0 && params.presence_penalty == 0.0 && params.frequency_penalty == 0.0;
+        // (checking drafts writes up to drafts + 1 positions past the last token)
+        let headroom = if pure_greedy && self.mtp_drafts > 0 && self.model.mtp.is_some() { self.mtp_drafts + 1 } else { 0 };
+        let mut st = self.model.new_state(ids.len() + req.max_tokens.min(4096) + headroom)?;
         let mut mtp = None;
         let mut pending: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
         // read the prompt in chunks, stopping early if the request is cancelled

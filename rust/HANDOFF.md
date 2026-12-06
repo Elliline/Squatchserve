@@ -168,8 +168,9 @@ target/release/squatchserve --backend metal --mtp-drafts 1 --mtp-dir ~/models/Qw
 
 **Speeds** (M5 Max, 4-bit Unsloth MLX, greedy): writing 58–64 tok/s plain,
 71–83 tok/s with 1 MTP draft; prompts 870 tok/s at 2,048 tokens, 720 at
-8,192. FP8: 52 tok/s plain, 58 with 1 draft. Full numbers:
-`~/reports/studio-metal-night1.md` on the Studio.
+8,192. FP8: 52 tok/s plain, 58 with 1 draft. Full numbers are in the
+night's report (`~/reports/studio-metal-night1.md` on the Studio, not in
+the repo).
 
 ### Reusable by the other layers
 
@@ -187,16 +188,21 @@ target/release/squatchserve --backend metal --mtp-drafts 1 --mtp-dir ~/models/Qw
   tokenizer (`core/tests/tokenizer_reference.rs`, needs both folders).
 - **4-bit vs FP8 method** (`metal/examples/quantcheck.rs`): both models
   teacher-forced on the reference conversations' own outputs, every step's
-  logits compared: top-1 agreement 94.5%, mean KL 0.03–0.04 nats,
-  perplexity of the reference text 1.172 (FP8) vs 1.19–1.21 (4-bit). Any
+  logits compared: top-1 agreement 94.5–96.4%, mean KL 0.03–0.045 nats,
+  perplexity of the reference text 1.17 (FP8) vs 1.19–1.21 (4-bit); the
+  ranges are four runs over the night's code changes, which move both
+  sides' sums slightly. 4-bit vs itself gives 100% / 0.0000, so the
+  method has no noise of its own. Any
   backend can run it; the 4-bit model can't pass the FP8 suite (it is a
   different model), so this is how to tell it is the *right* 4-bit model.
 - **New optional trait methods** (defaults keep every backend working):
-  - `moe_routed`: routing on the device. **Its exp must be correctly
-    rounded** (or match the host's `expf`): Metal's `precise::exp` differs
-    on 40% of inputs and moved 7 suite tokens. `exp_exact` in
-    `kernels.metal` is a portable float-float version (Cody–Waite, 64-entry
-    table) — copy it for HIP/CUDA/Vulkan.
+  - `moe_routed`: routing on the device. **Its exp must match the host's
+    closely** (last bit at most, rarely): Metal's `precise::exp` differs on
+    40% of inputs and moved 7 suite tokens. `exp_exact` in `kernels.metal`
+    is a portable float-float version (Cody–Waite, 64-entry table, one
+    final rounding) — copy it for HIP/CUDA/Vulkan. The conformance test
+    compares routing on the device with routing on the host bit for bit.
+    Note a Linux host's glibc `expf` was not compared.
   - `linear_unary`: a linear layer with up to 4 elementwise ops fused.
   - `attention_topk`: sparse-attention group choice on the device (exact
     radix select in f32 total order, ties to the lower group, keys in the

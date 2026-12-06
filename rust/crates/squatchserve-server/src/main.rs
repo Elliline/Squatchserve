@@ -141,7 +141,14 @@ fn main() {
         mtp_dir: args.mtp_dir.clone(),
         max_context: args.max_context,
         max_queue: 32,
+        log: Some(log.clone()),
     });
+    if args.mtp_drafts > 0 && !args.load_mtp {
+        log.warn("--mtp-drafts has no effect with --no-mtp (the head isn't loaded)");
+    }
+    if args.mtp_dir.is_some() && (args.mtp_drafts == 0 || !args.load_mtp) {
+        log.warn("--mtp-dir is only used with --mtp-drafts 1-3 (and without --no-mtp)");
+    }
     let app = Arc::new(App::new(paths, log.clone(), Arc::new(CurlHub::default()), loader, Limits::default()));
     if let Some(w) = app.hosts.add_configured_host(&args.host) {
         log.warn(&w);

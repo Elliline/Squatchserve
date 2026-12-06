@@ -331,6 +331,17 @@ pub fn run_affine(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> R
         let la = c.a.upload(HostData::Bf16(&lb), &[tokens, 6])?;
         let routes = crate::model::route(&lg, tokens, 6, 3, normalize);
         if let Some(t) = c.a.moe_routed(&mxa, &la, 3, normalize, &esa)? {
+            // the same backend with the host's routes: must be bit-identical
+            // (same experts, same slot order, same weights)
+            let name = format!("moe_routed {tokens} tokens (normalize {normalize}) = host routes, bitwise");
+            let r = (|| -> Result<OpResult> {
+                let own = c.a.to_host_f32(&c.a.moe_experts(&mxa, &routes, &esa)?)?;
+                let dev = c.a.to_host_f32(&t)?;
+                let off = own.iter().zip(&dev).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let ok = off == 0 && own.len() == dev.len();
+                Ok(OpResult { op: name.clone(), elements: own.len(), off, max_rel: 0.0, ok, error: None })
+            })();
+            c.out.push(r.unwrap_or_else(|e| OpResult { op: name, elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
             c.compare(&format!("moe_routed {tokens} tokens (normalize {normalize})"), Ok(t), c.b.moe_experts(&mxb, &routes, &esb), true);
         }
     }

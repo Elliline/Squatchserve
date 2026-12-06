@@ -201,6 +201,19 @@ impl Loader<'_> {
         if !(2..=8).contains(&bits) {
             return Err(bad(format!("{bits}-bit weights are not supported")));
         }
+        // A nonzero scale or bias below 2^-119 could make a dequantized weight
+        // subnormal, which GPU float->bf16 conversions flush to zero (the
+        // Metal kernels rely on this never happening). Real checkpoints have
+        // none; refuse rather than compute different numbers per backend.
+        for t in [&scales, &biases] {
+            let tiny = t.bytes().chunks_exact(2).any(|b| {
+                let v = u16::from_le_bytes([b[0], b[1]]);
+                v & 0x7FFF != 0 && (v >> 7) & 0xFF < 8
+            });
+            if tiny {
+                return Err(bad(format!("{} has a nonzero value below 2^-119 (not supported)", t.name)));
+            }
+        }
         w.shape = vec![out, inp * bits / 8];
         Ok(LinearWeight::Affine {
             w: self.be.load_weight(&MappedWeight { view: w }, DType::U8)?,
@@ -562,9 +575,17 @@ impl Model {
         } else if let Some(mdir) = &opts.mtp_dir {
             // the head from another checkpoint of the same model (same sizes)
             let mcfg = Qwen4Config::from_dir(mdir)?;
-            if (mcfg.hidden_size, mcfg.hc_count, mcfg.vocab_size, mcfg.num_experts, mcfg.num_heads, mcfg.head_dim)
-                != (cfg.hidden_size, cfg.hc_count, cfg.vocab_size, cfg.num_experts, cfg.num_heads, cfg.head_dim)
-            {
+            // every size the head's weights and its forward pass depend on (it
+            // is loaded with its own config but run with the main model's)
+            let head_shape = |c: &Qwen4Config| {
+                (
+                    [c.hidden_size, c.hc_count, c.hc_lowrank, c.vocab_size, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim],
+                    [c.indexer_heads, c.indexer_kv_heads, c.indexer_head_dim, c.indexer_budget, c.indexer_group],
+                    [c.num_experts, c.experts_per_token, c.moe_intermediate, c.shared_intermediate, usize::from(c.norm_topk_prob)],
+                    (c.rms_norm_eps.to_bits(), c.rope_theta.to_bits()),
+                )
+            };
+            if head_shape(&mcfg) != head_shape(&cfg) {
                 return Err(Error::model(format!("{}: the MTP checkpoint is for a different model", mdir.display())));
             }
             let mck = Checkpoint::open_dir(mdir)?;
@@ -635,11 +656,17 @@ impl Model {
             };
             layers.push(LayerState { cache, ple_conv });
         }
-        let mtp = match &self.mtp {
-            Some(m) => Some((m.layers.iter().map(|_| self.attn_cache(capacity)).collect::<Result<Vec<_>>>()?, 0)),
-            None => None,
-        };
-        Ok(SeqState { tokens: Vec::new(), capacity, layers, mtp })
+        // the MTP head's caches only when drafting is used (`enable_mtp`)
+        Ok(SeqState { tokens: Vec::new(), capacity, layers, mtp: None })
+    }
+
+    /// Give a fresh state the MTP head's caches (before its prompt is read).
+    pub fn enable_mtp(&self, st: &mut SeqState) -> Result<()> {
+        let m = self.mtp.as_ref().ok_or_else(|| Error::invalid("no MTP head loaded"))?;
+        if st.mtp.is_none() {
+            st.mtp = Some((m.layers.iter().map(|_| self.attn_cache(st.capacity)).collect::<Result<Vec<_>>>()?, 0));
+        }
+        Ok(())
     }
 
     fn attn_cache(&self, capacity: usize) -> Result<LayerCache> {
@@ -1127,8 +1154,8 @@ fn load_mtp(l: &Loader, layers: usize) -> Result<MtpWeights> {
     Ok(MtpWeights {
         fc_embedding: l.linear("mtp.fc_embedding", d, d)?,
         fc_hidden: l.linear("mtp.fc_hidden", d, d)?,
-        pre_fc_norm_embedding: l.norm("mtp.pre_fc_norm_embedding", d)?,
-        pre_fc_norm_hidden: l.norm("mtp.pre_fc_norm_hidden", l.cfg.hc_hidden())?,
+        pre_fc_norm_embedding: l.norm_unit("mtp.pre_fc_norm_embedding", d)?,
+        pre_fc_norm_hidden: l.norm_unit("mtp.pre_fc_norm_hidden", l.cfg.hc_hidden())?,
         mixer: l.hyper("mtp.hyper_connection_mixer", false)?,
         layers: mtp_layers,
     })

@@ -62,7 +62,7 @@ Deliberately not used, and why:
 The CUDA pieces are linked from the machine's own installation at build
 and run time and are not part of the SquatchServe repository. The Metal
 backend adds no crates: Metal and the Objective-C runtime are called
-through hand-written declarations in `metal/src/metal.rs`, and the kernels
+through hand-written declarations in `metal/src/ffi.rs`, and the kernels
 (`metal/src/kernels.metal`) are our own; nothing from MLX is used. The ROCm and Vulkan
 stubs have no dependencies yet; their READMEs say which (MIT/Apache)
 libraries they are expected to use.
