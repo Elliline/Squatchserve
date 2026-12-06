@@ -1,0 +1,1231 @@
+//! The Metal backend proper (macOS only). See lib.rs for the design.
+
+use crate::ffi::*;
+use crate::msg;
+use squatchserve_core::backend::*;
+use squatchserve_core::error::{Error, Result};
+use squatchserve_core::numerics::{bf16_to_f32, round_bf16};
+use squatchserve_core::safetensors::{MappedFile, StDtype};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+static SOURCE: &str = include_str!("kernels.metal");
+
+const KERNELS: [&str; 30] = [
+    "gemm_bf16", "gemm_fp8", "gemm_affine", "gemv_bf16", "gemv_fp8", "gemv_affine", "moe_gate_up", "moe_down", "moe_gemm", "moe_combine",
+    "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
+    "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
+];
+const EXTRA_KERNELS: [&str; 1] = ["ple_gate"];
+
+/// Weight windows: the mapped file is wrapped in buffers of this size.
+const CHUNK: usize = 256 << 20;
+/// Commit the open command buffer after this many dispatches (the GPU
+/// starts on it while the host keeps recording).
+const COMMIT_EVERY: usize = 512;
+/// Freed activation buffers kept for reuse, at most.
+const POOL_LIMIT: usize = 4 << 30;
+/// Largest host array passed inline with `setBytes` (Metal's limit is 4 KB).
+const INLINE_BYTES: usize = 4096;
+/// Rows at or below which `linear` uses the matrix-vector kernels.
+const GEMV_MAX_ROWS: usize = 8;
+/// MoE routes at or below which experts are read route by route (decoding).
+const MOE_GEMV_MAX_ROUTES: usize = 64;
+
+unsafe extern "C" {
+    fn getpagesize() -> i32;
+}
+
+fn page_size() -> usize {
+    // SAFETY: plain libSystem call.
+    (unsafe { getpagesize() }).max(4096) as usize
+}
+
+fn dsize(d: DType) -> usize {
+    match d {
+        DType::BF16 => 2,
+        DType::F32 => 4,
+        DType::U8 => 1,
+    }
+}
+
+fn i32_of(v: usize, what: &str) -> Result<i32> {
+    i32::try_from(v).map_err(|_| Error::backend(format!("{what} too large for the Metal kernels ({v})")))
+}
+
+// ------------------------------------------------------------------ memory
+
+/// Freed buffers by size, each tagged with the command buffer that may still
+/// use it. The GPU may reuse any of them at once (dispatches run in order);
+/// the host writes only into buffers whose last command buffer finished.
+struct Pool {
+    inner: Mutex<PoolInner>,
+    /// The command buffer being recorded now (1, 2, ...).
+    open_seq: AtomicU64,
+    /// Every command buffer up to this one has finished.
+    done_seq: AtomicU64,
+}
+
+#[derive(Default)]
+struct PoolInner {
+    free: HashMap<usize, Vec<(Obj, u64)>>,
+    cached: usize,
+}
+
+impl Pool {
+    fn take(&self, bytes: usize, for_host: bool) -> Option<Obj> {
+        let mut p = self.inner.lock().ok()?;
+        let done = self.done_seq.load(Ordering::Acquire);
+        let list = p.free.get_mut(&bytes)?;
+        let idx = if for_host { list.iter().position(|(_, tag)| *tag <= done)? } else { list.len().checked_sub(1)? };
+        let (o, _) = list.swap_remove(idx);
+        p.cached -= bytes;
+        Some(o)
+    }
+    fn give(&self, o: Obj, bytes: usize) {
+        let tag = self.open_seq.load(Ordering::Acquire);
+        let Ok(mut p) = self.inner.lock() else { return };
+        if p.cached + bytes > POOL_LIMIT {
+            // Dropping releases our reference; a command buffer that still uses
+            // the buffer holds its own (command buffers retain their buffers).
+            return;
+        }
+        p.cached += bytes;
+        p.free.entry(bytes).or_default().push((o, tag));
+    }
+}
+
+/// Pooled buffer sizes: small ones in powers of two, large ones in 64 KB steps
+/// (prompt pieces of different lengths still find each other's buffers).
+fn bucket(bytes: usize) -> usize {
+    let b = bytes.max(16);
+    if b <= 65536 { b.next_power_of_two() } else { b.next_multiple_of(65536) }
+}
+
+/// A window of a memory-mapped checkpoint file, wrapped as one Metal buffer.
+struct Chunk {
+    obj: Obj,
+    gpu: u64,
+    /// Keeps the mapping alive while the GPU may read it.
+    _file: Arc<MappedFile>,
+}
+
+/// A device buffer (or a view into one).
+pub struct MetalBuf {
+    obj: Option<Obj>,
+    chunk: Option<Arc<Chunk>>,
+    offset: usize,
+    bytes: usize,
+    pool: Option<Arc<Pool>>,
+    gpu: u64,
+}
+
+impl MetalBuf {
+    fn id(&self) -> Id {
+        match (&self.obj, &self.chunk) {
+            (Some(o), _) => o.0,
+            (None, Some(c)) => c.obj.0,
+            _ => NIL,
+        }
+    }
+    fn ptr(&self) -> *mut u8 {
+        // SAFETY: `contents` of a shared buffer is its CPU address.
+        let base: *mut c_void = unsafe { msg!(self.id(), sel_contents(); *mut c_void) };
+        unsafe { (base as *mut u8).add(self.offset) }
+    }
+}
+
+// `contents` is used from `MetalBuf::ptr`, which has no backend at hand.
+fn sel_contents() -> Sel {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| sel("contents") as usize) as Sel
+}
+
+impl Drop for MetalBuf {
+    fn drop(&mut self) {
+        if let (Some(p), Some(o)) = (self.pool.take(), self.obj.take()) {
+            p.give(o, self.bytes);
+        }
+    }
+}
+
+/// Recording state: the open command buffer and its encoder.
+#[derive(Default)]
+struct Rec {
+    cb: Option<Obj>,
+    enc: Option<Obj>,
+    dispatches: usize,
+    inflight: Vec<Obj>,
+    /// GPU seconds of finished command buffers (for the speed report).
+    gpu_seconds: f64,
+}
+
+/// Packed per-layer expert table for the MoE kernels.
+struct PackedExperts {
+    /// ExpertFp8 / ExpertAffine structs (GPU addresses).
+    table: MetalBuf,
+    /// Buffers the table points into (made resident for each MoE dispatch).
+    resources: Vec<Id>,
+    kind: i32,
+    inter: usize,
+    hidden: usize,
+    /// b0, b1 (FP8) or bits_gu, bits_d, group (affine)
+    q: [i32; 3],
+    _keep: Vec<Tensor>,
+}
+// SAFETY: the raw ids are kept alive by `_keep` and are thread-safe Metal objects.
+unsafe impl Send for PackedExperts {}
+unsafe impl Sync for PackedExperts {}
+
+pub struct MetalBackend {
+    s: Sels,
+    device: Obj,
+    queue: Obj,
+    pipes: HashMap<&'static str, (Obj, usize)>,
+    rec: Mutex<Rec>,
+    pool: Arc<Pool>,
+    chunks: Mutex<HashMap<(usize, usize), Weak<Chunk>>>,
+    device_name: String,
+    page: usize,
+    pub dispatch_count: AtomicU64,
+}
+
+/// A buffer argument for a dispatch.
+enum B<'a> {
+    T(&'a Tensor),
+    M(&'a MetalBuf),
+    /// Host bytes (inline if small, else copied into a staging buffer).
+    H(&'a [u8]),
+}
+
+fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
+    // SAFETY: plain-old-data slices (u32, i32, f32, u64) viewed as bytes.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+impl MetalBackend {
+    /// Open the default Metal device and compile the kernels.
+    pub fn new() -> Result<MetalBackend> {
+        let s = Sels::load();
+        with_pool(|| {
+            // SAFETY: Metal/Objective-C calls with valid receivers and arguments;
+            // every returned object we keep is owned (`new...`) or retained.
+            unsafe {
+                let device = MTLCreateSystemDefaultDevice();
+                if device.is_null() {
+                    return Err(Error::backend("no Metal GPU found"));
+                }
+                let device = Obj(device);
+                let device_name = nsstring_to_string(&s, msg!(device.0, s.name; Id));
+                let queue = Obj(msg!(device.0, s.new_command_queue; Id));
+                if queue.0.is_null() {
+                    return Err(Error::backend("can't create a Metal command queue"));
+                }
+                let opts = Obj(msg!(class("MTLCompileOptions"), s.new; Id));
+                // exact maths: no fast-math reassociation or approximate exp/div
+                msg!(opts.0, s.set_fast_math, false => bool; ());
+                let mut err: Id = NIL;
+                let lib = msg!(device.0, s.new_library_with_source, nsstring(&s, SOURCE) => Id, opts.0 => Id, &mut err => *mut Id; Id);
+                if lib.is_null() {
+                    return Err(Error::backend(format!("compiling the Metal kernels failed: {}", error_text(&s, err))));
+                }
+                let lib = Obj(lib);
+                let mut pipes = HashMap::new();
+                for name in KERNELS.iter().chain(EXTRA_KERNELS.iter()) {
+                    let f = msg!(lib.0, s.new_function_with_name, nsstring(&s, name) => Id; Id);
+                    if f.is_null() {
+                        return Err(Error::backend(format!("kernel {name} missing from the Metal library")));
+                    }
+                    let f = Obj(f);
+                    let mut err: Id = NIL;
+                    let p = msg!(device.0, s.new_pipeline_with_function, f.0 => Id, &mut err => *mut Id; Id);
+                    if p.is_null() {
+                        return Err(Error::backend(format!("Metal pipeline {name}: {}", error_text(&s, err))));
+                    }
+                    let max = msg!(p, s.max_threads; usize);
+                    pipes.insert(*name, (Obj(p), max));
+                }
+                let pool = Arc::new(Pool { inner: Mutex::new(PoolInner::default()), open_seq: AtomicU64::new(1), done_seq: AtomicU64::new(0) });
+                Ok(MetalBackend {
+                    s,
+                    device,
+                    queue,
+                    pipes,
+                    rec: Mutex::new(Rec::default()),
+                    pool,
+                    chunks: Mutex::new(HashMap::new()),
+                    device_name,
+                    page: page_size(),
+                    dispatch_count: AtomicU64::new(0),
+                })
+            }
+        })
+    }
+
+    /// GPU seconds spent in finished command buffers since the last call.
+    pub fn take_gpu_seconds(&self) -> f64 {
+        self.rec.lock().map(|mut r| std::mem::take(&mut r.gpu_seconds)).unwrap_or(0.0)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Rec>> {
+        self.rec.lock().map_err(|_| Error::backend("Metal backend lock poisoned"))
+    }
+
+    // -------------------------------------------------------------- buffers
+
+    fn new_buffer(&self, bytes: usize) -> Result<Obj> {
+        // SAFETY: valid device; returns an owned buffer or null.
+        let o = unsafe { msg!(self.device.0, self.s.new_buffer_with_length, bytes.max(16) => usize, STORAGE_SHARED => usize; Id) };
+        if o.is_null() {
+            return Err(Error::backend(format!("out of GPU memory allocating {:.1} MB", bytes as f64 / 1e6)));
+        }
+        Ok(Obj(o))
+    }
+
+    fn gpu_address(&self, o: Id) -> u64 {
+        // SAFETY: valid buffer.
+        unsafe { msg!(o, self.s.gpu_address; u64) }
+    }
+
+    /// A pooled buffer. `for_host`: the host will write it before the GPU reads it.
+    fn alloc(&self, bytes: usize, for_host: bool) -> Result<MetalBuf> {
+        let size = bucket(bytes);
+        let obj = match self.pool.take(size, for_host) {
+            Some(o) => o,
+            None => self.new_buffer(size)?,
+        };
+        let gpu = self.gpu_address(obj.0);
+        Ok(MetalBuf { obj: Some(obj), chunk: None, offset: 0, bytes: size, pool: Some(self.pool.clone()), gpu })
+    }
+
+    /// A buffer that is never pooled (weights, caches), zero-filled by the host.
+    fn alloc_owned_zeroed(&self, bytes: usize) -> Result<MetalBuf> {
+        let obj = self.new_buffer(bytes)?;
+        let gpu = self.gpu_address(obj.0);
+        let b = MetalBuf { obj: Some(obj), chunk: None, offset: 0, bytes, pool: None, gpu };
+        // SAFETY: a fresh shared buffer of at least `bytes` bytes, not yet used by the GPU.
+        unsafe { std::ptr::write_bytes(b.ptr(), 0, bytes) };
+        Ok(b)
+    }
+
+    fn host_buffer(&self, data: &[u8], pooled: bool) -> Result<MetalBuf> {
+        let b = if pooled { self.alloc(data.len(), true)? } else { self.alloc_owned_zeroed(data.len())? };
+        // SAFETY: the buffer has at least data.len() bytes and no GPU work uses it.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), b.ptr(), data.len()) };
+        Ok(b)
+    }
+
+    fn act(&self, shape: &[usize]) -> Result<Tensor> {
+        self.tensor(DType::BF16, shape)
+    }
+
+    fn tensor(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
+        let numel: usize = shape.iter().product();
+        let b = self.alloc(numel * dsize(dtype), false)?;
+        Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
+    }
+
+    fn buf<'a>(&self, t: &'a Tensor) -> Result<&'a MetalBuf> {
+        let b = t.downcast::<MetalBuf>()?;
+        if b.bytes < t.numel() * dsize(t.dtype) {
+            return Err(Error::backend("tensor is larger than its Metal buffer"));
+        }
+        Ok(b)
+    }
+
+    /// Wrap the mapped pages holding `start..end` of `file` (zero-copy).
+    fn mapped_view(&self, file: &Arc<MappedFile>, start: usize, end: usize) -> Result<MetalBuf> {
+        let base = file.map.as_ptr() as usize;
+        let map_end = file.map.len().next_multiple_of(self.page);
+        let ci = start / CHUNK;
+        let (win_start, win_end) = if end <= (ci + 1) * CHUNK {
+            (ci * CHUNK, ((ci + 1) * CHUNK).min(map_end))
+        } else {
+            // straddles two windows: a buffer of its own
+            (start / self.page * self.page, end.next_multiple_of(self.page).min(map_end))
+        };
+        let key = (base + win_start, win_end - win_start);
+        let mut reg = self.chunks.lock().map_err(|_| Error::backend("chunk registry lock poisoned"))?;
+        let chunk = match reg.get(&key).and_then(Weak::upgrade) {
+            Some(c) => c,
+            None => {
+                // SAFETY: base + win_start is page-aligned (the mapping is, and
+                // windows are page multiples); the range lies inside the mapping,
+                // which `_file` keeps alive. No deallocator: the core unmaps.
+                let o = unsafe {
+                    msg!(self.device.0, self.s.new_buffer_no_copy,
+                        (base + win_start) as *mut c_void => *mut c_void,
+                        win_end - win_start => usize,
+                        STORAGE_SHARED | HAZARD_UNTRACKED => usize,
+                        NIL => Id; Id)
+                };
+                if o.is_null() {
+                    return Err(Error::backend("Metal refused to wrap the mapped checkpoint"));
+                }
+                let gpu = self.gpu_address(o);
+                let c = Arc::new(Chunk { obj: Obj(o), gpu, _file: file.clone() });
+                reg.retain(|_, w| w.strong_count() > 0);
+                reg.insert(key, Arc::downgrade(&c));
+                c
+            }
+        };
+        let offset = start - win_start;
+        let gpu = chunk.gpu + offset as u64;
+        Ok(MetalBuf { obj: None, chunk: Some(chunk), offset, bytes: end - start, pool: None, gpu })
+    }
+
+    // -------------------------------------------------------------- recording
+
+    fn encoder(&self, r: &mut Rec) -> Id {
+        if r.enc.is_none() {
+            with_pool(|| {
+                // SAFETY: valid queue; the autoreleased command buffer and encoder
+                // are retained before the pool ends.
+                unsafe {
+                    let cb = objc_retain(msg!(self.queue.0, self.s.command_buffer; Id));
+                    let enc = objc_retain(msg!(cb, self.s.compute_command_encoder; Id));
+                    r.cb = Some(Obj(cb));
+                    r.enc = Some(Obj(enc));
+                }
+            });
+        }
+        r.enc.as_ref().map(|e| e.0).unwrap_or(NIL)
+    }
+
+    /// End and commit the open command buffer (without waiting).
+    fn commit(&self, r: &mut Rec) {
+        if let (Some(enc), Some(cb)) = (r.enc.take(), r.cb.take()) {
+            // SAFETY: encoder and command buffer created in `encoder`.
+            unsafe {
+                msg!(enc.0, self.s.end_encoding; ());
+                msg!(cb.0, self.s.commit; ());
+            }
+            r.inflight.push(cb);
+            r.dispatches = 0;
+            self.pool.open_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Commit and wait for all GPU work; report GPU errors.
+    fn sync(&self, r: &mut Rec) -> Result<()> {
+        self.commit(r);
+        let mut first_err = None;
+        for cb in r.inflight.drain(..) {
+            // SAFETY: committed command buffers.
+            unsafe {
+                msg!(cb.0, self.s.wait_until_completed; ());
+                let st = msg!(cb.0, self.s.status; usize);
+                if st != CB_COMPLETED && first_err.is_none() {
+                    first_err = Some(with_pool(|| error_text(&self.s, msg!(cb.0, self.s.error; Id))));
+                }
+                let (a, b) = (msg!(cb.0, self.s.gpu_start_time; f64), msg!(cb.0, self.s.gpu_end_time; f64));
+                if b > a {
+                    r.gpu_seconds += b - a;
+                }
+            }
+        }
+        self.pool.done_seq.store(self.pool.open_seq.load(Ordering::Acquire) - 1, Ordering::Release);
+        match first_err {
+            Some(e) => Err(Error::backend(format!("Metal GPU work failed: {e}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Record one dispatch: buffers at indices 0.., ints at 20, floats at 21.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(&self, r: &mut Rec, name: &str, bufs: &[B<'_>], ints: &[i32], floats: &[f32], grid: (usize, usize), threads: usize, resident: &[Id]) -> Result<()> {
+        let (pipe, max) = self.pipes.get(name).ok_or_else(|| Error::backend(format!("no kernel {name}")))?;
+        if threads > *max {
+            return Err(Error::backend(format!("kernel {name} allows {max} threads per group, {threads} needed")));
+        }
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut staging: Vec<MetalBuf> = Vec::new();
+        let enc = self.encoder(r);
+        // SAFETY: the encoder is open; every bound buffer is alive for this call,
+        // and the command buffer retains it until the GPU is done.
+        unsafe {
+            msg!(enc, self.s.set_pipeline, pipe.0 => Id; ());
+            for (i, b) in bufs.iter().enumerate() {
+                match b {
+                    B::T(t) => {
+                        let mb = self.buf(t)?;
+                        msg!(enc, self.s.set_buffer, mb.id() => Id, mb.offset => usize, i => usize; ());
+                    }
+                    B::M(mb) => msg!(enc, self.s.set_buffer, mb.id() => Id, mb.offset => usize, i => usize; ()),
+                    B::H(bytes) if bytes.len() <= INLINE_BYTES => {
+                        let pad = [0u8; 16];
+                        let data: &[u8] = if bytes.is_empty() { &pad } else { bytes };
+                        msg!(enc, self.s.set_bytes, data.as_ptr() as *const c_void => *const c_void, data.len() => usize, i => usize; ())
+                    }
+                    B::H(bytes) => {
+                        let sb = self.host_buffer(bytes, true)?;
+                        msg!(enc, self.s.set_buffer, sb.id() => Id, sb.offset => usize, i => usize; ());
+                        staging.push(sb);
+                    }
+                }
+            }
+            let mut iv = [0i32; 16];
+            iv[..ints.len()].copy_from_slice(ints);
+            let mut fv = [0f32; 4];
+            fv[..floats.len()].copy_from_slice(floats);
+            msg!(enc, self.s.set_bytes, iv.as_ptr() as *const c_void => *const c_void, 64usize => usize, 20usize => usize; ());
+            msg!(enc, self.s.set_bytes, fv.as_ptr() as *const c_void => *const c_void, 16usize => usize, 21usize => usize; ());
+            if !resident.is_empty() {
+                msg!(enc, self.s.use_resources, resident.as_ptr() => *const Id, resident.len() => usize, USAGE_READ => usize; ());
+            }
+            msg!(enc, self.s.dispatch_threadgroups, MTLSize::new(grid.0, grid.1, 1) => MTLSize, MTLSize::new(threads, 1, 1) => MTLSize; ());
+        }
+        drop(staging); // back to the pool, tagged with this command buffer
+        r.dispatches += 1;
+        self.dispatch_count.fetch_add(1, Ordering::Relaxed);
+        if r.dispatches >= COMMIT_EVERY {
+            self.commit(r);
+        }
+        Ok(())
+    }
+
+    fn elementwise(&self, r: &mut Rec, name: &str, bufs: &[B<'_>], ints: &[i32], floats: &[f32], total: usize) -> Result<()> {
+        self.dispatch(r, name, bufs, ints, floats, (total.div_ceil(256), 1), 256, &[])
+    }
+
+    fn zero_fill(&self, r: &mut Rec, b: &MetalBuf, bytes: usize) -> Result<()> {
+        let words = bytes.div_ceil(4);
+        self.elementwise(r, "fill_zero", &[B::M(b)], &[i32_of(words, "fill")?], &[], words)
+    }
+
+    /// y[n, out] = x[n, in] · Wᵀ into `y` (a tensor of shape [n, out]).
+    fn linear_into(&self, r: &mut Rec, x: &Tensor, w: &LinearWeight, y: &Tensor) -> Result<()> {
+        let (n, k) = (x.rows(), x.cols());
+        let m = w.out_features();
+        let (ni, mi, ki) = (i32_of(n, "rows")?, i32_of(m, "outputs")?, i32_of(k, "inputs")?);
+        let small = n <= GEMV_MAX_ROWS;
+        let grid = if small { (m.div_ceil(8), 1) } else { (m.div_ceil(64), n.div_ceil(64)) };
+        let threads = if small { 256 } else { 128 };
+        match w {
+            LinearWeight::Bf16(t) => {
+                if t.dtype != DType::BF16 {
+                    return Err(Error::backend("linear: bf16 weight has the wrong dtype"));
+                }
+                self.dispatch(r, if small { "gemv_bf16" } else { "gemm_bf16" }, &[B::T(y), B::T(x), B::T(t)], &[ni, mi, ki], &[], grid, threads, &[])
+            }
+            LinearWeight::Fp8Block { w: wt, scale, block } => {
+                if wt.dtype != DType::U8 || scale.numel() < m.div_ceil(block[0]) * k.div_ceil(block[1]) || block[0] == 0 || block[1] == 0 {
+                    return Err(Error::backend("linear: FP8 weight or scales have the wrong shape"));
+                }
+                let (b0, b1) = (i32_of(block[0], "block")?, i32_of(block[1], "block")?);
+                self.dispatch(r, if small { "gemv_fp8" } else { "gemm_fp8" }, &[B::T(y), B::T(x), B::T(wt), B::T(scale)], &[ni, mi, ki, b0, b1], &[], grid, threads, &[])
+            }
+        }
+    }
+
+    fn check_bf16(&self, ts: &[&Tensor], what: &str) -> Result<()> {
+        for t in ts {
+            if t.dtype != DType::BF16 {
+                return Err(Error::backend(format!("{what}: expected a bf16 tensor, got {:?}", t.dtype)));
+            }
+            self.buf(t)?;
+        }
+        Ok(())
+    }
+}
+
+fn shape2(t: &Tensor) -> (usize, usize) {
+    (t.rows(), t.cols())
+}
+
+impl Drop for MetalBackend {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.rec.lock() {
+            let _ = self.sync(&mut r);
+        }
+    }
+}
+
+impl Backend for MetalBackend {
+    fn name(&self) -> &'static str {
+        "metal"
+    }
+
+    fn info(&self) -> BackendInfo {
+        // SAFETY: valid device.
+        let (total, used) = unsafe { (msg!(self.device.0, self.s.recommended_max; u64), msg!(self.device.0, self.s.current_allocated; usize) as u64) };
+        BackendInfo { name: "metal".into(), device: self.device_name.clone(), memory_total: Some(total), memory_free: Some(total.saturating_sub(used)) }
+    }
+
+    fn upload(&self, data: HostData<'_>, shape: &[usize]) -> Result<Tensor> {
+        let numel: usize = shape.iter().product();
+        let (dtype, bytes): (DType, &[u8]) = match data {
+            HostData::Bf16(v) => (DType::BF16, bytes_of(v)),
+            HostData::F32(v) => (DType::F32, bytes_of(v)),
+            HostData::U8(v) => (DType::U8, v),
+        };
+        if bytes.len() != numel * dsize(dtype) {
+            return Err(Error::backend("upload: data doesn't match the shape"));
+        }
+        let b = self.host_buffer(bytes, true)?;
+        Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
+    }
+
+    fn load_weight(&self, w: &MappedWeight, dtype: DType) -> Result<Tensor> {
+        let v = &w.view;
+        let numel = v.numel();
+        let same = matches!((v.dtype, dtype), (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U8, DType::U8));
+        if same {
+            let (file, start, end) = v.mapping();
+            let align = dsize(dtype);
+            if end - start == numel * align && (file.map.as_ptr() as usize + start) % align == 0 && end <= file.map.len() {
+                let b = self.mapped_view(&file, start, end)?;
+                return Ok(Tensor::new(dtype, v.shape.clone(), Arc::new(b)));
+            }
+        }
+        // converted or misaligned: a copy (small tensors only in practice)
+        let bytes: Vec<u8> = match (v.dtype, dtype) {
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3 | StDtype::U8, DType::U8) => v.bytes().to_vec(),
+            (StDtype::BF16, DType::F32) => v.to_f32()?.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
+        };
+        let b = self.host_buffer(&bytes, false)?;
+        Ok(Tensor::new(dtype, v.shape.clone(), Arc::new(b)))
+    }
+
+    fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
+        let numel: usize = shape.iter().product();
+        let b = self.alloc_owned_zeroed(numel * dsize(dtype))?;
+        Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
+    }
+
+    fn to_host_f32(&self, t: &Tensor) -> Result<Vec<f32>> {
+        let b = self.buf(t)?;
+        {
+            let mut r = self.lock()?;
+            self.sync(&mut r)?;
+        }
+        let n = t.numel();
+        // SAFETY: the GPU is idle and the buffer holds at least numel elements.
+        Ok(unsafe {
+            match t.dtype {
+                DType::BF16 => std::slice::from_raw_parts(b.ptr() as *const u16, n).iter().map(|&x| bf16_to_f32(x)).collect(),
+                DType::F32 => std::slice::from_raw_parts(b.ptr() as *const f32, n).to_vec(),
+                DType::U8 => std::slice::from_raw_parts(b.ptr() as *const u8, n).iter().map(|&x| x as f32).collect(),
+            }
+        })
+    }
+
+    fn copy_rows(&self, dst: &Tensor, dst_row: usize, src: &Tensor, src_row: usize, n: usize) -> Result<()> {
+        if dst.cols() != src.cols() || dst.dtype != src.dtype || dst_row + n > dst.rows() || src_row + n > src.rows() {
+            return Err(Error::backend("copy_rows: rows out of range or shapes differ"));
+        }
+        let row_bytes = dst.cols() * dsize(dst.dtype);
+        if n == 0 {
+            return Ok(());
+        }
+        if row_bytes % 2 != 0 {
+            return Err(Error::backend("copy_rows: odd row size"));
+        }
+        let mut r = self.lock()?;
+        let count = n * row_bytes / 2;
+        self.elementwise(
+            &mut r,
+            "copy_u16",
+            &[B::T(dst), B::T(src)],
+            &[i32_of(count, "copy")?, i32_of(dst_row * row_bytes / 2, "copy")?, i32_of(src_row * row_bytes / 2, "copy")?],
+            &[],
+            count,
+        )
+    }
+
+    fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        let mut words: Vec<u64> = Vec::new();
+        let mut keep: Vec<Tensor> = Vec::new();
+        let mut resources: Vec<Id> = Vec::new();
+        let mut meta: Option<(usize, usize, [usize; 2])> = None;
+        let mut ok = !experts.is_empty();
+        for e in &experts {
+            for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
+                match lw {
+                    LinearWeight::Fp8Block { w, scale, block } if w.dtype == DType::U8 => {
+                        let (wb, sb) = (self.buf(w)?, self.buf(scale)?);
+                        words.push(wb.gpu);
+                        words.push(sb.gpu);
+                        for id in [wb.id(), sb.id()] {
+                            if !resources.contains(&id) {
+                                resources.push(id);
+                            }
+                        }
+                        keep.push(w.clone());
+                        keep.push(scale.clone());
+                        let (m, k) = (w.shape[0], w.shape[1]);
+                        match (i, meta) {
+                            (0, None) => meta = Some((m, k, *block)),
+                            (0 | 1, Some((im, ik, b))) => ok &= m == im && k == ik && *block == b,
+                            (2, Some((im, ik, b))) => ok &= m == ik && k == im && *block == b,
+                            _ => ok = false,
+                        }
+                    }
+                    _ => ok = false,
+                }
+            }
+        }
+        let packed = match (ok, meta) {
+            (true, Some((inter, hidden, block))) => {
+                let table = self.host_buffer(bytes_of(&words), false)?;
+                Some(Arc::new(PackedExperts {
+                    table,
+                    resources,
+                    kind: 0,
+                    inter,
+                    hidden,
+                    q: [i32_of(block[0], "block")?, i32_of(block[1], "block")?, 0],
+                    _keep: keep,
+                }) as Arc<dyn std::any::Any + Send + Sync>)
+            }
+            _ => None,
+        };
+        Ok(ExpertSet { experts: Arc::new(experts), packed })
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        let mut r = self.lock()?;
+        self.sync(&mut r)
+    }
+
+    fn embedding(&self, table: &Tensor, ids: &[u32]) -> Result<Tensor> {
+        self.check_bf16(&[table], "embedding")?;
+        let (v, d) = shape2(table);
+        if ids.iter().any(|&i| i as usize >= v) {
+            return Err(Error::invalid("token id outside the embedding table"));
+        }
+        let out = self.act(&[ids.len(), d])?;
+        let mut r = self.lock()?;
+        self.elementwise(&mut r, "embedding", &[B::T(&out), B::T(table), B::H(bytes_of(ids))], &[i32_of(ids.len(), "ids")?, i32_of(d, "dim")?], &[], ids.len() * d)?;
+        Ok(out)
+    }
+
+    fn linear(&self, x: &Tensor, w: &LinearWeight) -> Result<Tensor> {
+        self.check_bf16(&[x], "linear")?;
+        let (n, k) = shape2(x);
+        if k != w.in_features() {
+            return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
+        }
+        let (m, wk) = (w.out_features(), w.in_features());
+        let wt = match w {
+            LinearWeight::Bf16(t) => t,
+            LinearWeight::Fp8Block { w, .. } => w,
+        };
+        if wt.numel() != m * wk {
+            return Err(Error::backend("linear: weight size doesn't match its shape"));
+        }
+        let out = self.act(&[n, m])?;
+        let mut r = self.lock()?;
+        self.linear_into(&mut r, x, w, &out)?;
+        Ok(out)
+    }
+
+    fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> {
+        self.check_bf16(&[x, w], "rms_norm")?;
+        let (n, c) = shape2(x);
+        if group == 0 || c % group != 0 || w.numel() == 0 {
+            return Err(Error::backend("rms_norm: columns not a multiple of the group"));
+        }
+        let out = self.act(&[n, c])?;
+        let mut r = self.lock()?;
+        self.dispatch(
+            &mut r,
+            "rms_norm",
+            &[B::T(&out), B::T(x), B::T(w)],
+            &[i32_of(c, "cols")?, i32_of(group, "group")?, i32_of(w.numel(), "weight")?, unit_offset as i32],
+            &[eps],
+            (n * (c / group), 1),
+            256,
+            &[],
+        )?;
+        Ok(out)
+    }
+
+    fn gated_rms_norm(&self, x: &Tensor, z: &Tensor, w: &Tensor, group: usize, eps: f32) -> Result<Tensor> {
+        self.check_bf16(&[x, z, w], "gated_rms_norm")?;
+        check_same_shape(x, z, "gated_rms_norm")?;
+        let (n, c) = shape2(x);
+        if group == 0 || c % group != 0 || w.numel() == 0 {
+            return Err(Error::backend("gated_rms_norm: columns not a multiple of the group"));
+        }
+        let out = self.act(&[n, c])?;
+        let mut r = self.lock()?;
+        self.dispatch(
+            &mut r,
+            "gated_rms_norm",
+            &[B::T(&out), B::T(x), B::T(z), B::T(w)],
+            &[i32_of(c, "cols")?, i32_of(group, "group")?, i32_of(w.numel(), "weight")?],
+            &[eps],
+            (n * (c / group), 1),
+            128,
+            &[],
+        )?;
+        Ok(out)
+    }
+
+    fn unary(&self, x: &Tensor, op: Unary) -> Result<Tensor> {
+        self.check_bf16(&[x], "unary")?;
+        let n = x.numel();
+        let out = self.act(&x.shape)?;
+        let (code, c) = match op {
+            Unary::Silu => (0, 0.0),
+            Unary::Sigmoid => (1, 0.0),
+            Unary::Scale(c) => (2, c),
+        };
+        let mut r = self.lock()?;
+        self.elementwise(&mut r, "unary", &[B::T(&out), B::T(x)], &[i32_of(n, "size")?, code], &[c], n)?;
+        Ok(out)
+    }
+
+    fn binary(&self, a: &Tensor, b: &Tensor, op: Binary, bc: Broadcast) -> Result<Tensor> {
+        self.check_bf16(&[a, b], "binary")?;
+        let (n, c) = shape2(a);
+        match bc {
+            Broadcast::Same => check_same_shape(a, b, "binary")?,
+            Broadcast::RowScalar => {
+                if b.numel() != n {
+                    return Err(Error::backend("binary: row-scalar operand has the wrong length"));
+                }
+            }
+        }
+        let out = self.act(&a.shape)?;
+        let total = n * c;
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "binary",
+            &[B::T(&out), B::T(a), B::T(b)],
+            &[i32_of(total, "size")?, i32_of(c.max(1), "cols")?, if op == Binary::Add { 0 } else { 1 }, if bc == Broadcast::Same { 0 } else { 1 }],
+            &[],
+            total,
+        )?;
+        Ok(out)
+    }
+
+    fn swiglu(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+        self.check_bf16(&[gate, up], "swiglu")?;
+        check_same_shape(gate, up, "swiglu")?;
+        let n = gate.numel();
+        let out = self.act(&gate.shape)?;
+        let mut r = self.lock()?;
+        self.elementwise(&mut r, "swiglu", &[B::T(&out), B::T(gate), B::T(up)], &[i32_of(n, "size")?], &[], n)?;
+        Ok(out)
+    }
+
+    fn strided_cols(&self, x: &Tensor, groups: usize, stride: usize, offset: usize, len: usize) -> Result<Tensor> {
+        self.check_bf16(&[x], "strided_cols")?;
+        let (n, c) = shape2(x);
+        if groups == 0 || (groups - 1) * stride + offset + len > c {
+            return Err(Error::backend("strided_cols: out of range"));
+        }
+        let out = self.act(&[n, groups * len])?;
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "strided_cols",
+            &[B::T(&out), B::T(x)],
+            &[i32_of(n, "rows")?, i32_of(c, "cols")?, i32_of(groups, "groups")?, i32_of(stride, "stride")?, i32_of(offset, "offset")?, i32_of(len, "len")?],
+            &[],
+            n * groups * len,
+        )?;
+        Ok(out)
+    }
+
+    fn tile_cols(&self, x: &Tensor, times: usize) -> Result<Tensor> {
+        self.check_bf16(&[x], "tile_cols")?;
+        let (n, d) = shape2(x);
+        let out = self.act(&[n, d * times])?;
+        let mut r = self.lock()?;
+        self.elementwise(&mut r, "tile_cols", &[B::T(&out), B::T(x)], &[i32_of(n, "rows")?, i32_of(d, "cols")?, i32_of(times, "times")?], &[], n * d * times)?;
+        Ok(out)
+    }
+
+    fn hc_mix(&self, x: &Tensor, w: &Tensor, streams: usize) -> Result<Tensor> {
+        self.check_bf16(&[x, w], "hc_mix")?;
+        check_same_shape(x, w, "hc_mix")?;
+        let (n, c) = shape2(x);
+        if streams == 0 || c % streams != 0 {
+            return Err(Error::backend("hc_mix: columns not a multiple of the streams"));
+        }
+        let d = c / streams;
+        let out = self.act(&[n, d])?;
+        let mut r = self.lock()?;
+        self.elementwise(&mut r, "hc_mix", &[B::T(&out), B::T(x), B::T(w)], &[i32_of(n, "rows")?, i32_of(streams, "streams")?, i32_of(d, "dim")?], &[], n * d)?;
+        Ok(out)
+    }
+
+    fn hc_inject(&self, hyper: &Tensor, h: &Tensor, iw: &Tensor) -> Result<Tensor> {
+        self.check_bf16(&[hyper, h, iw], "hc_inject")?;
+        let (n, c) = shape2(hyper);
+        let (d, s) = (h.cols(), iw.cols());
+        if s * d != c || h.rows() != n || iw.rows() != n {
+            return Err(Error::backend("hc_inject: shapes don't fit"));
+        }
+        let out = self.act(&[n, c])?;
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "hc_inject",
+            &[B::T(&out), B::T(hyper), B::T(h), B::T(iw)],
+            &[i32_of(n, "rows")?, i32_of(s, "streams")?, i32_of(d, "dim")?],
+            &[],
+            n * c,
+        )?;
+        Ok(out)
+    }
+
+    fn conv1d_causal(&self, x: &Tensor, w: &Tensor, state: &Tensor, dilation: usize, silu: bool) -> Result<Tensor> {
+        self.check_bf16(&[x, w, state], "conv1d")?;
+        let (n, c) = shape2(x);
+        let (wc, k) = shape2(w);
+        if k == 0 || dilation == 0 {
+            return Err(Error::backend("conv1d: empty kernel"));
+        }
+        let hist = (k - 1) * dilation;
+        if wc != c || state.cols() != c || state.rows() != hist {
+            return Err(Error::backend("conv1d: shapes don't fit"));
+        }
+        let out = self.act(&[n, c])?;
+        let mut r = self.lock()?;
+        let ints = [i32_of(n, "rows")?, i32_of(c, "channels")?, i32_of(k, "kernel")?, i32_of(dilation, "dilation")?, silu as i32];
+        self.elementwise(&mut r, "conv1d_causal", &[B::T(&out), B::T(x), B::T(w), B::T(state)], &ints, &[], n * c)?;
+        if hist > 0 {
+            let next = self.alloc(hist * c * 2, false)?;
+            self.elementwise(&mut r, "conv_state_next", &[B::M(&next), B::T(x), B::T(state)], &[ints[0], ints[1], i32_of(hist, "hist")?], &[], hist * c)?;
+            let count = hist * c;
+            self.elementwise(&mut r, "copy_u16", &[B::T(state), B::M(&next)], &[i32_of(count, "copy")?, 0, 0], &[], count)?;
+        }
+        Ok(out)
+    }
+
+    fn deltanet_gates(&self, a: &Tensor, b: &Tensor, a_log: &Tensor, dt_bias: &Tensor) -> Result<(Tensor, Tensor)> {
+        self.check_bf16(&[a, b, a_log, dt_bias], "deltanet_gates")?;
+        check_same_shape(a, b, "deltanet_gates")?;
+        let (n, h) = shape2(a);
+        if a_log.numel() != h || dt_bias.numel() != h {
+            return Err(Error::backend("deltanet_gates: shapes don't fit"));
+        }
+        let g = self.tensor(DType::F32, &[n, h])?;
+        let beta = self.act(&[n, h])?;
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "deltanet_gates",
+            &[B::T(&g), B::T(&beta), B::T(a), B::T(b), B::T(a_log), B::T(dt_bias)],
+            &[i32_of(n, "rows")?, i32_of(h, "heads")?],
+            &[],
+            n * h,
+        )?;
+        Ok((g, beta))
+    }
+
+    fn delta_rule(&self, qkv: &Tensor, g: &Tensor, beta: &Tensor, state: &Tensor, hk: usize, hv: usize, dk: usize, dv: usize) -> Result<Tensor> {
+        self.check_bf16(&[qkv, beta], "delta_rule")?;
+        let (n, c) = shape2(qkv);
+        if dk != 128 || dv % 32 != 0 || dv == 0 {
+            return Err(Error::backend(format!("the Metal delta-rule kernel supports key size 128 and value sizes in steps of 32 (got {dk}, {dv})")));
+        }
+        if hk == 0 || hv % hk != 0 || c != 2 * hk * dk + hv * dv || state.numel() != hv * dk * dv || state.dtype != DType::F32 || g.dtype != DType::F32 || g.numel() != n * hv || beta.numel() != n * hv {
+            return Err(Error::backend("delta_rule: shapes don't fit"));
+        }
+        self.buf(g)?;
+        self.buf(state)?;
+        let out = self.act(&[n, hv * dv])?;
+        let mut r = self.lock()?;
+        self.dispatch(
+            &mut r,
+            "delta_rule_128",
+            &[B::T(&out), B::T(qkv), B::T(g), B::T(beta), B::T(state)],
+            &[i32_of(n, "rows")?, i32_of(hk, "heads")?, i32_of(hv, "heads")?, i32_of(dv, "dim")?],
+            &[],
+            (hv * dv / 32, 1),
+            32,
+            &[],
+        )?;
+        Ok(out)
+    }
+
+    fn rope(&self, x: &Tensor, positions: &[u32], head_dim: usize, rot_dim: usize, inv_freq: &[f32]) -> Result<Tensor> {
+        self.check_bf16(&[x], "rope")?;
+        let (n, c) = shape2(x);
+        if positions.len() != n || head_dim == 0 || c % head_dim != 0 || rot_dim > head_dim || inv_freq.len() * 2 != rot_dim {
+            return Err(Error::backend("rope: shapes don't fit"));
+        }
+        // cos/sin on the host, exactly like the CPU reference: float32 angle,
+        // cos/sin in float64, rounded to float32 then bf16.
+        let half = rot_dim / 2;
+        let mut cs = Vec::with_capacity(n * half * 2);
+        for &p in positions {
+            for &f in inv_freq {
+                let a = (p as f32 * f) as f64;
+                cs.push(round_bf16(a.cos() as f32));
+                cs.push(round_bf16(a.sin() as f32));
+            }
+        }
+        let out = self.act(&[n, c])?;
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "rope",
+            &[B::T(&out), B::T(x), B::H(bytes_of(&cs))],
+            &[i32_of(n, "rows")?, i32_of(c / head_dim, "heads")?, i32_of(head_dim, "dim")?, i32_of(rot_dim, "rot")?],
+            &[],
+            n * c,
+        )?;
+        Ok(out)
+    }
+
+    fn mean_rows(&self, x: &Tensor, group: usize) -> Result<Tensor> {
+        self.check_bf16(&[x], "mean_rows")?;
+        let (n, c) = shape2(x);
+        if group == 0 || n % group != 0 {
+            return Err(Error::backend("mean_rows: rows not a multiple of the group"));
+        }
+        let out = self.act(&[n / group, c])?;
+        let mut r = self.lock()?;
+        self.elementwise(&mut r, "mean_rows", &[B::T(&out), B::T(x)], &[i32_of(n / group, "rows")?, i32_of(c, "cols")?, i32_of(group, "group")?], &[], n / group * c)?;
+        Ok(out)
+    }
+
+    fn attention(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        queries: &[AttnQuery],
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        self.check_bf16(&[q, k_cache, v_cache], "attention")?;
+        let (n, qc) = shape2(q);
+        if qc != heads * head_dim || queries.len() != n || head_dim % 32 != 0 || head_dim == 0 || head_dim > 512 {
+            return Err(Error::backend("attention: shapes don't fit (head size must be a multiple of 32, at most 512)"));
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 || k_cache.cols() != kv_heads * head_dim || v_cache.cols() != kv_heads * head_dim || v_cache.rows() < k_cache.rows() {
+            return Err(Error::backend("attention: cache shapes don't fit"));
+        }
+        let mut keys: Vec<u32> = Vec::new();
+        let mut off: Vec<u32> = vec![0];
+        for qr in queries {
+            let ks = selected_keys(qr, group_size.max(1));
+            if ks.iter().any(|&p| p >= k_cache.rows()) {
+                return Err(Error::backend("attention: key outside the cache"));
+            }
+            keys.extend(ks.iter().map(|&p| p as u32));
+            off.push(u32::try_from(keys.len()).map_err(|_| Error::backend("attention: too many keys"))?);
+        }
+        if keys.is_empty() {
+            keys.push(0);
+        }
+        let out = self.act(&[n, qc])?;
+        let mut r = self.lock()?;
+        self.dispatch(
+            &mut r,
+            "attention",
+            &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&keys)), B::H(bytes_of(&off))],
+            &[i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?],
+            &[scale],
+            (n * heads, 1),
+            256,
+            &[],
+        )?;
+        Ok(out)
+    }
+
+    fn index_scores(&self, q: &Tensor, keys: &Tensor, num_groups: usize, heads: usize, head_dim: usize) -> Result<Tensor> {
+        self.check_bf16(&[q, keys], "index_scores")?;
+        let (n, qc) = shape2(q);
+        if qc != heads * head_dim || keys.cols() != head_dim || num_groups > keys.rows() {
+            return Err(Error::backend("index_scores: shapes don't fit"));
+        }
+        let out = self.tensor(DType::F32, &[n, num_groups])?;
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "index_scores",
+            &[B::T(&out), B::T(q), B::T(keys)],
+            &[i32_of(n, "rows")?, i32_of(num_groups, "groups")?, i32_of(heads, "heads")?, i32_of(head_dim, "dim")?],
+            &[],
+            n * num_groups * 32,
+        )?;
+        Ok(out)
+    }
+
+    fn moe_experts(&self, x: &Tensor, routes: &[Route], experts: &ExpertSet) -> Result<Tensor> {
+        self.check_bf16(&[x], "moe")?;
+        let (n, d) = shape2(x);
+        let pe = experts
+            .packed
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<PackedExperts>())
+            .ok_or_else(|| Error::backend("the Metal backend needs FP8 or MLX-quantized experts"))?;
+        if pe.hidden != d {
+            return Err(Error::backend("moe: hidden size doesn't match the experts"));
+        }
+        let ne = experts.experts.len();
+        if routes.iter().any(|r| r.token as usize >= n || r.expert as usize >= ne) {
+            return Err(Error::backend("moe: route out of range"));
+        }
+        let rn = routes.len();
+        let inter = pe.inter;
+        let out = self.act(&[n, d])?;
+        let mut r = self.lock()?;
+        if rn == 0 {
+            let ob = self.buf(&out)?;
+            self.zero_fill(&mut r, ob, n * d * 2)?;
+            return Ok(out);
+        }
+        // the kernels read `I` as [inter, hidden, b0, b1, bits_gu, bits_d, gs, kind, which]
+        let (inter_i, d_i) = (i32_of(inter, "inter")?, i32_of(d, "hidden")?);
+        let ints = |which: i32| -> [i32; 9] {
+            if pe.kind == 0 {
+                [inter_i, d_i, pe.q[0], pe.q[1], 0, 0, 0, 0, which]
+            } else {
+                [inter_i, d_i, 0, 0, pe.q[0], pe.q[1], pe.q[2], pe.kind, which]
+            }
+        };
+        // y_row[i]: the row of Y holding route i's expert output
+        let mut y_row = vec![0u32; rn];
+        let y = self.alloc(rn * d * 2, false)?;
+        if rn <= MOE_GEMV_MAX_ROUTES {
+            // Decoding: read the experts route by route.
+            let toks: Vec<u32> = routes.iter().map(|rt| rt.token).collect();
+            let exps: Vec<u32> = routes.iter().map(|rt| rt.expert).collect();
+            for (i, v) in y_row.iter_mut().enumerate() {
+                *v = i as u32;
+            }
+            let a = self.alloc(rn * inter * 2, false)?;
+            self.dispatch(
+                &mut r,
+                "moe_gate_up",
+                &[B::M(&a), B::T(x), B::H(bytes_of(&toks)), B::H(bytes_of(&exps)), B::M(&pe.table), B::M(&pe.table)],
+                &ints(0),
+                &[],
+                (inter.div_ceil(8), rn),
+                256,
+                &pe.resources,
+            )?;
+            self.dispatch(
+                &mut r,
+                "moe_down",
+                &[B::M(&y), B::M(&a), B::H(&[]), B::H(bytes_of(&exps)), B::M(&pe.table), B::M(&pe.table)],
+                &ints(2),
+                &[],
+                (d.div_ceil(8), rn),
+                256,
+                &pe.resources,
+            )?;
+        } else {
+            // Prompt reading: routes sorted by expert, one grouped GEMM per projection.
+            let mut order: Vec<usize> = (0..rn).collect();
+            order.sort_by_key(|&i| (routes[i].expert, i));
+            let mut rtok = Vec::with_capacity(rn);
+            let mut tiles: Vec<i32> = Vec::new();
+            let mut s = 0;
+            while s < rn {
+                let e = routes[order[s]].expert;
+                let mut t = s;
+                while t < rn && routes[order[t]].expert == e {
+                    t += 1;
+                }
+                let mut a = s;
+                while a < t {
+                    let cnt = (t - a).min(64);
+                    tiles.extend([e as i32, a as i32, cnt as i32]);
+                    a += cnt;
+                }
+                s = t;
+            }
+            for (pos, &i) in order.iter().enumerate() {
+                rtok.push(routes[i].token);
+                y_row[i] = pos as u32;
+            }
+            let ntiles = tiles.len() / 3;
+            let g = self.alloc(rn * inter * 2, false)?;
+            let u = self.alloc(rn * inter * 2, false)?;
+            let a = self.alloc(rn * inter * 2, false)?;
+            let rtok_b = self.host_buffer(bytes_of(&rtok), true)?;
+            let tiles_b = self.host_buffer(bytes_of(&tiles), true)?;
+            for (which, outb) in [(0, &g), (1, &u)] {
+                self.dispatch(
+                    &mut r,
+                    "moe_gemm",
+                    &[B::M(outb), B::T(x), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table), B::M(&pe.table)],
+                    &ints(which),
+                    &[],
+                    (ntiles, inter.div_ceil(64)),
+                    128,
+                    &pe.resources,
+                )?;
+            }
+            let total = rn * inter;
+            self.elementwise(&mut r, "swiglu", &[B::M(&a), B::M(&g), B::M(&u)], &[i32_of(total, "size")?], &[], total)?;
+            self.dispatch(
+                &mut r,
+                "moe_gemm",
+                &[B::M(&y), B::M(&a), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table), B::M(&pe.table)],
+                &ints(2),
+                &[],
+                (ntiles, d.div_ceil(64)),
+                128,
+                &pe.resources,
+            )?;
+        }
+        // combine per token, in slot order
+        let mut per_tok: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
+        for (i, rt) in routes.iter().enumerate() {
+            per_tok[rt.token as usize].push((rt.slot, y_row[i]));
+        }
+        let mut tok_off = vec![0u32];
+        let mut tok_routes = Vec::with_capacity(rn);
+        for t in per_tok.iter_mut() {
+            t.sort_unstable();
+            tok_routes.extend(t.iter().map(|&(_, yr)| yr));
+            tok_off.push(tok_routes.len() as u32);
+        }
+        let mut weights = vec![0f32; rn];
+        for (i, rt) in routes.iter().enumerate() {
+            weights[y_row[i] as usize] = rt.weight;
+        }
+        self.elementwise(
+            &mut r,
+            "moe_combine",
+            &[B::T(&out), B::M(&y), B::H(bytes_of(&tok_off)), B::H(bytes_of(&tok_routes)), B::H(bytes_of(&weights))],
+            &[i32_of(n, "rows")?, i32_of(d, "hidden")?],
+            &[],
+            n * d,
+        )?;
+        Ok(out)
+    }
+
+    fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {
+        self.check_bf16(&[k, q, value], "ple_gate")?;
+        check_same_shape(k, q, "ple_gate")?;
+        let (n, c) = shape2(k);
+        let d = value.cols();
+        if d * streams != c || value.rows() != n {
+            return Err(Error::backend("ple_gate: shapes don't fit"));
+        }
+        let out = self.act(&[n, c])?;
+        let mut r = self.lock()?;
+        self.dispatch(
+            &mut r,
+            "ple_gate",
+            &[B::T(&out), B::T(k), B::T(q), B::T(value)],
+            &[i32_of(streams, "streams")?, i32_of(d, "dim")?],
+            &[],
+            (n * streams, 1),
+            256,
+            &[],
+        )?;
+        Ok(out)
+    }
+}

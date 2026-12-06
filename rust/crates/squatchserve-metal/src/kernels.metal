@@ -1,0 +1,694 @@
+// SquatchServe Metal kernels.
+//
+// Each kernel implements one Backend op with the rounding points written in
+// squatchserve-core/src/backend.rs. bf16 values are stored as `ushort` and
+// converted by hand (round to nearest, ties to even, exactly like
+// numerics::f32_to_bf16_bits), so nothing depends on the compiler's bfloat
+// rounding. Compiled at start with fast math OFF.
+//
+// Conventions: buffers at indices 0.., integer parameters in `I`
+// (buffer 20), float parameters in `F` (buffer 21).
+
+#include <metal_stdlib>
+using namespace metal;
+
+#define IP constant int* I [[buffer(20)]]
+#define FP constant float* F [[buffer(21)]]
+
+inline float b2f(ushort x) { return as_type<float>(uint(x) << 16); }
+inline ushort f2b(float x) {
+    uint b = as_type<uint>(x);
+    if (isnan(x)) return ushort((b >> 16) | 0x40);
+    uint lsb = (b >> 16) & 1u;
+    return ushort((b + 0x7FFFu + lsb) >> 16);
+}
+inline float rb(float x) { return b2f(f2b(x)); }
+inline float silu_f(float x) { return x / (1.0f + precise::exp(-x)); }
+inline float sigmoid_f(float x) { return 1.0f / (1.0f + precise::exp(-x)); }
+
+// FP8 E4M3 (fn) -> float, exact.
+inline float fp8_e4m3(uchar b) {
+    uint sign = b >> 7, ex = (b >> 3) & 0xF, man = b & 0x7;
+    float mag;
+    if (ex == 0xF && man == 0x7) mag = as_type<float>(0x7fc00000u);
+    else if (ex == 0) mag = float(man) * (1.0f / 512.0f);
+    else mag = as_type<float>(((ex + 120u) << 23) | (man << 20));
+    return sign ? -mag : mag;
+}
+
+// Sum over a threadgroup of `nsg` simdgroups. `sh` holds >= 32 floats.
+inline float tg_sum(float v, threadgroup float* sh, uint lane, uint sg, uint nsg) {
+    v = simd_sum(v);
+    if (lane == 0) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (uint i = 0; i < nsg; i++) s += sh[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+
+// ---------------------------------------------------------------- weight loaders
+
+// bf16 [m, k]
+struct WBf16 {
+    device const ushort* w;
+    int k;
+    inline float at(int o, int c) const { return b2f(w[(ulong)o * k + c]); }
+};
+
+// FP8 E4M3 [m, k] with float32 block scales [ceil(m/b0), ceil(k/b1)].
+// Effective weight rb(fp8 * scale): the reference's dequantized bf16.
+struct WFp8 {
+    device const uchar* w;
+    device const float* s;
+    int k, b0, b1, sc;
+    inline float at(int o, int c) const { return rb(fp8_e4m3(w[(ulong)o * k + c]) * s[(o / b0) * sc + c / b1]); }
+};
+
+// MLX affine quantization: `bits` per value packed little-endian into uint32
+// words, groups of `gs` values along k with bf16 scale and bias:
+// w = scale * q + bias, computed in float32 and rounded to bf16 (what MLX's
+// dequantize gives for bf16 scales).
+struct WAffine {
+    device const uint* w;
+    device const ushort* s;
+    device const ushort* bz;
+    int k, bits, gs;
+    inline float at(int o, int c) const {
+        ulong bitpos = ((ulong)o * k + c) * bits;
+        ulong word = bitpos >> 5;
+        uint sh = uint(bitpos & 31);
+        ulong two = (ulong)w[word] | ((sh + bits > 32) ? ((ulong)w[word + 1] << 32) : 0ul);
+        uint q = uint((two >> sh) & ((1ul << bits) - 1));
+        int g = (o * (k / gs)) + c / gs;
+        return rb(b2f(s[g]) * float(q) + b2f(bz[g]));
+    }
+};
+
+// ---------------------------------------------------------------- GEMM
+
+// y[n, m] = rb(x[n, k] · W[m, k]ᵀ), float32 accumulation.
+// Tile 64 (rows of x) x 64 (outputs), k step 32, 4 simdgroups each owning a
+// 32x32 block of 8x8 simdgroup matrices. Rows of x may come through a map
+// (MoE: the tokens of one expert), and so may the output rows.
+#define TM 64
+#define TN 64
+#define TK 32
+
+template <typename WL>
+inline void gemm_tile(WL wl, device const ushort* x, int x_cols, device const uint* xmap, int use_xmap,
+                      int row0, int nrows, int col0, int m, int k,
+                      device ushort* y, int y_cols, device const uint* ymap, int use_ymap,
+                      threadgroup float* sh, uint tid, uint sg) {
+    threadgroup float* Xs = sh;            // [TM][TK]
+    threadgroup float* Ws = sh + TM * TK;  // [TN][TK]
+    simdgroup_float8x8 acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    int sr = sg / 2, sc = sg % 2;
+    for (int k0 = 0; k0 < k; k0 += TK) {
+        for (int e = tid; e < TM * TK; e += 128) {
+            int r = e / TK, c = e % TK;
+            float xv = 0.0f, wv = 0.0f;
+            if (r < nrows && k0 + c < k) {
+                int xr = use_xmap ? int(xmap[row0 + r]) : row0 + r;
+                xv = b2f(x[(ulong)xr * x_cols + k0 + c]);
+            }
+            int o = col0 + r;
+            if (o < m && k0 + c < k) wv = wl.at(o, k0 + c);
+            Xs[e] = xv;
+            Ws[e] = wv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < TK; kk += 8) {
+            simdgroup_float8x8 a[4], b[4];
+            for (int i = 0; i < 4; i++) simdgroup_load(a[i], Xs + (sr * 32 + i * 8) * TK + kk, TK);
+            for (int j = 0; j < 4; j++) simdgroup_load(b[j], Ws + (sc * 32 + j * 8) * TK + kk, TK, ulong2(0, 0), true);
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // results through threadgroup memory (reuses the tile space: TM*TN floats)
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) simdgroup_store(acc[i][j], sh + (sr * 32 + i * 8) * TN + sc * 32 + j * 8, TN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = tid; e < TM * TN; e += 128) {
+        int r = e / TN, c = e % TN;
+        if (r < nrows && col0 + c < m) {
+            int yr = use_ymap ? int(ymap[row0 + r]) : row0 + r;
+            y[(ulong)yr * y_cols + col0 + c] = f2b(sh[e]);
+        }
+    }
+}
+
+// I: n, m, k
+kernel void gemm_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP,
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[TM * TN];
+    int n = I[0], m = I[1], k = I[2];
+    WBf16 wl = {w, k};
+    int row0 = tg.y * TM;
+    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg);
+}
+
+// I: n, m, k, b0, b1
+kernel void gemm_fp8(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uchar* w [[buffer(2)]],
+                     device const float* s [[buffer(3)]], IP,
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[TM * TN];
+    int n = I[0], m = I[1], k = I[2];
+    WFp8 wl = {w, s, k, I[3], I[4], (k + I[4] - 1) / I[4]};
+    int row0 = tg.y * TM;
+    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg);
+}
+
+// I: n, m, k, bits, group
+kernel void gemm_affine(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* w [[buffer(2)]],
+                        device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP,
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[TM * TN];
+    int n = I[0], m = I[1], k = I[2];
+    WAffine wl = {w, s, bz, k, I[3], I[4]};
+    int row0 = tg.y * TM;
+    gemm_tile(wl, x, k, (device const uint*)x, 0, row0, min(TM, n - row0), tg.x * TN, m, k, y, m, (device const uint*)x, 0, sh, tid, sg);
+}
+
+// ---------------------------------------------------------------- GEMV (few rows)
+
+// One simdgroup per output row, up to 8 input rows at once (decoding).
+#define GV_MAXN 8
+template <typename WL>
+inline void gemv_row(WL wl, device const ushort* x, int x_stride, int n, int k, device ushort* y, int y_stride, int row, uint lane) {
+    float acc[GV_MAXN];
+    for (int t = 0; t < GV_MAXN; t++) acc[t] = 0.0f;
+    for (int c = lane; c < k; c += 32) {
+        float wv = wl.at(row, c);
+        for (int t = 0; t < n; t++) acc[t] += b2f(x[(ulong)t * x_stride + c]) * wv;
+    }
+    for (int t = 0; t < n; t++) {
+        float v = simd_sum(acc[t]);
+        if (lane == 0) y[(ulong)t * y_stride + row] = f2b(v);
+    }
+}
+
+// I: n, m, k
+kernel void gemv_bf16(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP,
+                      uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    int n = I[0], m = I[1], k = I[2];
+    int row = tg * 8 + sg;
+    if (row >= m) return;
+    WBf16 wl = {w, k};
+    gemv_row(wl, x, k, n, k, y, m, row, lane);
+}
+
+kernel void gemv_fp8(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uchar* w [[buffer(2)]],
+                     device const float* s [[buffer(3)]], IP,
+                     uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    int n = I[0], m = I[1], k = I[2];
+    int row = tg * 8 + sg;
+    if (row >= m) return;
+    WFp8 wl = {w, s, k, I[3], I[4], (k + I[4] - 1) / I[4]};
+    gemv_row(wl, x, k, n, k, y, m, row, lane);
+}
+
+kernel void gemv_affine(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* w [[buffer(2)]],
+                        device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP,
+                        uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    int n = I[0], m = I[1], k = I[2];
+    int row = tg * 8 + sg;
+    if (row >= m) return;
+    WAffine wl = {w, s, bz, k, I[3], I[4]};
+    gemv_row(wl, x, k, n, k, y, m, row, lane);
+}
+
+// ---------------------------------------------------------------- MoE
+
+// Per-expert weight addresses (GPU addresses written by the host).
+struct ExpertFp8 {
+    device const uchar* gw; device const float* gs;
+    device const uchar* uw; device const float* us;
+    device const uchar* dw; device const float* ds;
+};
+struct ExpertAffine {
+    device const uint* gw; device const ushort* gs; device const ushort* gb;
+    device const uint* uw; device const ushort* us; device const ushort* ub;
+    device const uint* dw; device const ushort* ds; device const ushort* db;
+};
+
+inline WFp8 fp8_of(device const ExpertFp8& e, int which, int inter, int hidden, int b0, int b1) {
+    if (which == 0) return WFp8{e.gw, e.gs, hidden, b0, b1, (hidden + b1 - 1) / b1};
+    if (which == 1) return WFp8{e.uw, e.us, hidden, b0, b1, (hidden + b1 - 1) / b1};
+    return WFp8{e.dw, e.ds, inter, b0, b1, (inter + b1 - 1) / b1};
+}
+// bits: gate/up bits, down bits (MLX mixes them per layer)
+inline WAffine aff_of(device const ExpertAffine& e, int which, int inter, int hidden, int bits_gu, int bits_d, int gs) {
+    if (which == 0) return WAffine{e.gw, e.gs, e.gb, hidden, bits_gu, gs};
+    if (which == 1) return WAffine{e.uw, e.us, e.ub, hidden, bits_gu, gs};
+    return WAffine{e.dw, e.ds, e.db, inter, bits_d, gs};
+}
+
+// Decoding: gate and up for one route and one row of the intermediate, then
+// a = rb(rb(silu(rb(g))) * rb(u)). Grid (ceil(inter/8), routes).
+// I: inter, hidden, b0, b1 (fp8) | bits_gu, bits_d, gs (affine), kind (0 fp8, 1 affine)
+template <typename WL>
+inline void gate_up_row(WL g, WL u, device const ushort* xr, int k, uint lane, thread float& ag, thread float& au, int row) {
+    float a1 = 0.0f, a2 = 0.0f;
+    for (int c = lane; c < k; c += 32) {
+        float xv = b2f(xr[c]);
+        a1 += xv * g.at(row, c);
+        a2 += xv * u.at(row, c);
+    }
+    ag = simd_sum(a1);
+    au = simd_sum(a2);
+}
+
+kernel void moe_gate_up(device ushort* a [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* rtok [[buffer(2)]],
+                        device const uint* rexp [[buffer(3)]], device const ExpertFp8* ef [[buffer(4)]], device const ExpertAffine* ea [[buffer(5)]], IP,
+                        uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    int inter = I[0], hidden = I[1];
+    int row = tg.x * 8 + sg;
+    if (row >= inter) return;
+    int r = tg.y;
+    device const ushort* xr = x + (ulong)rtok[r] * hidden;
+    float g, u;
+    if (I[7] == 0) {
+        device const ExpertFp8& e = ef[rexp[r]];
+        gate_up_row(fp8_of(e, 0, inter, hidden, I[2], I[3]), fp8_of(e, 1, inter, hidden, I[2], I[3]), xr, hidden, lane, g, u, row);
+    } else {
+        device const ExpertAffine& e = ea[rexp[r]];
+        gate_up_row(aff_of(e, 0, inter, hidden, I[4], I[5], I[6]), aff_of(e, 1, inter, hidden, I[4], I[5], I[6]), xr, hidden, lane, g, u, row);
+    }
+    if (lane == 0) a[(ulong)r * inter + row] = f2b(rb(silu_f(rb(g))) * rb(u));
+}
+
+// y[r, row] = rb(a[r] · down[row]). Grid (ceil(hidden/8), routes). Same I as above.
+kernel void moe_down(device ushort* y [[buffer(0)]], device const ushort* a [[buffer(1)]], device const uint* rexp [[buffer(3)]],
+                     device const ExpertFp8* ef [[buffer(4)]], device const ExpertAffine* ea [[buffer(5)]], IP,
+                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    int inter = I[0], hidden = I[1];
+    int row = tg.x * 8 + sg;
+    if (row >= hidden) return;
+    int r = tg.y;
+    device const ushort* ar = a + (ulong)r * inter;
+    if (I[7] == 0) gemv_row(fp8_of(ef[rexp[r]], 2, inter, hidden, I[2], I[3]), ar, inter, 1, inter, y + (ulong)r * hidden, hidden, row, lane);
+    else gemv_row(aff_of(ea[rexp[r]], 2, inter, hidden, I[4], I[5], I[6]), ar, inter, 1, inter, y + (ulong)r * hidden, hidden, row, lane);
+}
+
+// Prompt reading: grouped GEMM over all experts in one dispatch. Routes are
+// sorted by expert on the host; `tiles[t] = (expert, first sorted route,
+// count <= 64)`. which: 0 gate, 1 up (x rows through rtok), 2 down (x rows are
+// the sorted routes themselves). Output row = sorted route.
+// Grid (tiles, ceil(m/64)). I: inter, hidden, b0, b1, bits_gu, bits_d, gs, kind, which
+kernel void moe_gemm(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* rtok [[buffer(2)]],
+                     device const int* tiles [[buffer(3)]], device const ExpertFp8* ef [[buffer(4)]], device const ExpertAffine* ea [[buffer(5)]], IP,
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[TM * TN];
+    int inter = I[0], hidden = I[1], which = I[8];
+    int e = tiles[tg.x * 3], start = tiles[tg.x * 3 + 1], cnt = tiles[tg.x * 3 + 2];
+    int m = which == 2 ? hidden : inter, k = which == 2 ? inter : hidden;
+    int use_map = which == 2 ? 0 : 1;
+    if (I[7] == 0)
+        gemm_tile(fp8_of(ef[e], which, inter, hidden, I[2], I[3]), x, k, rtok, use_map, start, cnt, tg.y * TN, m, k, y, m, rtok, 0, sh, tid, sg);
+    else
+        gemm_tile(aff_of(ea[e], which, inter, hidden, I[4], I[5], I[6]), x, k, rtok, use_map, start, cnt, tg.y * TN, m, k, y, m, rtok, 0, sh, tid, sg);
+}
+
+// out[t] = rb( sum over the token's routes (slot order) of rb(y[r] * w[r]) ). I: n, d
+kernel void moe_combine(device ushort* out [[buffer(0)]], device const ushort* y [[buffer(1)]], device const uint* tok_off [[buffer(2)]],
+                        device const uint* tok_routes [[buffer(3)]], device const float* wts [[buffer(4)]], IP, uint gid [[thread_position_in_grid]]) {
+    int n = I[0], d = I[1];
+    if (gid >= uint(n * d)) return;
+    int t = gid / d, i = gid % d;
+    float acc = 0.0f;
+    for (uint q = tok_off[t]; q < tok_off[t + 1]; q++) {
+        uint r = tok_routes[q];
+        acc += rb(b2f(y[(ulong)r * d + i]) * wts[r]);
+    }
+    out[gid] = f2b(acc);
+}
+
+// ---------------------------------------------------------------- copies
+
+kernel void fill_zero(device uint* out [[buffer(0)]], IP, uint gid [[thread_position_in_grid]]) {
+    if (gid < uint(I[0])) out[gid] = 0;
+}
+
+// byte-granular copy in 2-byte units: dst[doff + i] = src[soff + i]. I: count, doff, soff (in ushorts)
+kernel void copy_u16(device ushort* dst [[buffer(0)]], device const ushort* src [[buffer(1)]], IP, uint gid [[thread_position_in_grid]]) {
+    if (gid < uint(I[0])) dst[(ulong)I[1] + gid] = src[(ulong)I[2] + gid];
+}
+
+// I: n, d
+kernel void embedding(device ushort* out [[buffer(0)]], device const ushort* table [[buffer(1)]], device const uint* ids [[buffer(2)]], IP,
+                      uint gid [[thread_position_in_grid]]) {
+    int n = I[0], d = I[1];
+    if (gid >= uint(n * d)) return;
+    int r = gid / d, i = gid % d;
+    out[gid] = table[(ulong)ids[r] * d + i];
+}
+
+// I: n, cols, groups, stride, offset, len
+kernel void strided_cols(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], IP, uint gid [[thread_position_in_grid]]) {
+    int n = I[0], cols = I[1], groups = I[2], stride = I[3], offset = I[4], len = I[5];
+    if (gid >= uint(n * groups * len)) return;
+    int r = gid / (groups * len), rem = gid % (groups * len);
+    int g = rem / len, i = rem % len;
+    out[gid] = x[(ulong)r * cols + g * stride + offset + i];
+}
+
+// I: n, d, times
+kernel void tile_cols(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], IP, uint gid [[thread_position_in_grid]]) {
+    int n = I[0], d = I[1], times = I[2];
+    if (gid >= uint(n * d * times)) return;
+    int r = gid / (d * times), i = (gid % (d * times)) % d;
+    out[gid] = x[(ulong)r * d + i];
+}
+
+// ---------------------------------------------------------------- norms
+
+// One threadgroup (256) per (row, group). I: cols, group, wlen, unit_offset. F: eps
+kernel void rms_norm(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP, FP,
+                     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    int cols = I[0], group = I[1], wlen = I[2], unit = I[3];
+    int groups = cols / group;
+    ulong row = tg / groups;
+    int g = tg % groups;
+    device const ushort* xs = x + row * cols + g * group;
+    float ss = 0.0f;
+    for (int i = tid; i < group; i += nt) { float v = b2f(xs[i]); ss += v * v; }
+    ss = tg_sum(ss, sh, lane, sg, nsg);
+    float inv = precise::rsqrt(ss / float(group) + F[0]);
+    for (int i = tid; i < group; i += nt) {
+        int col = g * group + i;
+        float wi = b2f(w[col % wlen]);
+        if (unit) wi += 1.0f;
+        out[row * cols + col] = f2b(b2f(xs[i]) * inv * wi);
+    }
+}
+
+// n = rb(x*rsqrt(mean+eps)); y = rb(rb(w*n) * sigmoid(z)). I: cols, group, wlen. F: eps
+kernel void gated_rms_norm(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* z [[buffer(2)]],
+                           device const ushort* w [[buffer(3)]], IP, FP,
+                           uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    int cols = I[0], group = I[1], wlen = I[2];
+    int groups = cols / group;
+    ulong row = tg / groups;
+    int g = tg % groups;
+    ulong base = row * cols + g * group;
+    float ss = 0.0f;
+    for (int i = tid; i < group; i += nt) { float v = b2f(x[base + i]); ss += v * v; }
+    ss = tg_sum(ss, sh, lane, sg, nsg);
+    float inv = precise::rsqrt(ss / float(group) + F[0]);
+    for (int i = tid; i < group; i += nt) {
+        int col = g * group + i;
+        float nrm = rb(b2f(x[base + i]) * inv);
+        float a = rb(b2f(w[col % wlen]) * nrm);
+        out[base + i] = f2b(a * sigmoid_f(b2f(z[base + i])));
+    }
+}
+
+// ---------------------------------------------------------------- elementwise
+
+// I: total, op (0 silu, 1 sigmoid, 2 scale). F: c
+kernel void unary(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], IP, FP, uint gid [[thread_position_in_grid]]) {
+    if (gid >= uint(I[0])) return;
+    float v = b2f(x[gid]);
+    int op = I[1];
+    float r = op == 0 ? silu_f(v) : (op == 1 ? sigmoid_f(v) : v * F[0]);
+    out[gid] = f2b(r);
+}
+
+// I: total, cols, op (0 add, 1 mul), bcast (0 same, 1 row scalar)
+kernel void binary(device ushort* out [[buffer(0)]], device const ushort* a [[buffer(1)]], device const ushort* b [[buffer(2)]], IP,
+                   uint gid [[thread_position_in_grid]]) {
+    if (gid >= uint(I[0])) return;
+    float x = b2f(a[gid]);
+    float y = I[3] ? b2f(b[gid / I[1]]) : b2f(b[gid]);
+    out[gid] = f2b(I[2] == 0 ? x + y : x * y);
+}
+
+// I: total
+kernel void swiglu(device ushort* out [[buffer(0)]], device const ushort* g [[buffer(1)]], device const ushort* u [[buffer(2)]], IP,
+                   uint gid [[thread_position_in_grid]]) {
+    if (gid >= uint(I[0])) return;
+    out[gid] = f2b(rb(silu_f(b2f(g[gid]))) * b2f(u[gid]));
+}
+
+// y[r, i] = rb( sum_s rb(w*x) / S ). I: n, streams, d
+kernel void hc_mix(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]], IP,
+                   uint gid [[thread_position_in_grid]]) {
+    int n = I[0], streams = I[1], d = I[2];
+    if (gid >= uint(n * d)) return;
+    int r = gid / d, i = gid % d;
+    float acc = 0.0f;
+    for (int s = 0; s < streams; s++) {
+        ulong idx = (ulong)r * streams * d + s * d + i;
+        acc += rb(b2f(w[idx]) * b2f(x[idx]));
+    }
+    out[gid] = f2b(acc / float(streams));
+}
+
+// y_s = rb(hyper_s + rb(h * iw[s])). I: n, streams, d
+kernel void hc_inject(device ushort* out [[buffer(0)]], device const ushort* hyper [[buffer(1)]], device const ushort* h [[buffer(2)]],
+                      device const ushort* iw [[buffer(3)]], IP, uint gid [[thread_position_in_grid]]) {
+    int n = I[0], streams = I[1], d = I[2];
+    if (gid >= uint(n * streams * d)) return;
+    int r = gid / (streams * d), rem = gid % (streams * d);
+    int s = rem / d, i = rem % d;
+    out[gid] = f2b(b2f(hyper[gid]) + rb(b2f(h[(ulong)r * d + i]) * b2f(iw[r * streams + s])));
+}
+
+// ---------------------------------------------------------------- convolution
+
+// u = state rows ++ x rows; y[t,c] = rb(sum_j w[c,j] * u[t + j*dil, c]); optional rb(silu(y)).
+// I: n, c, k, dil, silu
+kernel void conv1d_causal(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* w [[buffer(2)]],
+                          device const ushort* state [[buffer(3)]], IP, uint gid [[thread_position_in_grid]]) {
+    int n = I[0], c = I[1], k = I[2], dil = I[3];
+    if (gid >= uint(n * c)) return;
+    int hist = (k - 1) * dil;
+    int t = gid / c, ch = gid % c;
+    float acc = 0.0f;
+    for (int j = 0; j < k; j++) {
+        int ui = t + j * dil;
+        float u = ui < hist ? b2f(state[(ulong)ui * c + ch]) : b2f(x[(ulong)(ui - hist) * c + ch]);
+        acc += b2f(w[(ulong)ch * k + j]) * u;
+    }
+    float v = rb(acc);
+    out[gid] = f2b(I[4] ? silu_f(v) : v);
+}
+
+// next[r] = u[n + r] for r < hist. I: n, c, hist
+kernel void conv_state_next(device ushort* next [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* state [[buffer(2)]], IP,
+                            uint gid [[thread_position_in_grid]]) {
+    int n = I[0], c = I[1], hist = I[2];
+    if (gid >= uint(hist * c)) return;
+    int r = gid / c, ch = gid % c;
+    int ui = n + r;
+    next[gid] = ui < hist ? state[(ulong)ui * c + ch] : x[(ulong)(ui - hist) * c + ch];
+}
+
+// ---------------------------------------------------------------- DeltaNet
+
+// I: n, h
+kernel void deltanet_gates(device float* g [[buffer(0)]], device ushort* beta [[buffer(1)]], device const ushort* a [[buffer(2)]],
+                           device const ushort* b [[buffer(3)]], device const ushort* a_log [[buffer(4)]], device const ushort* dt_bias [[buffer(5)]], IP,
+                           uint gid [[thread_position_in_grid]]) {
+    int n = I[0], h = I[1];
+    if (gid >= uint(n * h)) return;
+    int i = gid % h;
+    float x = b2f(a[gid]) + b2f(dt_bias[i]);
+    // softplus = log1p(exp(x)) with PyTorch's threshold 20. MSL has no log1p:
+    // log(u)·e/(u-1) with u = 1+e is accurate to a few ulp (Goldberg's trick).
+    float sp = x;
+    if (x <= 20.0f) {
+        float ex = precise::exp(x);
+        float u = 1.0f + ex;
+        sp = (u == 1.0f) ? ex : precise::log(u) * ex / (u - 1.0f);
+    }
+    g[gid] = -precise::exp(b2f(a_log[i])) * sp;
+    beta[gid] = f2b(sigmoid_f(b2f(b[gid])));
+}
+
+// The gated delta rule, sequential over tokens. Key head size 128.
+// One simdgroup per (value head, 32 value columns): lane j owns column
+// slice*32 + j of the state (128 floats in registers). q/k norms are computed
+// in every simdgroup (cheap) so no simdgroups wait on each other.
+// I: n, hk, hv, dv
+kernel void delta_rule_128(device ushort* out [[buffer(0)]], device const ushort* qkv [[buffer(1)]], device const float* g [[buffer(2)]],
+                           device const ushort* beta [[buffer(3)]], device float* state [[buffer(4)]], IP,
+                           uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const int DK = 128;
+    int n = I[0], hk = I[1], hv = I[2], dv = I[3];
+    int slices = dv / 32;
+    int h = tg / slices, j = (tg % slices) * 32 + lane;
+    int kh = h / (hv / hk);
+    int cols = 2 * hk * DK + hv * dv;
+    threadgroup float qs[DK], ks[DK];
+    float s[DK];
+    device float* st = state + (ulong)h * DK * dv;
+    for (int i = 0; i < DK; i++) s[i] = st[(ulong)i * dv + j];
+    float scale = precise::rsqrt(float(DK));
+    for (int t = 0; t < n; t++) {
+        device const ushort* row = qkv + (ulong)t * cols;
+        float qv[4], kv[4];
+        float qn = 0.0f, kn = 0.0f;
+        for (int e = 0; e < 4; e++) {
+            qv[e] = b2f(row[kh * DK + lane * 4 + e]);
+            kv[e] = b2f(row[hk * DK + kh * DK + lane * 4 + e]);
+            qn += qv[e] * qv[e];
+            kn += kv[e] * kv[e];
+        }
+        qn = simd_sum(qn);
+        kn = simd_sum(kn);
+        float qi = precise::rsqrt(qn + 1e-6f), ki = precise::rsqrt(kn + 1e-6f);
+        for (int e = 0; e < 4; e++) {
+            qs[lane * 4 + e] = qv[e] * qi * scale;
+            ks[lane * 4 + e] = kv[e] * ki;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float decay = precise::exp(g[(ulong)t * hv + h]);
+        float b = b2f(beta[(ulong)t * hv + h]);
+        float v = b2f(row[2 * hk * DK + h * dv + j]);
+        float m = 0.0f;
+        for (int i = 0; i < DK; i++) { s[i] *= decay; m += s[i] * ks[i]; }
+        float delta = (v - m) * b;
+        float o = 0.0f;
+        for (int i = 0; i < DK; i++) { s[i] += ks[i] * delta; o += s[i] * qs[i]; }
+        out[(ulong)t * hv * dv + h * dv + j] = f2b(o);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < DK; i++) st[(ulong)i * dv + j] = s[i];
+}
+
+// ---------------------------------------------------------------- rotary
+
+// cs[r * half + j] = (c, s): rb(cos), rb(sin) of the angle, computed on the
+// host in float64 from the float32 angle (exactly like the CPU backend).
+// I: n, heads, hd, rot
+kernel void rope(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], device const float2* cs [[buffer(2)]], IP,
+                 uint gid [[thread_position_in_grid]]) {
+    int n = I[0], heads = I[1], hd = I[2], rot = I[3];
+    if (gid >= uint(n * heads * hd)) return;
+    int half_ = rot / 2;
+    int r = gid / (heads * hd);
+    int d = gid % hd;
+    ulong base = gid - d;
+    if (d >= rot) { out[gid] = x[gid]; return; }
+    int jj = d < half_ ? d : d - half_;
+    float2 t = cs[r * half_ + jj];
+    float c = t.x, s = t.y;
+    float x1 = b2f(x[base + jj]), x2 = b2f(x[base + jj + half_]);
+    float y = d < half_ ? rb(rb(x1 * c) + rb(-x2 * s)) : rb(rb(x2 * c) + rb(x1 * s));
+    out[gid] = f2b(y);
+}
+
+// I: nout, c, group
+kernel void mean_rows(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], IP, uint gid [[thread_position_in_grid]]) {
+    int nout = I[0], c = I[1], group = I[2];
+    if (gid >= uint(nout * c)) return;
+    int r = gid / c, i = gid % c;
+    float acc = 0.0f;
+    for (int g = 0; g < group; g++) acc += b2f(x[((ulong)r * group + g) * c + i]);
+    out[gid] = f2b(acc / float(group));
+}
+
+// ---------------------------------------------------------------- attention
+
+// One threadgroup (8 simdgroups) per (query, head). Keys for query i:
+// keys[off[i] .. off[i+1]). Simdgroup w takes every 8th key; lane l owns dims
+// l*per .. l*per+per. Online softmax per simdgroup, merged at the end.
+// I: heads, kv_heads, hd. F: scale
+#define ATT_SG 8
+#define MAX_PER 16
+kernel void attention(device ushort* out [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* kc [[buffer(2)]],
+                      device const ushort* vc [[buffer(3)]], device const uint* keys [[buffer(4)]], device const uint* off [[buffer(5)]], IP, FP,
+                      uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    int heads = I[0], kv_heads = I[1], hd = I[2];
+    float scale = F[0];
+    int i = tg / heads, h = tg % heads;
+    int kh = h / (heads / kv_heads);
+    int per = hd / 32;
+    ulong qcols = (ulong)heads * hd, kcols = (ulong)kv_heads * hd;
+    float qv[MAX_PER], acc[MAX_PER];
+    for (int e = 0; e < per; e++) { qv[e] = b2f(q[i * qcols + h * hd + lane * per + e]); acc[e] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    uint a = off[i], b = off[i + 1];
+    for (uint kk = a + sg; kk < b; kk += ATT_SG) {
+        ulong p = keys[kk];
+        device const ushort* kr = kc + p * kcols + kh * hd + lane * per;
+        float d = 0.0f;
+        for (int e = 0; e < per; e++) d += qv[e] * b2f(kr[e]);
+        d = simd_sum(d) * scale;
+        float mn = max(m, d);
+        float corr = precise::exp(m - mn), w = precise::exp(d - mn);
+        device const ushort* vr = vc + p * kcols + kh * hd + lane * per;
+        for (int e = 0; e < per; e++) acc[e] = acc[e] * corr + w * b2f(vr[e]);
+        l = l * corr + w;
+        m = mn;
+    }
+    threadgroup float sm[ATT_SG], sl[ATT_SG];
+    threadgroup float sacc[ATT_SG * 512];
+    if (lane == 0) { sm[sg] = m; sl[sg] = l; }
+    for (int e = 0; e < per; e++) sacc[sg * 512 + lane * per + e] = acc[e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float M = -INFINITY;
+        for (int w = 0; w < ATT_SG; w++) M = max(M, sm[w]);
+        float L = 0.0f;
+        float o[MAX_PER];
+        for (int e = 0; e < per; e++) o[e] = 0.0f;
+        for (int w = 0; w < ATT_SG; w++) {
+            if (sl[w] == 0.0f) continue;
+            float f = precise::exp(sm[w] - M);
+            L += sl[w] * f;
+            for (int e = 0; e < per; e++) o[e] += sacc[w * 512 + lane * per + e] * f;
+        }
+        for (int e = 0; e < per; e++) out[i * qcols + h * hd + lane * per + e] = f2b(o[e] / L);
+    }
+}
+
+// s[i, g] = sum_h relu(q_ih . k_g) / sqrt(d). One simdgroup per (i, g). I: n, groups, heads, d
+kernel void index_scores(device float* out [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* keys [[buffer(2)]], IP,
+                         uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    int n = I[0], groups = I[1], heads = I[2], d = I[3];
+    uint w = gid / 32;
+    if (w >= uint(n * groups)) return;
+    int i = w / groups, g = w % groups;
+    float total = 0.0f;
+    for (int h = 0; h < heads; h++) {
+        float dot = 0.0f;
+        for (int e = lane; e < d; e += 32) dot += b2f(q[(ulong)i * heads * d + h * d + e]) * b2f(keys[(ulong)g * d + e]);
+        dot = simd_sum(dot);
+        total += max(dot, 0.0f);
+    }
+    if (lane == 0) out[(ulong)i * groups + g] = total * precise::rsqrt(float(d));
+}
+
+// ---------------------------------------------------------------- PLE gate
+
+// One threadgroup per (row, stream): dd = rb(rb(sum rb(k*q)) / sqrt(D));
+// a = rb(sqrt(max(|dd|, 1e-6))) * sign; y = rb(rb(sigmoid(a)) * value). I: streams, d
+kernel void ple_gate(device ushort* out [[buffer(0)]], device const ushort* k [[buffer(1)]], device const ushort* q [[buffer(2)]],
+                     device const ushort* value [[buffer(3)]], IP,
+                     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    int streams = I[0], d = I[1];
+    int row = tg / streams, s = tg % streams;
+    ulong base = (ulong)row * streams * d + s * d;
+    float acc = 0.0f;
+    for (int i = tid; i < d; i += nt) acc += rb(b2f(k[base + i]) * b2f(q[base + i]));
+    acc = tg_sum(acc, sh, lane, sg, nsg);
+    float dd = rb(rb(acc) / precise::sqrt(float(d)));
+    float mag = fabs(dd) > 1e-6f ? fabs(dd) : rb(1e-6f);
+    float sign = dd > 0.0f ? 1.0f : (dd < 0.0f ? -1.0f : 0.0f);
+    float a = rb(precise::sqrt(mag)) * sign;
+    float sgm = rb(sigmoid_f(a));
+    for (int i = tid; i < d; i += nt) out[base + i] = f2b(sgm * b2f(value[(ulong)row * d + i]));
+}

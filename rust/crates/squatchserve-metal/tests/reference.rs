@@ -1,5 +1,8 @@
-//! The shared correctness suite on the metal backend (runs once the backend is written).
-//!   SQUATCHSERVE_MODEL_DIR=<Qwen4-35B-A3B-FP8 folder> cargo test -p squatchserve-metal --release -- --ignored --nocapture
+//! The Metal backend against the CPU reference (op by op) and against the
+//! PyTorch reference (the shared suite).
+//!   cargo test -p squatchserve-metal --release                        # ops vs CPU (seconds)
+//!   SQUATCHSERVE_MODEL_DIR=<Qwen4-35B-A3B-FP8 folder> \
+//!     cargo test -p squatchserve-metal --release -- --ignored --nocapture
 
 use squatchserve_core::reference::run_suite;
 use std::sync::Arc;
@@ -16,7 +19,11 @@ fn reference_suite_metal() {
 }
 
 #[test]
-fn stub_says_what_is_missing() {
-    let e = squatchserve_metal::MetalBackend::new().err().expect("stub returns an error");
-    assert!(e.message.contains("not written yet"));
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn ops_match_the_cpu_backend() {
+    let gpu = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let cpu = Arc::new(squatchserve_cpu::CpuBackend::new());
+    let results = squatchserve_core::conformance::run(gpu, cpu).unwrap();
+    eprintln!("{}", squatchserve_core::conformance::report(&results));
+    assert!(results.iter().all(|r| r.ok), "some Metal ops differ from the CPU backend");
 }

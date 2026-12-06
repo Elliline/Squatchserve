@@ -1,105 +1,135 @@
-//! SquatchServe's Metal (Apple GPUs; the Mac Studio) backend.
+//! SquatchServe's Metal backend (Apple GPUs; written and checked on the Mac
+//! Studio, M5 Max 64 GB).
 //!
-//! STUB. The trait is wired up so the server can be built with
-//! `--features metal` and the shared test suite runs against it; every op
-//! returns "not implemented yet". See README.md in this folder for exactly
-//! what to implement and in what order, and HANDOFF.md at the workspace root.
+//! - Kernels: `src/kernels.metal`, compiled from source when the backend
+//!   starts (fast math off; no Xcode needed), bindings declared by hand in
+//!   `ffi.rs` (no third-party crates).
+//! - Unified memory: weights are not copied. Each checkpoint file is
+//!   memory-mapped by the core; the backend wraps the mapped pages in Metal
+//!   buffers (`newBufferWithBytesNoCopy`) in 256 MB windows, so the GPU reads
+//!   the page cache directly. Only windows holding weights the model uses are
+//!   wrapped: the 20 GB n-gram table is never touched by the GPU and stays on
+//!   disk.
+//! - Fewer, bigger GPU jobs: ops are recorded into one command buffer and
+//!   only committed when the host needs a result (or after a few hundred
+//!   dispatches, so the GPU starts early).
+//! - FP8 weights stay FP8 and become their exact bf16 values inside the
+//!   kernels. MoE: decoding reads each routed expert directly (one dispatch
+//!   for gate+up+SwiGLU, one for down); prompt reading runs one grouped
+//!   matrix product over all experts.
+//!
+//! All calls are serialized by one lock (the engine runs one forward pass at
+//! a time anyway).
 
-use squatchserve_core::backend::*;
-use squatchserve_core::error::{Error, Result};
+#[cfg(target_os = "macos")]
+mod ffi;
+#[cfg(target_os = "macos")]
+mod metal;
 
-pub struct MetalBackend {
-    _private: (),
+#[cfg(target_os = "macos")]
+pub use metal::MetalBackend;
+
+#[cfg(not(target_os = "macos"))]
+mod other {
+    use squatchserve_core::backend::*;
+    use squatchserve_core::error::{Error, Result};
+
+    /// Placeholder on systems without Metal: `new` always fails.
+    pub struct MetalBackend {
+        _private: (),
+    }
+
+    impl MetalBackend {
+        pub fn new() -> Result<MetalBackend> {
+            Err(Error::backend("the metal backend needs macOS (Apple GPUs)"))
+        }
+    }
+
+    fn no() -> Error {
+        Error::backend("the metal backend needs macOS")
+    }
+
+    impl Backend for MetalBackend {
+        fn name(&self) -> &'static str {
+            "metal"
+        }
+        fn info(&self) -> BackendInfo {
+            BackendInfo { name: "metal".into(), device: "unavailable".into(), memory_total: None, memory_free: None }
+        }
+        fn upload(&self, _: HostData<'_>, _: &[usize]) -> Result<Tensor> {
+            Err(no())
+        }
+        fn zeros(&self, _: DType, _: &[usize]) -> Result<Tensor> {
+            Err(no())
+        }
+        fn to_host_f32(&self, _: &Tensor) -> Result<Vec<f32>> {
+            Err(no())
+        }
+        fn copy_rows(&self, _: &Tensor, _: usize, _: &Tensor, _: usize, _: usize) -> Result<()> {
+            Err(no())
+        }
+        fn embedding(&self, _: &Tensor, _: &[u32]) -> Result<Tensor> {
+            Err(no())
+        }
+        fn linear(&self, _: &Tensor, _: &LinearWeight) -> Result<Tensor> {
+            Err(no())
+        }
+        fn rms_norm(&self, _: &Tensor, _: &Tensor, _: usize, _: f32, _: bool) -> Result<Tensor> {
+            Err(no())
+        }
+        fn gated_rms_norm(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: usize, _: f32) -> Result<Tensor> {
+            Err(no())
+        }
+        fn unary(&self, _: &Tensor, _: Unary) -> Result<Tensor> {
+            Err(no())
+        }
+        fn binary(&self, _: &Tensor, _: &Tensor, _: Binary, _: Broadcast) -> Result<Tensor> {
+            Err(no())
+        }
+        fn swiglu(&self, _: &Tensor, _: &Tensor) -> Result<Tensor> {
+            Err(no())
+        }
+        fn strided_cols(&self, _: &Tensor, _: usize, _: usize, _: usize, _: usize) -> Result<Tensor> {
+            Err(no())
+        }
+        fn tile_cols(&self, _: &Tensor, _: usize) -> Result<Tensor> {
+            Err(no())
+        }
+        fn hc_mix(&self, _: &Tensor, _: &Tensor, _: usize) -> Result<Tensor> {
+            Err(no())
+        }
+        fn hc_inject(&self, _: &Tensor, _: &Tensor, _: &Tensor) -> Result<Tensor> {
+            Err(no())
+        }
+        fn conv1d_causal(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: usize, _: bool) -> Result<Tensor> {
+            Err(no())
+        }
+        fn deltanet_gates(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: &Tensor) -> Result<(Tensor, Tensor)> {
+            Err(no())
+        }
+        fn delta_rule(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: &Tensor, _: usize, _: usize, _: usize, _: usize) -> Result<Tensor> {
+            Err(no())
+        }
+        fn rope(&self, _: &Tensor, _: &[u32], _: usize, _: usize, _: &[f32]) -> Result<Tensor> {
+            Err(no())
+        }
+        fn mean_rows(&self, _: &Tensor, _: usize) -> Result<Tensor> {
+            Err(no())
+        }
+        fn attention(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: &[AttnQuery], _: usize, _: usize, _: usize, _: usize, _: f32) -> Result<Tensor> {
+            Err(no())
+        }
+        fn index_scores(&self, _: &Tensor, _: &Tensor, _: usize, _: usize, _: usize) -> Result<Tensor> {
+            Err(no())
+        }
+        fn moe_experts(&self, _: &Tensor, _: &[Route], _: &ExpertSet) -> Result<Tensor> {
+            Err(no())
+        }
+        fn ple_gate(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: usize) -> Result<Tensor> {
+            Err(no())
+        }
+    }
 }
 
-impl MetalBackend {
-    /// Open the device. Returns an error until the backend is written.
-    pub fn new() -> Result<MetalBackend> {
-        Err(todo_err("opening the device"))
-    }
-}
-
-fn todo_err(what: &str) -> Error {
-    Error::backend(format!("the metal backend is not written yet ({what}); see crates/squatchserve-metal/README.md"))
-}
-
-impl Backend for MetalBackend {
-    fn name(&self) -> &'static str {
-        "metal"
-    }
-    fn info(&self) -> BackendInfo {
-        BackendInfo { name: "metal".into(), device: "not written yet".into(), memory_total: None, memory_free: None }
-    }
-    fn upload(&self, _data: HostData<'_>, _shape: &[usize]) -> Result<Tensor> {
-        Err(todo_err("upload"))
-    }
-    fn zeros(&self, _dtype: DType, _shape: &[usize]) -> Result<Tensor> {
-        Err(todo_err("zeros"))
-    }
-    fn to_host_f32(&self, _t: &Tensor) -> Result<Vec<f32>> {
-        Err(todo_err("to_host_f32"))
-    }
-    fn copy_rows(&self, _dst: &Tensor, _dst_row: usize, _src: &Tensor, _src_row: usize, _n: usize) -> Result<()> {
-        Err(todo_err("copy_rows"))
-    }
-    fn embedding(&self, _table: &Tensor, _ids: &[u32]) -> Result<Tensor> {
-        Err(todo_err("embedding"))
-    }
-    fn linear(&self, _x: &Tensor, _w: &LinearWeight) -> Result<Tensor> {
-        Err(todo_err("linear"))
-    }
-    fn rms_norm(&self, _x: &Tensor, _w: &Tensor, _group: usize, _eps: f32, _unit_offset: bool) -> Result<Tensor> {
-        Err(todo_err("rms_norm"))
-    }
-    fn gated_rms_norm(&self, _x: &Tensor, _z: &Tensor, _w: &Tensor, _group: usize, _eps: f32) -> Result<Tensor> {
-        Err(todo_err("gated_rms_norm"))
-    }
-    fn unary(&self, _x: &Tensor, _op: Unary) -> Result<Tensor> {
-        Err(todo_err("unary"))
-    }
-    fn binary(&self, _a: &Tensor, _b: &Tensor, _op: Binary, _bc: Broadcast) -> Result<Tensor> {
-        Err(todo_err("binary"))
-    }
-    fn swiglu(&self, _gate: &Tensor, _up: &Tensor) -> Result<Tensor> {
-        Err(todo_err("swiglu"))
-    }
-    fn strided_cols(&self, _x: &Tensor, _groups: usize, _stride: usize, _offset: usize, _len: usize) -> Result<Tensor> {
-        Err(todo_err("strided_cols"))
-    }
-    fn tile_cols(&self, _x: &Tensor, _times: usize) -> Result<Tensor> {
-        Err(todo_err("tile_cols"))
-    }
-    fn hc_mix(&self, _x: &Tensor, _w: &Tensor, _streams: usize) -> Result<Tensor> {
-        Err(todo_err("hc_mix"))
-    }
-    fn hc_inject(&self, _hyper: &Tensor, _h: &Tensor, _iw: &Tensor) -> Result<Tensor> {
-        Err(todo_err("hc_inject"))
-    }
-    fn conv1d_causal(&self, _x: &Tensor, _w: &Tensor, _state: &Tensor, _dilation: usize, _silu: bool) -> Result<Tensor> {
-        Err(todo_err("conv1d_causal"))
-    }
-    fn deltanet_gates(&self, _a: &Tensor, _b: &Tensor, _a_log: &Tensor, _dt_bias: &Tensor) -> Result<(Tensor, Tensor)> {
-        Err(todo_err("deltanet_gates"))
-    }
-    fn delta_rule(&self, _qkv: &Tensor, _g: &Tensor, _beta: &Tensor, _state: &Tensor, _hk: usize, _hv: usize, _dk: usize, _dv: usize) -> Result<Tensor> {
-        Err(todo_err("delta_rule"))
-    }
-    fn rope(&self, _x: &Tensor, _positions: &[u32], _head_dim: usize, _rot_dim: usize, _inv_freq: &[f32]) -> Result<Tensor> {
-        Err(todo_err("rope"))
-    }
-    fn mean_rows(&self, _x: &Tensor, _group: usize) -> Result<Tensor> {
-        Err(todo_err("mean_rows"))
-    }
-    fn attention(&self, _q: &Tensor, _k: &Tensor, _v: &Tensor, _queries: &[AttnQuery], _heads: usize, _kv_heads: usize, _head_dim: usize, _group_size: usize, _scale: f32) -> Result<Tensor> {
-        Err(todo_err("attention"))
-    }
-    fn index_scores(&self, _q: &Tensor, _keys: &Tensor, _num_groups: usize, _heads: usize, _head_dim: usize) -> Result<Tensor> {
-        Err(todo_err("index_scores"))
-    }
-    fn moe_experts(&self, _x: &Tensor, _routes: &[Route], _experts: &ExpertSet) -> Result<Tensor> {
-        Err(todo_err("moe_experts"))
-    }
-    fn ple_gate(&self, _k: &Tensor, _q: &Tensor, _value: &Tensor, _streams: usize) -> Result<Tensor> {
-        Err(todo_err("ple_gate"))
-    }
-}
+#[cfg(not(target_os = "macos"))]
+pub use other::MetalBackend;
