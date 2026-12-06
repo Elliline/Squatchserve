@@ -186,7 +186,7 @@ const FUNCS: &[&str] = &[
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "fp8_gemv", "moe_route", "moe_combine_fixed", "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8",
-    "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "quant_dequant", "f32_to_bf16",
+    "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "quant_dequant", "f32_to_bf16", "gemm_t128", "gemm_t64",
 ];
 
 /// Largest batch the bf16 GEMV handles (more rows: rocBLAS).
@@ -200,6 +200,16 @@ fn grid2(n: usize) -> (u32, u32) {
 }
 
 /// Output rows per block of the FP8 GEMV (measured on Halo with Vulkan's twin).
+/// Rows per block of the integer GEMVs: enough that a row's 16-byte chunks
+/// (`chunks`) roughly fill the 256/R threads it gets.
+fn quant_rows_per_group(chunks: usize) -> usize {
+    let mut r = 1;
+    while r < 8 && 256 / (2 * r) >= chunks {
+        r *= 2;
+    }
+    r
+}
+
 fn fp8_rows_per_group(m: usize) -> usize {
     match m {
         0..=511 => 1,
@@ -402,6 +412,47 @@ impl RocmBackend {
         )
     }
 
+    /// The tiled GEMM kernels (`gemm_t128`, or `gemm_t64` when grouped; see
+    /// kernels.hip). `fp8`: FP8 blocks; `quant`: (bits, group) of integer
+    /// weights, (0, 0) otherwise. `grouped`: (tiles, xrows, yrows, tile count),
+    /// with `w` / `s` then tables of per-expert pointers. Needs k % 16 == 0.
+    #[allow(clippy::too_many_arguments)]
+    fn tile_gemm(&self, y: u64, x: u64, w: u64, s: u64, n: usize, m: usize, k: usize, block: [usize; 2], grouped: Option<(u64, u64, u64, usize)>, fp8: bool, quant: (u32, usize)) -> Result<()> {
+        if !k.is_multiple_of(16) || (fp8 && !block[1].is_multiple_of(16)) || (quant.0 != 0 && !quant.1.is_multiple_of(16)) {
+            return Err(Error::backend("tiled gemm: k (and the weight's blocks) must be multiples of 16"));
+        }
+        let (tiles, xr, yr, nt) = grouped.unwrap_or((0, 0, 0, 0));
+        let (name, gy) = if grouped.is_some() { ("gemm_t64", nt) } else { ("gemm_t128", n.div_ceil(128)) };
+        if gy == 0 {
+            return Ok(());
+        }
+        if gy > 65535 {
+            return Err(Error::backend("tiled gemm: too many rows for one launch"));
+        }
+        self.launch(
+            name,
+            (m.div_ceil(128) as u32, gy as u32),
+            256,
+            &[
+                Arg::P(y),
+                Arg::P(x),
+                Arg::P(w),
+                Arg::P(s),
+                Arg::I(n as i32),
+                Arg::I(m as i32),
+                Arg::I(k as i32),
+                Arg::I(block[0] as i32),
+                Arg::I(block[1] as i32),
+                Arg::P(tiles),
+                Arg::P(xr),
+                Arg::P(yr),
+                Arg::I(fp8 as i32),
+                Arg::I(quant.0 as i32),
+                Arg::I(quant.1 as i32),
+            ],
+        )
+    }
+
     /// y[n, m] = x[n, k] · w[m, k]ᵀ, all float32.
     fn gemm_f32(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
         let (alpha, beta) = (1.0f32, 0.0f32);
@@ -508,10 +559,14 @@ impl RocmBackend {
                         (_, 3 | 4) => "qgemv4_n4",
                         _ => "qgemv4_n8",
                     };
-                    return self.launch(name, grid2(m), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32)]);
+                    let r = quant_rows_per_group(k / per);
+                    return self.launch(name, grid2(m.div_ceil(r)), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32), Arg::I(r as i32)]);
                 }
-                // prompts: float32 weights (q · scale, unrounded) and inputs,
-                // a float32 rocBLAS product, then one rounding to bf16
+                if k.is_multiple_of(16) {
+                    return self.tile_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group));
+                }
+                // otherwise: float32 weights (q · scale, unrounded) and
+                // inputs, a float32 rocBLAS product, then one rounding to bf16
                 let wf = self.alloc_raw(m * k * 4, true)?;
                 self.launch("quant_dequant", Self::grid_for(m * k), 256, &[Arg::P(wf.ptr), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32), Arg::I(*bits as i32)])?;
                 let xf = self.alloc_raw(n * k * 4, true)?;
@@ -1038,6 +1093,43 @@ impl Backend for RocmBackend {
             gemv(u.ptr, self.ptr(x)?, rowb.ptr, &pe.up_w, &pe.up_s, inter, d)?;
             self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
             gemv(y.ptr, a.ptr, identb.ptr, &pe.down_w, &pe.down_s, d, inter)?;
+        } else if d.is_multiple_of(16) && inter.is_multiple_of(16) && pe.block[1].is_multiple_of(16) {
+            // Prompt reading, grouped: sort the routes by expert; one tiled
+            // GEMM launch per projection covers every used expert.
+            let b = pe.block;
+            let mut order: Vec<u32> = (0..r as u32).collect();
+            order.sort_by_key(|&i| (routes[i as usize].expert, i));
+            let mut tiles: Vec<u32> = Vec::new();
+            let mut s = 0usize;
+            while s < r {
+                let e = routes[order[s] as usize].expert;
+                let mut end = s;
+                while end < r && routes[order[end] as usize].expert == e {
+                    end += 1;
+                }
+                let mut t0 = s;
+                while t0 < end {
+                    let cnt = (end - t0).min(64);
+                    tiles.extend([e, t0 as u32, cnt as u32]);
+                    t0 += cnt;
+                }
+                s = end;
+            }
+            let nt = tiles.len() / 3;
+            let tilesb = self.upload_u32(&tiles)?;
+            let toks: Vec<u32> = order.iter().map(|&i| routes[i as usize].token).collect();
+            let toksb = self.upload_u32(&toks)?;
+            let orderb = self.upload_u32(&order)?;
+            let g = self.alloc_raw(r * inter * 2, true)?;
+            let u = self.alloc_raw(r * inter * 2, true)?;
+            let a = self.alloc_raw(r * inter * 2, true)?;
+            let xp = self.ptr(x)?;
+            // gate and up: rows in sorted order, read from the token rows of x
+            self.tile_gemm(g.ptr, xp, pe.gate_w.ptr, pe.gate_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), true, (0, 0))?;
+            self.tile_gemm(u.ptr, xp, pe.up_w.ptr, pe.up_s.ptr, r, inter, d, b, Some((tilesb.ptr, toksb.ptr, 0, nt)), true, (0, 0))?;
+            self.launch("swiglu", Self::grid_for(r * inter), 256, &[Arg::P(a.ptr), Arg::P(g.ptr), Arg::P(u.ptr), Arg::Z((r * inter) as u64)])?;
+            // down: sorted rows of a, written back to each route's own row of y
+            self.tile_gemm(y.ptr, a.ptr, pe.down_w.ptr, pe.down_s.ptr, r, d, inter, b, Some((tilesb.ptr, 0, orderb.ptr, nt)), true, (0, 0))?;
         } else {
             // Prompt reading: one expert at a time, expanded to bf16, rocBLAS.
             let mut by_expert: Vec<Vec<u32>> = vec![Vec::new(); ne];

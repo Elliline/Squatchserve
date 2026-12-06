@@ -659,22 +659,28 @@ __global__ void moe_combine_fixed(bf16* out, const bf16* y, const float* w, int 
 // ---------------------------------------------------------------- integer weights (LinearWeight::Quant)
 
 // y[r, row] = rb(sum_c x[r, c] * q[row, c] * scale[row, c / group]) for r < n <= NR.
-// One output row per block of 256 (8 waves split k), 16-byte loads (16 int8 or
-// 32 int4 weights), each chunk's dot product times its group scale.
-// k % PER == 0, group % PER == 0. Rows numbered blockIdx.y * gridDim.x + blockIdx.x.
+// R output rows per block of 256 (1, 2, 4 or 8; short rows need several to
+// keep all threads busy), the 8/R waves of a row splitting its k range;
+// 16-byte loads (16 int8 or 32 int4 weights), each chunk's dot product times
+// its group scale. k % PER == 0, group % PER == 0. Blocks numbered
+// blockIdx.y * gridDim.x + blockIdx.x.
 template <int NR, int QB>
 __device__ void qgemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ scale,
-                           int n, int m, int k, int group) {
+                           int n, int m, int k, int group, int R) {
     constexpr int PER = QB == 8 ? 16 : 32;
-    int row = blockIdx.y * gridDim.x + blockIdx.x;
-    if (row >= m) return;
-    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * k * QB / 8);
-    const float* sr = scale + (size_t)row * (k / group);
-    int nch = k / PER;
+    int S = 8 / R;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int rl = warp / S, part = warp % S;
+    int row0 = (blockIdx.y * gridDim.x + blockIdx.x) * R;
+    int row = row0 + rl;
+    bool live = row < m;
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)(live ? row : 0) * k * QB / 8);
+    const float* sr = scale + (size_t)(live ? row : 0) * (k / group);
+    int nch = live ? k / PER : 0;
     float acc[NR];
 #pragma unroll
     for (int r = 0; r < NR; r++) acc[r] = 0.0f;
-    for (int c = threadIdx.x; c < nch; c += blockDim.x) {
+    for (int c = part * 32 + lane; c < nch; c += 32 * S) {
         uint4 q = wr[c];
         float s = sr[(c * PER) / group];
         uint32_t qw[4] = {q.x, q.y, q.z, q.w};
@@ -705,25 +711,25 @@ __device__ void qgemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, con
             }
         }
     }
-    __shared__ float part_s[NR][32];
-    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __shared__ float part_s[NR][8];
 #pragma unroll
     for (int r = 0; r < NR; r++) {
         float v = warp_sum(acc[r]);
         if (lane == 0) part_s[r][warp] = v;
     }
     __syncthreads();
-    if ((int)threadIdx.x < NR && (int)threadIdx.x < n) {
+    int orl = threadIdx.x / NR, r = threadIdx.x % NR, orow = row0 + orl;
+    if (orl < R && r < n && orow < m) {
         float sum = 0.0f;
-        for (int i = 0; i < nw; i++) sum += part_s[threadIdx.x][i];
-        y[(size_t)threadIdx.x * m + row] = f2b(sum);
+        for (int p = 0; p < S; p++) sum += part_s[r][orl * S + p];
+        y[(size_t)r * m + orow] = f2b(sum);
     }
 }
 
 extern "C" {
 #define QGEMV(NAME, NR, QB) \
-    __global__ void __launch_bounds__(256) NAME(bf16* y, const bf16* x, const uint8_t* w, const float* scale, int n, int m, int k, int group) { \
-        qgemv_impl<NR, QB>(y, x, w, scale, n, m, k, group); \
+    __global__ void __launch_bounds__(256) NAME(bf16* y, const bf16* x, const uint8_t* w, const float* scale, int n, int m, int k, int group, int R) { \
+        qgemv_impl<NR, QB>(y, x, w, scale, n, m, k, group, R); \
     }
 QGEMV(qgemv8_n1, 1, 8)
 QGEMV(qgemv8_n2, 2, 8)
@@ -750,5 +756,146 @@ __global__ void quant_dequant(float* out, const uint8_t* w, const float* scale, 
 // float32 -> bf16 (round to nearest even)
 __global__ void f32_to_bf16(bf16* out, const float* x, size_t n) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) out[i] = f2b(x[i]);
+}
+}  // extern "C"
+
+// ---------------------------------------------------------------- tiled GEMM (prompts)
+
+// y[yrow(i), o] = rb(sum_c x[xrow(i), c] * W[o, c]) — a port of the Vulkan
+// gemm_t128 / gemm_t64 kernels, same contract. A 128 (m) x BN (rows) tile per
+// block of 256, k steps of 16, each thread 8 m x RPT rows, loads prefetched
+// into registers while the previous step computes. Weights: bf16, FP8 blocks
+// (fp8 != 0; the exact bf16 rb(fp8 * scale)) or integers (qbits 8/4, q * scale
+// unrounded). Grouped (tiles != 0): tile t = (expert, first row, count) of the
+// sorted rows, w and s are then tables of per-expert pointers; xrows / yrows
+// map tile rows to rows of x / y (0 = identity). k % 16 == 0.
+template <int BN, int RPT>
+__device__ void gemm_tile_impl(bf16* __restrict__ y, const bf16* __restrict__ x, uint64_t w, uint64_t s, int n, int m, int k, int b0, int b1,
+                               const uint32_t* __restrict__ tiles, const uint32_t* __restrict__ xrows, const uint32_t* __restrict__ yrows,
+                               int fp8, int qbits, int qgroup) {
+    constexpr int BM = 128, BK = 16;
+    __shared__ float xs[BK][BN];
+    __shared__ float ws[BK][BM];
+    __shared__ uint32_t xrow_s[BN], yrow_s[BN];
+    int tid = threadIdx.x;
+    int m0 = blockIdx.x * BM;
+    int start, count;
+    uint64_t W = w, S = s;
+    if (tiles == nullptr) {
+        start = blockIdx.y * BN;
+        count = min(BN, n - start);
+    } else {
+        int t = blockIdx.y;
+        uint32_t e = tiles[3 * t];
+        start = tiles[3 * t + 1];
+        count = tiles[3 * t + 2];
+        W = reinterpret_cast<const uint64_t*>(w)[e];
+        if (fp8) S = reinterpret_cast<const uint64_t*>(s)[e];
+    }
+    if (tid < BN) {
+        int sr = start + min(tid, count - 1);
+        xrow_s[tid] = xrows == nullptr ? sr : xrows[sr];
+        yrow_s[tid] = yrows == nullptr ? sr : yrows[sr];
+    }
+    int sk = b1 > 0 ? (k + b1 - 1) / b1 : 1;
+    int tx = tid % 16, ty = tid / 16;
+    int lr = tid >> 1, lk = (tid & 1) * 8;
+    bool xload = lr < BN, xok = lr < count;
+    int mrow = m0 + lr;
+    bool wok = mrow < m;
+    const float* Sf = reinterpret_cast<const float*>(S);
+    float acc[RPT][8];
+#pragma unroll
+    for (int a = 0; a < RPT; a++)
+#pragma unroll
+        for (int b = 0; b < 8; b++) acc[a][b] = 0.0f;
+    __syncthreads();
+    uint32_t xr = xload ? xrow_s[lr] : 0;
+    uint4 xq = make_uint4(0, 0, 0, 0), wq = make_uint4(0, 0, 0, 0);
+    float wsc = 0.0f;
+    auto load = [&](int kb) {
+        if (xload && xok) xq = *reinterpret_cast<const uint4*>(x + (size_t)xr * k + kb + lk);
+        if (wok) {
+            size_t e0 = (size_t)mrow * k + kb + lk;
+            if (qbits == 8) {
+                uint2 v = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(W) + e0);
+                wq.x = v.x; wq.y = v.y;
+                wsc = Sf[(size_t)mrow * (k / qgroup) + (kb + lk) / qgroup];
+            } else if (qbits == 4) {
+                wq.x = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(W) + e0 / 2);
+                wsc = Sf[(size_t)mrow * (k / qgroup) + (kb + lk) / qgroup];
+            } else if (fp8) {
+                uint2 v = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(W) + e0);
+                wq.x = v.x; wq.y = v.y;
+                wsc = Sf[(size_t)(mrow / b0) * sk + (kb + lk) / b1];
+            } else {
+                wq = *reinterpret_cast<const uint4*>(reinterpret_cast<const bf16*>(W) + e0);
+            }
+        }
+    };
+    load(0);
+    for (int k0 = 0; k0 < k; k0 += BK) {
+        float f[8];
+        if (xload) {
+            unpack8(xq, f);
+#pragma unroll
+            for (int j = 0; j < 8; j++) xs[lk + j][lr] = f[j];
+        }
+        if (qbits == 8) {
+            uint32_t q[2] = {wq.x, wq.y};
+#pragma unroll
+            for (int j = 0; j < 8; j++) f[j] = (float)((int32_t)(q[j >> 2] << (24 - 8 * (j & 3))) >> 24) * wsc;
+        } else if (qbits == 4) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) f[j] = (float)((int32_t)(wq.x << (28 - 4 * j)) >> 28) * wsc;
+        } else if (fp8) {
+            uint32_t q[2] = {wq.x, wq.y};
+#pragma unroll
+            for (int j = 0; j < 8; j++) f[j] = rb(fp8f((q[j >> 2] >> ((j & 3) * 8)) & 0xFFu) * wsc);
+        } else {
+            unpack8(wq, f);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) ws[lk + j][lr] = wok ? f[j] : 0.0f;
+        __syncthreads();
+        if (k0 + BK < k) load(k0 + BK);
+#pragma unroll
+        for (int kk = 0; kk < BK; kk++) {
+            float a[RPT], b[8];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                a[i] = xs[kk][ty * 4 + i];
+                if (RPT == 8) a[4 + i] = xs[kk][64 + ty * 4 + i];
+                b[i] = ws[kk][tx * 4 + i];
+                b[4 + i] = ws[kk][64 + tx * 4 + i];
+            }
+#pragma unroll
+            for (int i = 0; i < RPT; i++)
+#pragma unroll
+                for (int j = 0; j < 8; j++) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < RPT; i++) {
+        int r = (i < 4 ? 0 : 64) + ty * 4 + (i & 3);
+        if (r >= count) continue;
+        size_t yo = (size_t)yrow_s[r] * m;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int mcol = m0 + (j < 4 ? 0 : 64) + tx * 4 + (j & 3);
+            if (mcol < m) y[yo + mcol] = f2b(acc[i][j]);
+        }
+    }
+}
+
+extern "C" {
+__global__ void __launch_bounds__(256) gemm_t128(bf16* y, const bf16* x, uint64_t w, uint64_t s, int n, int m, int k, int b0, int b1,
+                                                 const uint32_t* tiles, const uint32_t* xrows, const uint32_t* yrows, int fp8, int qbits, int qgroup) {
+    gemm_tile_impl<128, 8>(y, x, w, s, n, m, k, b0, b1, tiles, xrows, yrows, fp8, qbits, qgroup);
+}
+__global__ void __launch_bounds__(256) gemm_t64(bf16* y, const bf16* x, uint64_t w, uint64_t s, int n, int m, int k, int b0, int b1,
+                                                const uint32_t* tiles, const uint32_t* xrows, const uint32_t* yrows, int fp8, int qbits, int qgroup) {
+    gemm_tile_impl<64, 4>(y, x, w, s, n, m, k, b0, b1, tiles, xrows, yrows, fp8, qbits, qgroup);
 }
 }  // extern "C"

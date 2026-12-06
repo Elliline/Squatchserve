@@ -64,6 +64,16 @@ fn shape2(t: &Tensor) -> (usize, usize) {
 
 /// Output rows per FP8 GEMV workgroup (the rest of the 8 subgroups split
 /// each row's k range); measured on Halo with the model's expert shapes.
+/// Rows per workgroup of the integer GEMVs: enough that a row's 16-byte
+/// chunks (`chunks`) roughly fill the 256/R threads it gets.
+fn quant_rows_per_group(chunks: usize) -> usize {
+    let mut r = 1;
+    while r < 8 && 256 / (2 * r) >= chunks {
+        r *= 2;
+    }
+    r
+}
+
 fn fp8_rows_per_group(m: usize) -> usize {
     match m {
         0..=511 => 1,
@@ -256,7 +266,8 @@ impl VulkanBackend {
                         (_, 3 | 4) => "qgemv4_n4",
                         _ => "qgemv4_n8",
                     };
-                    return self.launch(name, grid2(m), &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(*group as u32)]);
+                    let r = quant_rows_per_group(k / per);
+                    return self.launch(name, grid2(m.div_ceil(r)), &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(*group as u32), Arg::U(r as u32)]);
                 }
                 self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group))
             }

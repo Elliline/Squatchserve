@@ -664,23 +664,27 @@ void main() {
 #define PER 32u
 #endif
 // Integer weights (LinearWeight::Quant): y[r, m] = rb(sum_c x[r, c] * q[m, c] * scale[m, c / group])
-// for r < n <= NMAX. One output row per workgroup, its k range split over the 8
-// subgroups; 16-byte loads (16 int8 or 32 int4 weights), the chunk's dot product
-// times its group scale. Rows numbered y * width + x. k % PER == 0, group % PER == 0.
-// out, x, w, scale, n, m, k, group
+// for r < n <= NMAX. R output rows per workgroup (1, 2, 4 or 8; short rows
+// need several to keep all 256 threads busy), the 8/R subgroups of a row
+// splitting its k range; 16-byte loads (16 int8 or 32 int4 weights), each
+// chunk's dot product times its group scale. Workgroups numbered y * width + x.
+// k % PER == 0, group % PER == 0.
+// out, x, w, scale, n, m, k, group, R
 layout(local_size_x = 256) in;
 shared float qpart[8][NMAX];
 void main() {
-    uint n = AU(4), mm = AU(5), k = AU(6), group = AU(7);
+    uint n = AU(4), mm = AU(5), k = AU(6), group = AU(7), R = AU(8);
+    uint S = 8u / R;
     uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint rl = sg / S, part = sg % S;
+    uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * R + rl;
     float acc[NMAX];
     [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = 0.0;
     if (row < mm) {
         uint nch = k / PER;
         uint64_t wrow = A(2) + uint64_t(row) * uint64_t(k * QB / 8u);
         uint64_t srow = A(3) + uint64_t(row) * uint64_t(k / group) * 4ul;
-        for (uint c = sg * 32u + lane; c < nch; c += 256u) {
+        for (uint c = part * 32u + lane; c < nch; c += 32u * S) {
             uvec4 q = V4(wrow).v[c];
             float s = F32(srow).v[(c * PER) / group];
             float wq[PER];
@@ -712,10 +716,12 @@ void main() {
     }
     barrier();
     uint t = gl_LocalInvocationID.x;
-    if (t < NMAX && t < n && row < mm) {
+    uint orl = t / NMAX, r = t % NMAX;
+    uint orow = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * R + orl;
+    if (orl < R && r < n && orow < mm) {
         float sum = 0.0;
-        for (uint p = 0; p < 8u; p++) sum += qpart[p][t];
-        st(A(0), t * mm + row, sum);
+        for (uint p = 0; p < S; p++) sum += qpart[orl * S + p][r];
+        st(A(0), r * mm + orow, sum);
     }
 }
 #endif
