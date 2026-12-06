@@ -509,6 +509,10 @@ template [[host_name("gemv_aff4_1")]] kernel void gemv_aff<4, 1>(device ushort*,
 template [[host_name("gemv_aff4_8")]] kernel void gemv_aff<4, 8>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
 template [[host_name("gemv_aff8_1")]] kernel void gemv_aff<8, 1>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
 template [[host_name("gemv_aff8_8")]] kernel void gemv_aff<8, 8>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+template [[host_name("gemv_aff4_2")]] kernel void gemv_aff<4, 2>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+template [[host_name("gemv_aff4_4")]] kernel void gemv_aff<4, 4>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+template [[host_name("gemv_aff8_2")]] kernel void gemv_aff<8, 2>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+template [[host_name("gemv_aff8_4")]] kernel void gemv_aff<8, 4>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
 
 // ---------------------------------------------------------------- MoE
 

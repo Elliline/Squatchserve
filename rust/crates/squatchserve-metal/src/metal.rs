@@ -18,7 +18,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 16] = [
+const EXTRA_KERNELS: [&str; 20] = [
     "ple_gate",
     "attention_part",
     "attention_merge",
@@ -29,6 +29,10 @@ const EXTRA_KERNELS: [&str; 16] = [
     "gemv_aff4_8",
     "gemv_aff8_1",
     "gemv_aff8_8",
+    "gemv_aff4_2",
+    "gemv_aff4_4",
+    "gemv_aff8_2",
+    "gemv_aff8_4",
     "moe_gate_up_aff4",
     "moe_gate_up_aff8",
     "moe_down_comb4",
@@ -744,14 +748,27 @@ impl MetalBackend {
                     }
                     let g = self.gemv_rows.max(1).min(16 / sk).min(groups);
                     let tgs = groups.div_ceil(g);
-                    let name = match (*bits, n) {
+                    // rows per threadgroup: the smallest variant that fits (a
+                    // wider one keeps registers for rows it doesn't have);
+                    // each row's arithmetic is the same in every variant
+                    let nt = match n {
+                        1 => 1,
+                        2 => 2,
+                        3 | 4 => 4,
+                        _ => 8,
+                    };
+                    let name = match (*bits, nt) {
                         (4, 1) => "gemv_aff4_1",
+                        (4, 2) => "gemv_aff4_2",
+                        (4, 4) => "gemv_aff4_4",
                         (4, _) => "gemv_aff4_8",
                         (_, 1) => "gemv_aff8_1",
+                        (_, 2) => "gemv_aff8_2",
+                        (_, 4) => "gemv_aff8_4",
                         _ => "gemv_aff8_8",
                     };
                     let ints = [ni, mi, ki, bi, gi, sk as i32, g as i32, 0, 0, 0, e0, e1, e2, e3, e4, v8];
-                    self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &fl, (tgs, n.div_ceil(8)), 32 * sk * g, &[])?;
+                    self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &fl, (tgs, n.div_ceil(nt)), 32 * sk * g, &[])?;
                     return Ok(fused);
                 }
                 let name = if small { "gemv_affine" } else { "gemm_affine" };

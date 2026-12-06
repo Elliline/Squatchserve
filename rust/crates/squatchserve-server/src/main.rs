@@ -2,7 +2,7 @@
 //!
 //!   squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal]
 //!                [--models-dir ~/models] [--config-dir ~/.config/squatchserve]
-//!                [--max-context 262144] [--no-mtp] [--mtp-drafts 0-3] [--mtp-dir DIR]
+//!                [--max-context 262144] [--no-mtp] [--mtp-drafts 0-3] [--mtp-sampled-drafts 0-3] [--mtp-dir DIR]
 //!                [--load NAME]
 //!
 //! Settings can also come from SQUATCHSERVE_HOST, SQUATCHSERVE_BACKEND,
@@ -27,6 +27,9 @@ pub struct Args {
     pub load_mtp: bool,
     /// Tokens the MTP head drafts per step for greedy requests (0: off).
     pub mtp_drafts: usize,
+    /// Drafts per step for sampled requests (0: off), checked by speculative
+    /// sampling (same output distribution as without drafting).
+    pub mtp_sampled_drafts: usize,
     /// Where to take the MTP head from if the model's files have none.
     pub mtp_dir: Option<PathBuf>,
     pub load: Option<String>,
@@ -53,6 +56,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         max_context: 262_144,
         load_mtp: true,
         mtp_drafts: 0,
+        mtp_sampled_drafts: 0,
         mtp_dir: None,
         load: None,
     };
@@ -90,6 +94,12 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                     return Err("--mtp-drafts must be a number from 0 to 3".into());
                 }
             }
+            "--mtp-sampled-drafts" => {
+                a.mtp_sampled_drafts = value()?.parse().map_err(|_| "--mtp-sampled-drafts must be a number from 0 to 3".to_string())?;
+                if a.mtp_sampled_drafts > 3 {
+                    return Err("--mtp-sampled-drafts must be a number from 0 to 3".into());
+                }
+            }
             "--mtp-dir" => a.mtp_dir = Some(PathBuf::from(value()?)),
             "--load" => a.load = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
@@ -107,7 +117,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 const USAGE: &str = "usage: squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal] \
-[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--mtp-drafts 0-3] [--mtp-dir DIR] [--load NAME]";
+[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--mtp-drafts 0-3] [--mtp-sampled-drafts 0-3] [--mtp-dir DIR] [--load NAME]";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -138,16 +148,17 @@ fn main() {
         backend_setting: args.backend.clone(),
         load_mtp: args.load_mtp,
         mtp_drafts: args.mtp_drafts,
+        mtp_sampled_drafts: args.mtp_sampled_drafts,
         mtp_dir: args.mtp_dir.clone(),
         max_context: args.max_context,
         max_queue: 32,
         log: Some(log.clone()),
     });
-    if args.mtp_drafts > 0 && !args.load_mtp {
-        log.warn("--mtp-drafts has no effect with --no-mtp (the head isn't loaded)");
+    if (args.mtp_drafts > 0 || args.mtp_sampled_drafts > 0) && !args.load_mtp {
+        log.warn("--mtp-drafts / --mtp-sampled-drafts have no effect with --no-mtp (the head isn't loaded)");
     }
-    if args.mtp_dir.is_some() && (args.mtp_drafts == 0 || !args.load_mtp) {
-        log.warn("--mtp-dir is only used with --mtp-drafts 1-3 (and without --no-mtp)");
+    if args.mtp_dir.is_some() && ((args.mtp_drafts == 0 && args.mtp_sampled_drafts == 0) || !args.load_mtp) {
+        log.warn("--mtp-dir is only used with --mtp-drafts or --mtp-sampled-drafts 1-3 (and without --no-mtp)");
     }
     let app = Arc::new(App::new(paths, log.clone(), Arc::new(CurlHub::default()), loader, Limits::default()));
     if let Some(w) = app.hosts.add_configured_host(&args.host) {

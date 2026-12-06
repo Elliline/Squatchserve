@@ -27,6 +27,8 @@ pub struct EngineLoader {
     pub load_mtp: bool,
     /// Drafts per step for greedy requests (0: off; needs the MTP head).
     pub mtp_drafts: usize,
+    /// Drafts per step for sampled requests (0: off; speculative sampling).
+    pub mtp_sampled_drafts: usize,
     /// MTP head from another checkpoint of the same model (MLX files have none).
     pub mtp_dir: Option<std::path::PathBuf>,
     pub max_context: usize,
@@ -63,11 +65,12 @@ impl Loader for EngineLoader {
     fn load(&self, _name: &str, path: &Path, _verified: bool) -> Result<Arc<dyn LoadedModel>, String> {
         let backend = backends::create(&self.backend_setting)?;
         // the head is only taken from another checkpoint when drafting is on
-        let opts = LoadOptions { load_mtp: self.load_mtp, mtp_dir: if self.mtp_drafts > 0 { self.mtp_dir.clone() } else { None } };
+        let opts = LoadOptions { load_mtp: self.load_mtp, mtp_dir: if self.mtp_drafts > 0 || self.mtp_sampled_drafts > 0 { self.mtp_dir.clone() } else { None } };
         let mut engine = Engine::load(path, backend, &opts).map_err(|e| e.message)?;
         engine.max_context = self.max_context;
         engine.mtp_drafts = if engine.model.mtp.is_some() { self.mtp_drafts } else { 0 };
-        if self.mtp_drafts > 0 && engine.model.mtp.is_none() {
+        engine.mtp_drafts_sampled = if engine.model.mtp.is_some() { self.mtp_sampled_drafts } else { 0 };
+        if (self.mtp_drafts > 0 || self.mtp_sampled_drafts > 0) && engine.model.mtp.is_none() {
             if let Some(log) = &self.log {
                 log.warn(&format!("{}: no MTP head (MLX files have none: --mtp-dir <FP8 checkpoint>), so --mtp-drafts is off for this model", path.display()));
             }
