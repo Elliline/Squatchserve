@@ -121,37 +121,103 @@ SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8 \
 time on Vulkan: `SQUATCHSERVE_VK_PROFILE=1` with
 `crates/squatchserve-vulkan/examples/profile.rs`.
 
-**Measured** (Halo, 128 tokens written, median of 2 runs; llama.cpp Vulkan
-with UD-Q4_K_M, ~4.8 bits: 51 tokens/s, 59 with MTP, 2,048 tokens read in
-1.4 s):
+**Measured, night 2** (branch `halo-speed`; Halo, 128 tokens written,
+median of 2 runs; llama.cpp Vulkan with UD-Q4_K_M, ~4.8 bits: 51 tokens/s,
+59 with MTP, 2,048 tokens read in 1.4 s). In brackets: night 1.
 
-| | ROCm bf16 | Vulkan bf16 | ROCm q4 | Vulkan q4 |
+| | ROCm bf16 | ROCm q8 | ROCm q4 | Vulkan bf16 | Vulkan q8 | Vulkan q4 |
+|---|---|---|---|---|---|---|
+| writing, short prompt, MTP off | 28.1 (28.0) | 41.0 | 43.2 (56.9) | 30.0 (29.6) | 45.5 | 48.1 (60.1) |
+| writing, short prompt, MTP 1 | 36.6 (36.0) | 47.1 | 52.4 (66.0) | 38.1 (35.6) | 56.7 | 57.6 (61.6) |
+| writing after 2,048 tokens, MTP off | 25.4 (25.4) | 35.5 | 37.2 (47.2) | 28.7 (27.6) | 42.5 | 44.7 (53.3) |
+| writing after 2,048 tokens, MTP 1 | 34.6 (34.0) | 45.9 | 48.5 (51.1) | 36.8 (31.8) | 52.8 | 56.6 (56.0) |
+| time to first token, short prompt | 0.27 s (0.50) | 0.26 s | 0.24 s (0.55) | 0.31 s (0.50) | 0.29 s | 0.28 s (0.56) |
+| reading 2,048 tokens | 1.16 s (2.8) | 1.27 s | 1.23 s (3.4) | 1.80 s (3.1) | 1.86 s | 1.73 s (3.0) |
+| reading 8,192 tokens | 5.7 s (12.9) | 6.1 s | 6.0 s (15.7) | 11.3 s (15.6) | 11.2 s | 10.9 s (14.6) |
+| GPU memory after loading | 39.1 GB | 36.8 GB | 30.3 GB (23.4) | 39.1 GB | 36.7 GB | 30.3 GB (23.6) |
+| warm load (weight cache hit) | 8.2 s | 8.6 s | 7.0 s (36) | 8.6 s | 7.9 s | 6.9 s (34) |
+
+Drafted text equals plain greedy text in every cell. q4 is slower and bigger
+than night 1 on purpose: night 1's all-4-bit q4 was below llama.cpp's
+quality; night 2's q4 copies UD-Q4_K_M's mix (below) and now matches it.
+
+Where the time goes reading 2,048 tokens (bf16): ROCm 386 ms MoE, 323 ms
+DeltaNet, 247 ms hyper-connections, 142 ms attention; Vulkan 634 ms MoE,
+438 ms DeltaNet, 348 ms hyper-connections, 349 ms attention (scalar
+flash attention, no matrix units yet). Writing (bf16, after 2,048 tokens,
+~43 ms per token): DeltaNet 25%, hyper-connections 23%, attention 12-17%,
+MoE 16%, output layer 10%.
+
+**Weight formats** (`--weights bf16|fp8|q8|q4`, default bf16 = exact):
+- `q8`: int8, group 128, for everything.
+- `q4`: dense weights int8 (group 128); expert gate/up int4 (group 32,
+  scales fitted per group by `fit_int4`); expert down kept FP8; the last
+  `Q4_FP8_LAYERS` (8) layers' experts and the MTP head kept FP8. This
+  mirrors UD-Q4_K_M (IQ4_XS early, Q4_K middle, Q5/Q6_K late layers and
+  down projections). Packed experts carry `quant` (gate/up) and
+  `down_quant` separately.
+
+**Weight cache**: converting q4 takes ~85 s, so the first load writes
+`<model>/.cache/squatchserve/weights-<format>.sqcache` and later loads read
+it (7-9 s). It is tied to the source by format, converter hash, config
+hash, and each safetensors file's stat and header hash, plus samples of
+every converted weight; every entry has a SHA-256 checked (in parallel)
+before use, folders may not be symlinks, and a mismatch means "convert
+again", never "trust it". Writes go to a temporary file, renamed when
+complete. `SQUATCHSERVE_WEIGHT_CACHE=0` turns it off. Code:
+`squatchserve_core::weight_cache`; the `converters_unchanged` test fails
+when a converter changes without bumping `CACHE_VERSION`. Time a load with
+`--example loadtime -- <dir> --backend rocm --weights q4`.
+
+**Quality check**: `rust/tests/quality/README.md`. Scores (prose / code):
+
+| | KL ROCm | top-1 ROCm | KL Vulkan | top-1 Vulkan |
 |---|---|---|---|---|
-| writing, short prompt, MTP off | 28.0 | 29.6 | 56.9 | 60.1 |
-| writing, short prompt, MTP 1 | 36.0 | 35.6 | 66.0 | 61.6 |
-| writing after 2,048 tokens, MTP off / 1 | 25.4 / 34.0 | 27.6 / 31.8 | 47.2 / 51.1 | 53.3 / 56.0 |
-| time to first token, short prompt | 0.50 s | 0.50 s | 0.55 s | 0.56 s |
-| reading 2,048 tokens | 2.8 s | 3.1 s | 3.4 s | 3.0 s |
-| reading 8,192 tokens | 12.9 s | 15.6 s | 15.7 s | 14.6 s |
-| GPU memory after loading | 39.1 GB | 39.1 GB | 23.4 GB | 23.6 GB |
+| fp8 | 0.0393 / 0.0153 | | 0.0421 / 0.0154 | |
+| q8 | 0.0333 / 0.0108 | | 0.0317 / 0.0097 | |
+| q4 | 0.0528 / 0.0165 | 90.5% / 96.7% | 0.0538 / 0.0161 | 90.1% / 96.7% |
+| llama.cpp Q4_K_M | 0.0474 / 0.0165 | 90.4% / 96.3% | 0.0451 / 0.0148 | 90.8% / 96.7% |
 
-Writing with exact bf16 weights is limited by memory bandwidth (~6.4 GB
-read per token at ~230 GB/s); the rest is ~1,600 small launches per
-token. Prompt reading is where llama.cpp is still 2x ahead.
+All formats answer 5/5 reference facts. q4's prose KL is ~12-19% above
+Q4_K_M's; q4's code is level with it.
+
+**MTP rollback**: `mtp_rollback_restores_state` (both backends) forces
+rejected drafts (1, 2, 3) at chosen positions after a short and a 2,302
+token prompt and compares the DeltaNet state, attention caches and
+hyper-connection state bit for bit with plain forwarding
+(`squatchserve_core::rollback`). 18/18 cases exact on both.
+
+**What CUDA and Metal can reuse**
+- Grouped-expert prompt reading (Vulkan `moe_prompt_gpu`, ROCm the same
+  shape): route on the GPU, sort the token→expert pairs by expert, run
+  one fused gate+up+SwiGLU GEMM per expert group, then down and a
+  weighted scatter-add. This took MoE from the biggest cost to a third of
+  the prompt.
+- The quality check lives in the core: add a `quality_against_baselines`
+  test (copy ROCm's, ~20 lines) and add a per-backend line to
+  `tests/quality/baselines.json` with `SQUATCHSERVE_QUALITY_OUT`.
+- The weight cache is backend-independent: any backend that loads through
+  `Loader::converted` gets it for free.
+- `rollback::run` works on any backend with `Model::state_dump`.
+- Batching lesson (Vulkan): submitting work in short batches once there is
+  enough of it (4 dispatches / 4,096 workgroups) keeps the GPU busy while
+  the CPU records the rest: 2.41 → 1.80 s for 2,048 tokens. CUDA streams do
+  this already; Metal command buffers benefit the same way.
+- Exact bf16/f16 matrix-unit GEMMs (f32 accumulate) pass the strict suite;
+  no need to fall back to scalar code for exactness.
 
 **Next**
 
-1. Prompt reading: attention for prompts is a simple kernel (0.9 s of
-   3.0 s at 2,048 tokens on Vulkan); a flash-attention style tiled kernel.
-   The delta rule reads prompts one token at a time: the chunked
-   algorithm. WMMA (gfx1151 matrix cores) for the prompt GEMMs.
-2. Writing: fuse more small jobs (hyper-connection read/write, norms) or
+1. Vulkan prompt reading (1.80 s vs llama.cpp's 1.4 s): flash attention
+   with cooperative matrices (349 ms now), the MoE grouped GEMMs (634 ms
+   vs ROCm's 386 ms), and the small-output linears (one takes 49 ms).
+2. q4 prose quality: the gap to Q4_K_M is on prose only; try per-group
+   minimums (Q4_K style) for gate/up, or int5 for the first layers.
+3. Writing: fuse more small jobs (hyper-connection read/write, norms) or
    record decode once (Vulkan command-buffer reuse / HIP graphs).
-3. A better 4-bit format (per-group zero points or K-quants style) to
-   cut the 7 mismatches; and converting experts at load takes ~30 s
-   (cache the converted file).
-4. ROCm memory: the pool caps cached buffers at 8 GB; memory after long
-   bench sessions is ~41 GB with bf16.
+4. Extend the rollback test to the MTP head's own cache, quantized weights
+   and chained passes.
+5. ROCm memory: the pool caps cached buffers at 8 GB.
 
 ## Sparky (CUDA + NVFP4)
 
@@ -252,9 +318,6 @@ the output:
 - The integer weight formats (`--weights q8|q4`) are not supported by the
   CUDA backend yet (it says so when loading).
 - Left from the `halo-layers` reviews:
-  - No test yet that `forward_ex(undo)` + `commit(keep)` + continuing gives
-    the same caches as plain forwarding (MTP rollback); today it is checked
-    end to end (greedy MTP text equals plain decoding on both Halo backends).
   - With sampling and a seed, MTP draws extra random numbers, so a seeded
     request gives different (equally distributed) text with `--mtp 0` and
     `--mtp 1`.
