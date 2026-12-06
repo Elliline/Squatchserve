@@ -155,7 +155,7 @@ impl Engine {
     /// would: greedy output stays identical, sampled output keeps exactly
     /// the plain sampling distribution.
     pub fn drafts_for(&self, p: &SamplingParams) -> Option<MtpOptions> {
-        if self.model.mtp.is_none() {
+        if self.model.mtp.is_none() || self.model.dumping() {
             return None;
         }
         let cap = self.model.backend.invariant_rows().saturating_sub(1).min(spec::MAX_DRAFTS);
@@ -290,7 +290,11 @@ impl Engine {
             _ => None,
         };
         let mut run = match &opts {
-            Some(o) => Run::Mtp(Box::new(MtpDecoder::new(&self.model, cap + o.max_drafts + 2, o)?)),
+            Some(o) => {
+                let mut d = MtpDecoder::new(&self.model, cap + o.max_drafts + 2, o)?;
+                d.set_limit(s.ids.len() + s.max_tokens + 8);
+                Run::Mtp(Box::new(d))
+            }
             None => {
                 let mut st = self.model.new_state(cap)?;
                 st.set_limit(s.ids.len() + s.max_tokens + 8);
@@ -765,8 +769,9 @@ fn worker_loop(engine: &Engine, rx: &Receiver<Job>, waiting: &AtomicUsize, closi
             if job.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            // drafting only for a request that starts alone
-            let alone = live.is_empty() && waiting.load(Ordering::SeqCst) == 0;
+            // drafting only for a request that starts alone (or that can
+            // never share a batch: then others just wait their turn)
+            let alone = live.is_empty() && (max_batch == 1 || waiting.load(Ordering::SeqCst) == 0);
             let tx = job.tx.clone();
             let cancel = job.cancel.clone();
             let shared = !live.is_empty();
@@ -793,7 +798,7 @@ fn worker_loop(engine: &Engine, rx: &Receiver<Job>, waiting: &AtomicUsize, closi
                 l.job.cancel.store(true, Ordering::SeqCst);
             }
         }
-        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_round(engine, &mut live, waiting)));
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_round(engine, &mut live, waiting, max_batch)));
         let shared = live.len() > 1;
         match step {
             Ok(Ok(())) => {}
@@ -833,15 +838,16 @@ fn worker_loop(engine: &Engine, rx: &Receiver<Job>, waiting: &AtomicUsize, closi
 /// takes one MTP step. Otherwise drafting requests switch to plain decoding
 /// and every request gets one token, the model running for all of them at
 /// once (on a batch-invariant backend each gets exactly what it would
-/// alone).
-fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize) -> Result<()> {
+/// alone). With `max_batch` 1 (backends that aren't batch-invariant) a
+/// waiting request can't join anyway, so the running one keeps drafting.
+fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize, max_batch: usize) -> Result<()> {
     for l in live.iter_mut() {
         if l.job.cancel.load(Ordering::Relaxed) && l.a.s.wants_more() {
             l.a.s.finish = FinishReason::Cancelled;
             l.a.s.done = true;
         }
     }
-    let solo = live.len() == 1 && waiting.load(Ordering::SeqCst) == 0;
+    let solo = live.len() == 1 && (max_batch == 1 || waiting.load(Ordering::SeqCst) == 0);
     let shared = live.len() > 1;
     if solo && matches!(live[0].a.run, Run::Mtp(_)) {
         let l = &mut live[0];

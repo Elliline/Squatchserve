@@ -449,7 +449,8 @@ Studio (not in the repo).
   - The test (600 fixed-seed replies per mode, chi-square per position,
     plus a power check that it tells temperature 1.0 from 0.8; about 12
     minutes on the Studio) is now `core/src/spec_check.rs`, run by the
-    Metal and CUDA test files (`mtp_sampled_drafting_matches_plain_sampling`).
+    CUDA, ROCm, Vulkan and Metal test files
+    (`mtp_sampled_drafting_matches_plain_sampling`).
 - **Night-2 Metal lessons** that carry over to any GPU:
   - Measure the real bandwidth first (`metal/tools/bandwidth.swift`: 586
     GB/s read, 504 copy here) and the GPU time per part (`bench
@@ -465,20 +466,22 @@ Studio (not in the repo).
     as the one-row kernel does; using a different (older, faster for 2–4
     rows) kernel for checking would break it. Make variants of the same
     arithmetic instead (`gemv_aff*_{1,2,4,8}`).
-- **CUDA**: the `LoadOptions` literals and the new `LinearWeight::Affine`
-  arm in the CUDA crate were edited without a CUDA machine (it can't be
-  compiled on the Mac). Build it on Sparky before merging.
+- **CUDA**: the Studio's edits to the CUDA crate (`LoadOptions` literals,
+  the `LinearWeight::Affine` arm) were built and tested on Sparky at the
+  merge (merge-dec6).
 
 ## Known limitations (all machines)
 
 Found in review and deliberately left for later; none affects correctness of
 the output:
 
-- One request at a time per model (the scheduler queues the rest, up to 32).
-  Batching several sequences is the next big step for throughput.
+- Only CUDA batches requests (up to 8, where rows are batch-invariant);
+  ROCm, Vulkan and Metal run one request at a time and queue the rest (up
+  to 32). There a running request keeps drafting while others wait.
 - Past 2,048 tokens the indexer's scores come back to the host for the
-  top-k choice on CPU and CUDA (and on Metal for prompts). Metal does it on
-  the device while decoding (`Backend::attention_topk`); port that.
+  top-k choice on the CPU, ROCm and Vulkan backends,
+  and on Metal for prompts. CUDA (`idx_select`) and Metal while decoding
+  (`Backend::attention_topk`) choose on the device.
 - A non-streaming request whose client disconnects runs to its end
   (`max_tokens`, default 8,192). Streaming requests are cancelled when the
   client goes away or stops reading for 2 minutes.

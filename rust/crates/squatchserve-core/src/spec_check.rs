@@ -39,6 +39,9 @@ pub fn greedy_drafting_matches_plain(engine: &Engine, prompts: &[(&str, Vec<u32>
     if engine.model.mtp.is_none() {
         return Err("no MTP head loaded".into());
     }
+    if draft_counts(engine).is_empty() {
+        return Err("this backend can't draft (Backend::invariant_rows is 1)".into());
+    }
     let greedy = SamplingParams::greedy();
     for (name, ids) in prompts {
         let (plain, _) = reply(engine, ids, n, &greedy, 0, None)?;

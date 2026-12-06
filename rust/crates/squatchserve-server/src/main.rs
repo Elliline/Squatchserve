@@ -138,7 +138,16 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 }
                 a.mtp_sampled_drafts = Some(n);
             }
-            "--mtp-dir" => a.mtp_dir = Some(PathBuf::from(value()?)),
+            "--mtp-dir" => {
+                // resolved once at start: a real folder, not a path that
+                // can change under the running server
+                let p = PathBuf::from(value()?);
+                let c = std::fs::canonicalize(&p).map_err(|e| format!("--mtp-dir {}: {e}", p.display()))?;
+                if !c.is_dir() {
+                    return Err(format!("--mtp-dir {}: not a folder", p.display()));
+                }
+                a.mtp_dir = Some(c);
+            }
             "--load" => a.load = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other:?}")),

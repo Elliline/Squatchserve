@@ -281,11 +281,15 @@ fn mtp_rollback_restores_state() {
     let _gpu = one_at_a_time();
     let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
     let be: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
-    let model = squatchserve_core::model::Model::load(dir.as_ref(), be, &squatchserve_core::model::LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
-    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], 3, 4).unwrap();
-    let (table, ok) = squatchserve_core::rollback::report(&cases);
-    println!("{table}");
-    assert!(ok, "a rollback left a different state");
+    let mut model = squatchserve_core::model::Model::load(dir.as_ref(), be, &squatchserve_core::model::LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
+    // CUDA's own per-token checkpoints, then the replay the other backends use
+    for replay in [false, true] {
+        model.force_replay = replay;
+        let cases = squatchserve_core::rollback::run(&model, &[18, 2302], 3, 4).unwrap();
+        let (table, ok) = squatchserve_core::rollback::report(&cases);
+        println!("{}:\n{table}", if replay { "replay rollback (DnCkpt::Replay)" } else { "CUDA checkpoints (DnCkpt::States)" });
+        assert!(ok, "a rollback left a different state (replay: {replay})");
+    }
 }
 
 /// Drafting through the engine (`Generator`, as the server decodes a

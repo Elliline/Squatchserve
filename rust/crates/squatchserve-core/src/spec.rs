@@ -231,6 +231,14 @@ impl<'a> MtpDecoder<'a> {
         Ok(())
     }
 
+    /// Cap how far the caches may grow: the prompt plus the most tokens the
+    /// request may write (drafting room is added here).
+    pub fn set_limit(&mut self, tokens: usize) {
+        let room = tokens.saturating_add(self.opts.max_drafts + 2);
+        self.st.set_limit(room);
+        self.ms.set_limit(room);
+    }
+
     /// Stop drafting and hand over the main model's state, to continue
     /// with plain decoding: it holds every token returned so far except the
     /// last one (that one is the next input). Valid after `start`, between

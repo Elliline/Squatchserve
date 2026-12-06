@@ -358,6 +358,18 @@ pub struct Model {
     /// Debug: when SQUATCHSERVE_DUMP_DIR is set, intermediate activations of
     /// each forward pass are written there (see tests/reference/dump_layers.py).
     dump: Option<std::sync::Mutex<Dumper>>,
+    /// Test only: undo verify steps by replaying (`DnCkpt::Replay`, what
+    /// backends without `native_deltanet_ckpt` use) even where the backend
+    /// has its own checkpoints, so CUDA can check the replay path too.
+    pub force_replay: bool,
+}
+
+impl Model {
+    /// Writing activation dumps (SQUATCHSERVE_DUMP_DIR)? Drafting is off then:
+    /// the dump path keeps no rollback checkpoints.
+    pub fn dumping(&self) -> bool {
+        self.dump.is_some()
+    }
 }
 
 /// Collects named activations and writes them as dump.bin + dump.json, the
@@ -887,7 +899,17 @@ impl Loader<'_> {
 /// The MTP head's attention caches: per layer `[k, v, idx_raw, idx_comp]`.
 pub struct MtpState {
     capacity: usize,
+    /// The caches never grow past this many positions (unless one call
+    /// needs more); see `SeqState::limit`.
+    limit: usize,
     layers: Vec<[Tensor; 4]>,
+}
+
+impl MtpState {
+    /// Cap how far the caches may grow (see `limit`).
+    pub fn set_limit(&mut self, tokens: usize) {
+        self.limit = tokens;
+    }
 }
 
 /// What `Model::rollback` needs to undo the tail of a verify step.
@@ -999,6 +1021,11 @@ impl Model {
     pub fn load(dir: &Path, backend: Arc<dyn Backend>, opts: &LoadOptions) -> Result<Model> {
         let t0 = Instant::now();
         let cfg = Qwen4Config::from_dir(dir)?;
+        // integer formats are converted at load: refuse early on a backend
+        // that can't run them (rather than failing every request later)
+        if opts.weights.quant().is_some() && matches!(backend.name(), "cuda" | "metal") {
+            return Err(Error::invalid(format!("--weights {} is not supported by the {} backend yet; use bf16 or fp8", opts.weights.name(), backend.name())));
+        }
         let ck = Checkpoint::open_dir(dir)?;
         let be: &dyn Backend = backend.as_ref();
         let mlx = !ck.contains("model.language_model.embed_tokens.weight") && ck.contains("model.embed_tokens.weight");
@@ -1084,27 +1111,38 @@ impl Model {
         } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
             Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)?)
         } else if let Some(mdir) = &opts.mtp_dir {
-            // the head from another checkpoint of the same model (same sizes)
-            let mcfg = Qwen4Config::from_dir(mdir)?;
-            // every size the head's weights and its forward pass depend on (it
-            // is loaded with its own config but run with the main model's)
-            let head_shape = |c: &Qwen4Config| {
-                (
-                    [c.hidden_size, c.hc_count, c.hc_lowrank, c.vocab_size, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim],
-                    [c.indexer_heads, c.indexer_kv_heads, c.indexer_head_dim, c.indexer_budget, c.indexer_group],
-                    [c.num_experts, c.experts_per_token, c.moe_intermediate, c.shared_intermediate, usize::from(c.norm_topk_prob)],
-                    (c.rms_norm_eps.to_bits(), c.rope_theta.to_bits()),
-                )
+            // the head from another checkpoint of the same model (same
+            // sizes). It is a speed-up only: if it doesn't fit this model,
+            // load without it (no drafting) rather than fail the load.
+            let from_dir = || -> Result<MtpWeights> {
+                let mcfg = Qwen4Config::from_dir(mdir)?;
+                // every size the head's weights and its forward pass depend on
+                // (it is loaded with its own config but run with the main model's)
+                let head_shape = |c: &Qwen4Config| {
+                    (
+                        [c.hidden_size, c.hc_count, c.hc_lowrank, c.vocab_size, c.num_heads, c.num_kv_heads, c.head_dim, c.rotary_dim],
+                        [c.indexer_heads, c.indexer_kv_heads, c.indexer_head_dim, c.indexer_budget, c.indexer_group],
+                        [c.num_experts, c.experts_per_token, c.moe_intermediate, c.shared_intermediate, usize::from(c.norm_topk_prob)],
+                        (c.rms_norm_eps.to_bits(), c.rope_theta.to_bits()),
+                    )
+                };
+                if head_shape(&mcfg) != head_shape(&cfg) {
+                    return Err(Error::model("the MTP checkpoint is for a different model"));
+                }
+                let mck = Checkpoint::open_dir(mdir)?;
+                let ml = Loader::exact(&mck, be, &mcfg, mdir);
+                if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
+                    return Err(Error::model("no MTP head in that checkpoint"));
+                }
+                load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)
             };
-            if head_shape(&mcfg) != head_shape(&cfg) {
-                return Err(Error::model(format!("{}: the MTP checkpoint is for a different model", mdir.display())));
+            match from_dir() {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    eprintln!("warning: MTP head from {} not used ({e}); loading without drafting", mdir.display());
+                    None
+                }
             }
-            let mck = Checkpoint::open_dir(mdir)?;
-            let ml = Loader::exact(&mck, be, &mcfg, mdir);
-            if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
-                return Err(Error::model(format!("{}: no MTP head in this checkpoint", mdir.display())));
-            }
-            Some(load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)?)
         } else {
             None
         };
@@ -1158,7 +1196,7 @@ impl Model {
         }
         drop(l);
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
-        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note })
+        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note, force_replay: false })
     }
 
     /// Debug: with SQUATCHSERVE_DEBUG_FEED_DIR set to a reference dump folder,
@@ -1478,7 +1516,7 @@ impl Model {
                 (Mixer::DeltaNet(w), LayerCache::Linear { conv, rec }) => {
                     let y = if dumping {
                         self.deltanet(w, &x, conv, rec, li)?.0
-                    } else if keep.is_some() && n > 1 && be.native_deltanet_ckpt() {
+                    } else if keep.is_some() && n > 1 && be.native_deltanet_ckpt() && !self.force_replay {
                         // the backend records each token's states in the pass
                         let cc = be.empty(conv.dtype, &[(n - 1) * conv.rows(), conv.cols()])?;
                         let rc = be.empty(DType::F32, &[n - 1, rec.numel()])?;
@@ -1640,7 +1678,7 @@ impl Model {
                 be.zeros(DType::BF16, &[capacity / c.indexer_group, c.indexer_head_dim])?,
             ]);
         }
-        Ok(MtpState { capacity, layers })
+        Ok(MtpState { capacity, limit: usize::MAX, layers })
     }
 
     /// One MTP draft step at positions `p0..p0+n` (vLLM's Qwen4Exp MTP,
@@ -1674,7 +1712,7 @@ impl Model {
         }
         if p0 + n > ms.capacity {
             let g = c.indexer_group;
-            let new_cap = (p0 + n).max(ms.capacity * 2).next_multiple_of(g);
+            let new_cap = (p0 + n).max((ms.capacity * 2).min(ms.limit)).next_multiple_of(g);
             for l in ms.layers.iter_mut() {
                 for (i, t) in l.iter_mut().enumerate() {
                     let rows = if i == 3 { new_cap / g } else { new_cap };
