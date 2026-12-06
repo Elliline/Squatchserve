@@ -425,6 +425,91 @@ kernel void gemv_affine(device ushort* y [[buffer(0)]], device const ushort* x [
     gemv_row(wl, xs, k, nn, k, ys, m, row, lane, I[10], I + 11, F);
 }
 
+// Decoding with MLX affine 4- or 8-bit weights (up to 8 input rows).
+// Each simdgroup takes 4 output rows at once, so every input value it loads
+// serves 4 rows, and the 4 rows' weight words are in flight together. SK
+// simdgroups split the inputs (blocks of 256: simdgroup s takes blocks s,
+// s+SK, ...) and their sums are added in simdgroup order, so a row's result
+// never depends on how many input rows came with it (MTP needs that).
+// Per weight the arithmetic is load8's: rb(scale·q + bias), product exact
+// in float32, 8 products summed per step.
+// I: n, m, k, bits, gs, SK, G, ..., I[10..15) ops, F their scales.
+// A threadgroup is G row groups (4 rows each) × SK input splits
+// (SK·G ≤ 16). Grid (ceil(m/(4G)), ceil(n/NT)), 32·SK·G threads.
+#define AF_R 4
+template <int BITS>
+inline void aff_load8(device const uint* w, device const ushort* s, device const ushort* bz, uint wpr, uint gpr, uint gsh, int row, int c, thread float* v) {
+    uint g = uint(row) * gpr + (uint(c) >> gsh);
+    float sv = b2f(s[g]), bv = b2f(bz[g]);
+    if (BITS == 4) {
+        uint a = w[uint(row) * wpr + (uint(c) >> 3)];
+        for (int i = 0; i < 8; i++) v[i] = rb_normal(fma(sv, float((a >> (4 * i)) & 15u), bv));
+    } else {
+        uint o = uint(row) * wpr + (uint(c) >> 2);
+        uint a = w[o], b = w[o + 1];
+        for (int i = 0; i < 4; i++) v[i] = rb_normal(fma(sv, float((a >> (8 * i)) & 255u), bv));
+        for (int i = 0; i < 4; i++) v[4 + i] = rb_normal(fma(sv, float((b >> (8 * i)) & 255u), bv));
+    }
+}
+
+template <int BITS, int NT>
+kernel void gemv_aff(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* w [[buffer(2)]],
+                     device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP, FP,
+                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[16 * AF_R * NT];
+    const int n = I[0], m = I[1], k = I[2], SK = I[5], G = I[6];
+    const int rg = int(sg) / SK, ks = int(sg) % SK;
+    const uint wpr = uint(k) * BITS / 32, gsh = ctz(uint(I[4])), gpr = uint(k) >> gsh;
+    const int row0 = (int(tg.x) * G + rg) * AF_R, t0 = int(tg.y) * NT, nn = min(NT, n - t0);
+    device const ushort* xs = x + (ulong)t0 * k;
+    int rows[AF_R];
+    for (int r = 0; r < AF_R; r++) rows[r] = min(row0 + r, m - 1);
+    float acc[AF_R][NT];
+    for (int r = 0; r < AF_R; r++)
+        for (int t = 0; t < NT; t++) acc[r][t] = 0.0f;
+    const int nb = k / 256;
+    // two blocks per pass: both blocks' weight words are in flight together
+    for (int b = ks; b < nb; b += 2 * SK) {
+        const bool two = b + SK < nb;
+        float wv[2][AF_R][8];
+        for (int r = 0; r < AF_R; r++) aff_load8<BITS>(w, s, bz, wpr, gpr, gsh, rows[r], b * 256 + int(lane) * 8, wv[0][r]);
+        if (two)
+            for (int r = 0; r < AF_R; r++) aff_load8<BITS>(w, s, bz, wpr, gpr, gsh, rows[r], (b + SK) * 256 + int(lane) * 8, wv[1][r]);
+        for (int j = 0; j < 2; j++) {
+            if (j == 1 && !two) break;
+            const int c = (b + j * SK) * 256 + int(lane) * 8;
+            for (int t = 0; t < NT; t++) {
+                if (t >= nn) break;
+                float xv[8];
+                device const ushort* xr = xs + (ulong)t * k + c;
+                for (int i = 0; i < 8; i++) xv[i] = b2f(xr[i]);
+                for (int r = 0; r < AF_R; r++) {
+                    float a = 0.0f;
+                    for (int i = 0; i < 8; i++) a += xv[i] * wv[j][r][i];
+                    acc[r][t] += a;
+                }
+            }
+        }
+    }
+    for (int r = 0; r < AF_R; r++)
+        for (int t = 0; t < NT; t++) {
+            float v = simd_sum(acc[r][t]);
+            if (lane == 0) red[(int(sg) * AF_R + r) * NT + t] = v;
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks != 0 || int(lane) >= AF_R * NT) return;
+    const int r = int(lane) / NT, t = int(lane) % NT;
+    if (row0 + r >= m || t >= nn) return;
+    float v = 0.0f;
+    for (int q = 0; q < SK; q++) v += red[((rg * SK + q) * AF_R + r) * NT + t];
+    if (I[10] > 0) v = unary_chain(v, I[10], I + 11, F);
+    y[(ulong)(t0 + t) * m + row0 + r] = f2b(v);
+}
+template [[host_name("gemv_aff4_1")]] kernel void gemv_aff<4, 1>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+template [[host_name("gemv_aff4_8")]] kernel void gemv_aff<4, 8>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+template [[host_name("gemv_aff8_1")]] kernel void gemv_aff<8, 1>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+template [[host_name("gemv_aff8_8")]] kernel void gemv_aff<8, 8>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
+
 // ---------------------------------------------------------------- MoE
 
 // Per-expert weight addresses (GPU addresses written by the host).

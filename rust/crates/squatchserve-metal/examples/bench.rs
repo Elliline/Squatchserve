@@ -191,23 +191,35 @@ fn main() {
             show(&format!("decode, per step of {rows} rows"), 16);
         }
         "breakdown" => {
+            // Device busy time per part (each part synchronized, so the
+            // gaps between parts aren't counted), then the real unsynchronized
+            // per-token time to show the gaps between GPU jobs.
             let np = num(3, 2048);
             let ids = prompt_ids(&engine, np);
-            let mut st = engine.model.new_state(np + 64).unwrap();
-            let mut tm = Timings::default();
+            let mut st = engine.model.new_state(np + 200).unwrap();
+            let mut tm = Timings { gpu_clock: true, ..Default::default() };
             let t0 = Instant::now();
             let logits = engine.prefill(&mut st, &ids, Some(&mut tm)).unwrap();
-            println!("prompt {np} tokens: {:.2} s", t0.elapsed().as_secs_f64());
+            println!("prompt {np} tokens: {:.2} s (synchronized); GPU busy per part:", t0.elapsed().as_secs_f64());
             print_timings(&tm, 1);
-            let mut tm = Timings::default();
             let mut id = argmax(&logits);
-            let n = 32;
+            let n = 64;
+            // real decoding first (no synchronization inside a token)
+            let _ = backend.take_gpu_seconds();
             let t0 = Instant::now();
+            for _ in 0..n {
+                let l = engine.model.forward(&mut st, &[id], None).unwrap();
+                id = argmax(&l);
+            }
+            let wall = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
+            let busy = backend.take_gpu_seconds() * 1e3 / n as f64;
+            let mut tm = Timings { gpu_clock: true, ..Default::default() };
             for _ in 0..n {
                 let l = engine.model.forward(&mut st, &[id], Some(&mut tm)).unwrap();
                 id = argmax(&l);
             }
-            println!("decode, per token: {:.1} ms (synchronized timing is slower than real decoding)", t0.elapsed().as_secs_f64() * 1e3 / n as f64);
+            println!("decode, per token: {wall:.2} ms wall, GPU busy {busy:.2} ms, so {:.2} ms between GPU jobs and on the host", wall - busy);
+            println!("GPU busy per part, synchronized after each part ({:.2} ms in all):", tm.total() * 1e3 / n as f64);
             print_timings(&tm, n);
         }
         other => eprintln!("unknown command {other}"),

@@ -291,12 +291,41 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
 /// `linear` and `moe_experts`, against the CPU backend.
 pub fn run_affine(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<Vec<OpResult>> {
     let mut c = Ctx { a: candidate.as_ref(), b: reference.as_ref(), rng: Rng::new(20261206), out: Vec::new() };
-    for (rows, k, m, bits) in [(1usize, 256usize, 384usize, 4usize), (3, 512, 256, 5), (5, 256, 128, 8), (70, 256, 192, 4), (70, 512, 128, 5)] {
+    for (rows, k, m, bits) in [
+        (1usize, 256usize, 384usize, 4usize),
+        (3, 512, 256, 5),
+        (5, 256, 128, 8),
+        (70, 256, 192, 4),
+        (70, 512, 128, 5),
+        // decode shapes: long inputs split across simdgroups, outputs not a multiple of 4
+        (1, 2048, 260, 8),
+        (4, 4096, 72, 4),
+        (9, 1024, 130, 8),
+    ] {
         let (xa, xb) = c.bf(&[rows, k], 1.0)?;
         let (wa, wb) = c.affine(m, k, bits, 64)?;
         c.compare(&format!("linear affine{bits} {rows}x{k}->{m}"), c.a.linear(&xa, &wa), c.b.linear(&xb, &wb), true);
         let ops = [Unary::Sigmoid];
         c.compare(&format!("linear_unary affine{bits} {rows}x{k}->{m}"), c.a.linear_unary(&xa, &wa, &ops), c.b.linear_unary(&xb, &wb, &ops), true);
+    }
+    // MTP drafting needs each row's result not to depend on the other rows
+    // that came with it (up to 4 rows: 3 drafts): bitwise
+    for (k, m, bits) in [(2048usize, 260usize, 8usize), (4096, 72, 4), (256, 384, 4), (512, 256, 5)] {
+        let name = format!("linear affine{bits} {k}->{m}: 4 rows = each row alone, bitwise");
+        let r = (|| -> Result<OpResult> {
+            let (xa, _) = c.bf(&[4, k], 1.0)?;
+            let (wa, _) = c.affine(m, k, bits, 64)?;
+            let all = c.a.to_host_f32(&c.a.linear(&xa, &wa)?)?;
+            let xh = c.a.to_host_f32(&xa)?;
+            let mut off = 0;
+            for row in 0..4 {
+                let one = c.a.upload(HostData::Bf16(&bf16_bits(&xh[row * k..(row + 1) * k])), &[1, k])?;
+                let y = c.a.to_host_f32(&c.a.linear(&one, &wa)?)?;
+                off += y.iter().zip(&all[row * m..(row + 1) * m]).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            }
+            Ok(OpResult { op: name.clone(), elements: 4 * m, off, max_rel: 0.0, ok: off == 0, error: None })
+        })();
+        c.out.push(r.unwrap_or_else(|e| OpResult { op: name, elements: 0, off: 0, max_rel: f64::NAN, ok: false, error: Some(e.message) }));
     }
     // experts: gate/up 4-bit, down 5-bit (as in Unsloth's files), few and many routes
     let (inter, hid) = (128usize, 256usize);

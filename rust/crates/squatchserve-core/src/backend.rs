@@ -282,6 +282,12 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Device busy time since the last call, in seconds, if the backend
+    /// measures it (for the per-part breakdown). Default: not measured.
+    fn take_gpu_time(&self) -> Option<f64> {
+        None
+    }
+
     // ------------------------------------------------------------ ops
 
     /// `table [V, D]` bf16, rows `ids` -> `[n, D]` (exact copy).

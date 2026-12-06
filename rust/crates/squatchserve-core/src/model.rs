@@ -499,9 +499,12 @@ impl SeqState {
     }
 }
 
-/// Wall time spent in each part of a forward pass (for the speed report).
+/// Time spent in each part of a forward pass (for the speed report): wall
+/// time, or with `gpu_clock` set the device's busy time where the backend
+/// measures it (no host gaps; each part still ends with a synchronize).
 #[derive(Debug, Default, Clone)]
 pub struct Timings {
+    pub gpu_clock: bool,
     pub embed: f64,
     pub ple: f64,
     pub hyper: f64,
@@ -511,6 +514,14 @@ pub struct Timings {
     pub moe_experts: f64,
     pub moe_shared: f64,
     pub head: f64,
+}
+
+/// Time since `start` (synchronized): device busy time with `gpu`, else wall.
+fn moe_clock(be: &dyn Backend, gpu: bool, start: Instant) -> Result<f64> {
+    be.synchronize()?;
+    let wall = start.elapsed().as_secs_f64();
+    let g = be.take_gpu_time();
+    Ok(if gpu { g.unwrap_or(wall) } else { wall })
 }
 
 impl Timings {
@@ -741,11 +752,19 @@ impl Model {
         self.ensure_capacity(st, p0 + n)?;
         let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
         let timed = timings.is_some();
+        let gpu_clock = timings.as_ref().map(|t| t.gpu_clock).unwrap_or(false);
+        tm.gpu_clock = gpu_clock;
+        if timed {
+            be.synchronize().ok();
+            let _ = be.take_gpu_time();
+        }
         let mut replay: Vec<ReplayItem> = Vec::new();
         let clock = |t: &mut f64, start: Instant| {
             if timed {
                 be.synchronize().ok();
-                *t += start.elapsed().as_secs_f64();
+                let wall = start.elapsed().as_secs_f64();
+                let gpu = be.take_gpu_time();
+                *t += if gpu_clock { gpu.unwrap_or(wall) } else { wall };
             }
         };
 
@@ -1077,24 +1096,23 @@ impl Model {
         let n = x.rows();
         let t = Instant::now();
         let router_logits = be.linear(x, &w.router)?;
-        // the backend may route on the device (no round trip to the host)
-        let on_device = be.moe_routed(x, &router_logits, c.experts_per_token, c.norm_topk_prob, &w.experts)?;
-        let routes = match on_device {
-            Some(_) => Vec::new(),
-            None => route(&be.to_host_f32(&router_logits)?, n, c.num_experts, c.experts_per_token, c.norm_topk_prob),
-        };
         if timed {
-            tm.moe_router += t.elapsed().as_secs_f64();
+            tm.moe_router += moe_clock(be, tm.gpu_clock, t)?;
         }
+        // the backend may route on the device (no round trip to the host);
+        // that time counts as the experts'
         let t = Instant::now();
+        let on_device = be.moe_routed(x, &router_logits, c.experts_per_token, c.norm_topk_prob, &w.experts)?;
         let routed = match on_device {
             Some(r) => r,
-            None => be.moe_experts(x, &routes, &w.experts)?,
+            None => {
+                let routes = route(&be.to_host_f32(&router_logits)?, n, c.num_experts, c.experts_per_token, c.norm_topk_prob);
+                be.moe_experts(x, &routes, &w.experts)?
+            }
         };
         self.dump(&format!("layer{li}.moe.routed"), &routed);
         if timed {
-            be.synchronize()?;
-            tm.moe_experts += t.elapsed().as_secs_f64();
+            tm.moe_experts += moe_clock(be, tm.gpu_clock, t)?;
         }
         let t = Instant::now();
         let sg = be.linear_unary(x, &w.sh_gate_w, &[Unary::Sigmoid])?;
@@ -1104,8 +1122,7 @@ impl Model {
         let sh = be.binary(&sh, &sg, Binary::Mul, Broadcast::RowScalar)?;
         let y = be.binary(&routed, &sh, Binary::Add, Broadcast::Same)?;
         if timed {
-            be.synchronize()?;
-            tm.moe_shared += t.elapsed().as_secs_f64();
+            tm.moe_shared += moe_clock(be, tm.gpu_clock, t)?;
         }
         Ok(y)
     }

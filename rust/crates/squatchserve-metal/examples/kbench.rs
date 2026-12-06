@@ -27,48 +27,63 @@ fn main() {
     }
     let rows: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1);
     // (name, out, in, bits; 16 = bf16)
+    // the real decode shapes of the Unsloth MLX checkpoint (most dense
+    // weights are 8-bit there; routed experts 4-bit gate/up)
     let shapes = [
-        ("in_qkv 4-bit", 8192usize, 2048usize, 4usize),
-        ("out_proj 8-bit", 2048, 4096, 8),
-        ("hyper down 4-bit", 260, 8192, 4),
-        ("hyper up 4-bit", 8192, 512, 4),
+        ("dn in_qkv 8-bit", 8192usize, 2048usize, 8usize),
+        ("dn in_z 8-bit", 4096, 2048, 8),
+        ("dn out 8-bit", 2048, 4096, 8),
+        ("hc down 8-bit", 260, 8192, 8),
+        ("hc up 8-bit", 8192, 256, 8),
+        ("attn q 8-bit", 8192, 2048, 8),
+        ("attn k 8-bit", 512, 2048, 8),
+        ("shared gate 8-bit", 512, 2048, 8),
+        ("shared down 8-bit", 2048, 512, 8),
+        ("expert gate 4-bit", 512, 2048, 4),
         ("router bf16", 256, 2048, 16),
-        ("q_proj 4-bit", 8192, 2048, 4),
-        ("shared gate 4-bit", 512, 2048, 4),
         ("lm head 8-bit", 248320, 2048, 8),
     ];
     for (name, m, k, bits) in shapes {
         let xb: Vec<u16> = (0..rows * k).map(|i| squatchserve_core::numerics::f32_to_bf16_bits(((i * 7919) % 200) as f32 / 100.0 - 1.0)).collect();
         let x = be.upload(HostData::Bf16(&xb), &[rows, k]).unwrap();
-        let (w, wbytes) = if bits == 16 {
-            let v: Vec<u16> = bytes(m * k * 2).chunks(2).map(|c| (c[0] as u16 & 0x3F) | 0x3C00).collect();
-            (LinearWeight::Bf16(be.upload(HostData::Bf16(&v), &[m, k]).unwrap()), m * k * 2)
-        } else {
-            let g = m * k / 64;
-            let sc: Vec<u16> = (0..g).map(|_| squatchserve_core::numerics::f32_to_bf16_bits(0.01)).collect();
-            let bi: Vec<u16> = (0..g).map(|_| squatchserve_core::numerics::f32_to_bf16_bits(-0.05)).collect();
-            (
-                LinearWeight::Affine {
-                    w: be.upload(HostData::U8(&bytes(m * k * bits / 8)), &[m, k * bits / 8]).unwrap(),
-                    scales: be.upload(HostData::Bf16(&sc), &[m, k / 64]).unwrap(),
-                    biases: be.upload(HostData::Bf16(&bi), &[m, k / 64]).unwrap(),
-                    bits,
-                    group: 64,
-                    out: m,
-                    inp: k,
-                },
-                m * k * bits / 8 + g * 4,
-            )
-        };
-        for _ in 0..5 {
-            let _ = be.linear(&x, &w).unwrap();
+        // enough copies of the weight that they can't all sit in the GPU's caches
+        let one = if bits == 16 { m * k * 2 } else { m * k * bits / 8 + m * k / 64 * 4 };
+        let copies = (1usize << 30).div_ceil(one).clamp(1, 512);
+        let mut ws = Vec::new();
+        let mut wbytes = 0;
+        for _ in 0..copies {
+            let (w, wb) = if bits == 16 {
+                let v: Vec<u16> = bytes(m * k * 2).chunks(2).map(|c| (c[0] as u16 & 0x3F) | 0x3C00).collect();
+                (LinearWeight::Bf16(be.upload(HostData::Bf16(&v), &[m, k]).unwrap()), m * k * 2)
+            } else {
+                let g = m * k / 64;
+                let sc: Vec<u16> = (0..g).map(|_| squatchserve_core::numerics::f32_to_bf16_bits(0.01)).collect();
+                let bi: Vec<u16> = (0..g).map(|_| squatchserve_core::numerics::f32_to_bf16_bits(-0.05)).collect();
+                (
+                    LinearWeight::Affine {
+                        w: be.upload(HostData::U8(&bytes(m * k * bits / 8)), &[m, k * bits / 8]).unwrap(),
+                        scales: be.upload(HostData::Bf16(&sc), &[m, k / 64]).unwrap(),
+                        biases: be.upload(HostData::Bf16(&bi), &[m, k / 64]).unwrap(),
+                        bits,
+                        group: 64,
+                        out: m,
+                        inp: k,
+                    },
+                    m * k * bits / 8 + g * 4,
+                )
+            };
+            ws.push(w);
+            wbytes = wb;
+        }
+        for w in &ws {
+            let _ = be.linear(&x, w).unwrap();
         }
         be.synchronize().unwrap();
         let n = 200;
         let _ = be.take_gpu_seconds();
         let t = Instant::now();
-        for _ in 0..n {
-            let _ = be.linear(&x, &w).unwrap();
+        for i in 0..n {
+            let _ = be.linear(&x, &ws[i % ws.len()]).unwrap();
         }
         be.synchronize().unwrap();
         let wall = t.elapsed().as_secs_f64() / n as f64;

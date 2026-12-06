@@ -18,7 +18,18 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 6] = ["ple_gate", "attention_part", "attention_merge", "moe_route", "attention_gqa8", "index_select"];
+const EXTRA_KERNELS: [&str; 10] = [
+    "ple_gate",
+    "attention_part",
+    "attention_merge",
+    "moe_route",
+    "attention_gqa8",
+    "index_select",
+    "gemv_aff4_1",
+    "gemv_aff4_8",
+    "gemv_aff8_1",
+    "gemv_aff8_8",
+];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
 const CHUNK: usize = 256 << 20;
@@ -209,6 +220,10 @@ pub struct MetalBackend {
     /// Use the per-head prompt attention kernel instead of `attention_gqa8`
     /// (same results; for tests). Starts from `SQUATCHSERVE_ATTN_SIMPLE`.
     pub attn_simple: std::sync::atomic::AtomicBool,
+    /// Testing: use the one-row-per-simdgroup affine decode kernel
+    /// (`SQUATCHSERVE_GEMV_SIMPLE`, read once at start).
+    pub gemv_simple: std::sync::atomic::AtomicBool,
+    gemv_rows: usize,
 }
 
 /// A buffer argument for a dispatch.
@@ -283,6 +298,8 @@ impl MetalBackend {
                     dispatch_count: AtomicU64::new(0),
                     mapped_bytes: AtomicU64::new(0),
                     attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
+                    gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
+                    gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
                 })
             }
         })
@@ -608,6 +625,26 @@ impl MetalBackend {
                     return Err(Error::backend("linear: packed weight is not 4-byte aligned"));
                 }
                 let (bi, gi) = (i32_of(*bits, "bits")?, i32_of(*group, "group")?);
+                // 4- and 8-bit decoding: 4 rows per simdgroup, inputs split
+                // across SK simdgroups (enough threads to keep memory busy)
+                if small && (*bits == 4 || *bits == 8) && group.is_power_of_two() && *group >= 8 && k % 256 == 0 && !self.gemv_simple.load(Ordering::Relaxed) {
+                    let groups = m.div_ceil(4);
+                    let mut sk = 1usize;
+                    while sk < 16 && groups * sk * 32 < 40960 && sk * 2 <= k / 256 {
+                        sk *= 2;
+                    }
+                    let g = self.gemv_rows.max(1).min(16 / sk).min(groups);
+                    let tgs = groups.div_ceil(g);
+                    let name = match (*bits, n) {
+                        (4, 1) => "gemv_aff4_1",
+                        (4, _) => "gemv_aff4_8",
+                        (_, 1) => "gemv_aff8_1",
+                        _ => "gemv_aff8_8",
+                    };
+                    let ints = [ni, mi, ki, bi, gi, sk as i32, g as i32, 0, 0, 0, e0, e1, e2, e3, e4, v8];
+                    self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &fl, (tgs, n.div_ceil(8)), 32 * sk * g, &[])?;
+                    return Ok(fused);
+                }
                 let name = if small { "gemv_affine" } else { "gemm_affine" };
                 self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, e0, e1, e2, e3, e4, v8], &fl, grid, threads, &[])?
             }
@@ -823,6 +860,10 @@ impl Backend for MetalBackend {
     fn synchronize(&self) -> Result<()> {
         let mut r = self.lock()?;
         self.sync(&mut r)
+    }
+
+    fn take_gpu_time(&self) -> Option<f64> {
+        Some(MetalBackend::take_gpu_seconds(self))
     }
 
     fn embedding(&self, table: &Tensor, ids: &[u32]) -> Result<Tensor> {
