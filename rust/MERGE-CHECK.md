@@ -379,4 +379,48 @@ SPARKY-RESULTS
 `cuda-speed` merged with no conflicts. `halo-speed` conflicted in 10
 files, `studio-metal-speed` in 14.
 
-CONFLICT-LOG
+### halo-speed into (rust-core + cuda-speed): 10 files
+
+| File | Conflict | Resolution |
+|---|---|---|
+| core/src/model.rs | Two MTP implementations: Halo's `Generator` + `forward_ex`/`ForwardOpts`/`Undo`/`commit` and halo-style `mtp_forward`; Sparky's `forward_verify`/`rollback`/`mtp_step` + `spec::MtpDecoder`. Also `LoadOptions` (Halo `weights`, Sparky `ple_prefetch`), the loader (Halo quant + weight cache, Sparky NVFP4). | Kept Sparky's drafting (the Scheduler is built on it). Halo's undo (save the DeltaNet state, replay the kept rows) became `DnCkpt::Replay` in `run_layers`/`rollback`, used on every backend without `native_deltanet_ckpt` (new trait method, CUDA true). `LoadOptions` has both fields. Loader has both. Added `forward_all_logits` (quality.rs used `forward_ex`). |
+| core/src/engine.rs | Halo's `Generator` and `--mtp` defaults vs Sparky's Session/Run/Scheduler. | Kept Sparky's Scheduler; `Generator` rebuilt on the engine's own `Run`; `mtp_drafts`/`mtp_adaptive` per backend via `spec::default_drafts`. |
+| core/src/backend.rs | `LinearWeight` variants (Nvfp4 vs Quant); new trait methods on both sides (`unary_chain`, `moe_routed` vs `batch_invariant`, `deltanet_ckpt`, ...). | All variants and all methods kept, each with a default; `invariant_rows` added (drafts per step = invariant_rows - 1). |
+| core/src/conformance.rs | Halo's quant/linear checks vs Sparky's ckpt/batch checks. | Both kept (`Ctx` has `quants` and `lenient`). |
+| core/src/reference.rs | Halo's `SQUATCHSERVE_SUITE_WEIGHTS` vs Sparky's `..Default::default()`. | Halo's, with the default for the rest. |
+| cpu/src/lib.rs | `linear` arms for Nvfp4 and Quant. | Both arms. |
+| cuda/src/lib.rs | `linear_into` arms; load dtype match. | Nvfp4 kept, Quant returns a clear error; U8 accepted. |
+| server/src/lib.rs, main.rs | `--weights` (Halo) vs `--ple-prefetch` and MTP flags (Sparky). | All flags kept. |
+| HANDOFF.md | Both sides' sections. | Combined (rewritten after the third merge). |
+| numerics.rs (not a git conflict) | Both sides added `f32_to_fp8_e4m3`. | One kept; both give the same bits for all 2^32 inputs (checked). |
+
+### studio-metal-speed into the above: 14 files
+
+| File | Conflict | Resolution |
+|---|---|---|
+| core/src/model.rs (21 hunks) | A third MTP implementation (`FwdOpts`/`forward_ext`/`Replay`/`ReplayItem`/`rollback`/`mtp_forward`/`enable_mtp`, MTP caches in `SeqState`); the MLX loader (`Loader.mlx`, `affine`, stacked `switch_mlp` experts, `norm_unit`, split fused down/inject, `dequant_affine_rows`); `mtp_dir`; GPU clock in `Timings`; the Studio's own `moe` with the old `moe_routed` signature; attention with on-device top-k. | Studio's drafting removed (the same algorithm lives in `MtpDecoder` + `DnCkpt::Replay`). MLX loader merged into the one `Loader` next to the weight cache, quant and NVFP4 (cache skipped for MLX files). `mtp_dir` kept via `Loader::exact`; a head that doesn't fit is skipped with a warning. `Timings::gpu_clock` kept. The dump path's `moe` uses the merged `moe_routed`. Git's auto-merge had also left a second `conv1d_causal` in `deltanet` and the Studio's replay saves outside the conflict hunks: removed. |
+| core/src/engine.rs | Studio's `MtpDecoder` struct, `prefill_mtp(_with)`, `mtp_step(_sampled)`, the old one-request generate loop, `mtp_drafts_sampled`. | Sparky's Scheduler kept; `mtp_drafts_sampled` added; sampled drafting ported into `spec::MtpDecoder::step_sampled` (+ `Model::mtp_step_logits`, `forward_verify_logits`); `drafts_for` picks greedy or sampled (top_k 1-1023) per request; `Generator::with_drafting`. |
+| core/src/backend.rs | Studio's `linear_unary`, `attention_topk`, and `moe_routed` returning `Option` vs Halo's `moe_routed` returning `Tensor`. | Halo's signature kept; Metal adapted (`moe_routed_device` + host fallback). `linear_unary`, `attention_topk` added with defaults; the default `attention_indexed` tries `attention_topk` first. |
+| core/src/fused.rs (no conflict, carried over) | The Studio moved its forward-pass changes into model.rs, which no longer runs them. | Same changes made in the fused defaults: hyper-connection reads with `linear_unary`, DeltaNet gates before the conv, shared-expert projections before the router, attention projections first. |
+| core/src/sampling.rs | Halo's `verify_draft` vs the Studio's `dist`/`uniform`/`Dist`/`top_k_finite`. | The Studio's version (nothing uses `verify_draft` any more). |
+| core/src/ple.rs | Studio's `Store` (FP8 or MLX affine) vs Sparky's prefetch over shards. | `Store` kept; prefetch and `bytes()` iterate `views()`. |
+| core/src/config.rs | Order of the zero-size checks. | Union of both lists. |
+| core/src/conformance.rs | Studio's `run_affine`. | Added; uses the merged `moe_routed`. |
+| core/src/reference.rs | `LoadOptions` literal. | Halo's `SQUATCHSERVE_SUITE_WEIGHTS` kept. |
+| cpu/src/lib.rs | `linear` arms; load dtype match. | Nvfp4, Quant and Affine arms; `(F8E4M3 or U8 or U32) as U8`. |
+| cuda/src/lib.rs | `linear_into` arms; load dtype match. | All arms (Affine/Quant error); U8 and U32 accepted. |
+| server/src/lib.rs, main.rs | Studio's `--mtp-drafts`, `--mtp-sampled-drafts`, `--mtp-dir`, `SQUATCHSERVE_MTP_SAMPLED` vs Sparky/Halo flags. | All flags; `--mtp N` = `--mtp-drafts N`; `--no-mtp` turns both off; `--mtp-dir` canonicalized at start. |
+| DEPENDENCIES.md | Toolchain table. | One table with every machine's system software. No new crates. |
+| HANDOFF.md | Known-limitations section. | Rewritten for the merged drafting; stale lines fixed after review. |
+
+### Changes made after the merges (not conflicts)
+
+- Metal: `invariant_rows() = 4`; ROCm/Vulkan: `invariant_rows() = 2`.
+- Metal tests/examples compile on every OS (macOS-only inside).
+- `spec_check` module: the Studio's greedy and sampled drafting tests, shared.
+- CUDA tests added: quality (FP8), rollback (both rollback modes),
+  engine-level greedy drafting, sampled drafting, sampled drafting ->
+  batched switch. ROCm/Vulkan test files gained the two drafting tests.
+- Server `bench` example measures the draft count asked for (to find out
+  whether ROCm/Vulkan can draft more).
+- Review fixes: see the commit "merge-dec6 review fixes".
