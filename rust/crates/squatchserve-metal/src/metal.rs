@@ -12,6 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 static SOURCE: &str = include_str!("kernels.metal");
+/// Kernels for the GPU's matrix units (Metal 4 tensor ops), compiled as a
+/// second library after the shared helpers of `kernels.metal`.
+static NAX_SOURCE: &str = include_str!("kernels_nax.metal");
+const NAX_KERNELS: [&str; 2] = ["gemm_affine_nax", "moe_gemm_aff_nax"];
+/// The matrix-unit library starts with `kernels.metal` up to this line.
+const NAX_PRELUDE_END: &str = "// ---------------------------------------------------------------- GEMM";
+/// MTLLanguageVersion4_0 (the tensor types need it).
+const METAL_LANGUAGE_4_0: usize = 4 << 16;
 
 const KERNELS: [&str; 30] = [
     "gemm_bf16", "gemm_fp8", "gemm_affine", "gemv_bf16", "gemv_fp8", "gemv_affine", "moe_gate_up", "moe_down", "moe_gemm", "moe_combine",
@@ -253,6 +261,10 @@ pub struct MetalBackend {
     /// `SQUATCHSERVE_METAL_SERIAL=1` runs them one after another). Taken
     /// by each new encoder; `set_concurrent` changes it (tests).
     concurrent: std::sync::atomic::AtomicBool,
+    /// Prompt GEMMs on the matrix units (`kernels_nax.metal`): on when that
+    /// library compiled on an M5 or later GPU; `SQUATCHSERVE_NAX=0` turns
+    /// it off, `=1` on wherever it compiled.
+    pub nax: std::sync::atomic::AtomicBool,
 }
 
 /// A buffer argument for a dispatch.
@@ -321,6 +333,51 @@ impl MetalBackend {
                     let max = msg!(p, s.max_threads; usize);
                     pipes.insert(*name, (Obj(p), max));
                 }
+                // the matrix-unit kernels: a separate Metal 4 library, so the
+                // main one compiles exactly as before; any failure leaves
+                // them off
+                let mut nax_ok = false;
+                {
+                    let prelude = &SOURCE[..SOURCE.find(NAX_PRELUDE_END).unwrap_or(0)];
+                    let src = format!("{prelude}{NAX_SOURCE}");
+                    let o4 = Obj(msg!(class("MTLCompileOptions"), s.new; Id));
+                    msg!(o4.0, s.set_fast_math, false => bool; ());
+                    msg!(o4.0, s.set_language_version, METAL_LANGUAGE_4_0 => usize; ());
+                    let mut err: Id = NIL;
+                    let lib4 = msg!(device.0, s.new_library_with_source, nsstring(&s, &src) => Id, o4.0 => Id, &mut err => *mut Id; Id);
+                    if !lib4.is_null() {
+                        let lib4 = Obj(lib4);
+                        let w4 = kernel_writes(&src);
+                        nax_ok = true;
+                        for name in NAX_KERNELS {
+                            let f = msg!(lib4.0, s.new_function_with_name, nsstring(&s, name) => Id; Id);
+                            let wm = w4.get(name).copied().unwrap_or(0);
+                            if f.is_null() || wm == 0 {
+                                nax_ok = false;
+                                break;
+                            }
+                            let f = Obj(f);
+                            let mut err: Id = NIL;
+                            let p = msg!(device.0, s.new_pipeline_with_function, f.0 => Id, &mut err => *mut Id; Id);
+                            if p.is_null() {
+                                nax_ok = false;
+                                break;
+                            }
+                            let max = msg!(p, s.max_threads; usize);
+                            pipes.insert(name, (Obj(p), max));
+                            writes.insert(name, wm);
+                        }
+                    } else if std::env::var_os("SQUATCHSERVE_NAX_DEBUG").is_some() {
+                        eprintln!("matrix-unit kernels didn't compile: {}", error_text(&s, err));
+                    }
+                }
+                let newer_than_m4 = ["M5", "M6", "M7", "M8", "M9"].iter().any(|g| device_name.contains(&format!("Apple {g}")));
+                let nax = nax_ok
+                    && match std::env::var("SQUATCHSERVE_NAX").as_deref() {
+                        Ok("0") => false,
+                        Ok("1") => true,
+                        _ => newer_than_m4,
+                    };
                 let pool = Arc::new(Pool { inner: Mutex::new(PoolInner::default()), open_seq: AtomicU64::new(1), done_seq: AtomicU64::new(0) });
                 Ok(MetalBackend {
                     s,
@@ -342,6 +399,7 @@ impl MetalBackend {
                     gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
                     writes,
                     concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
+                    nax: std::sync::atomic::AtomicBool::new(nax),
                 })
             }
         })
@@ -786,6 +844,11 @@ impl MetalBackend {
                     let ints = [ni, mi, ki, bi, gi, sk as i32, g as i32, 0, 0, 0, e0, e1, e2, e3, e4, v8];
                     self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &fl, (tgs, n.div_ceil(nt)), 32 * sk * g, &[])?;
                     return Ok(fused);
+                }
+                if !small && vec_ok && k % 32 == 0 && self.nax.load(Ordering::Relaxed) {
+                    let ints = [ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                    self.dispatch(r, "gemm_affine_nax", &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &[], (m.div_ceil(64), n.div_ceil(64)), 128, &[])?;
+                    return Ok(false);
                 }
                 let name = if small { "gemv_affine" } else { "gemm_affine" };
                 self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, e0, e1, e2, e3, e4, v8], &fl, grid, threads, &[])?
@@ -1774,7 +1837,31 @@ impl Backend for MetalBackend {
             let a = self.alloc(rn * inter * 2, false)?;
             let rtok_b = self.host_buffer(bytes_of(&rtok), true)?;
             let tiles_b = self.host_buffer(bytes_of(&tiles), true)?;
+            // MLX affine experts on the matrix units (same tiles and outputs)
+            let nax = self.nax.load(Ordering::Relaxed)
+                && pe.kind == 1
+                && pe.q[0] != 7
+                && pe.q[1] != 7
+                && pe.q[2] % 8 == 0
+                && inter % 32 == 0
+                && d % 32 == 0
+                && (inter * pe.q[0] as usize) % 32 == 0
+                && (d * pe.q[1] as usize) % 32 == 0;
+            let gemm = if nax { "moe_gemm_aff_nax" } else { "moe_gemm" };
             for (which, outb) in [(0, &g), (1, &u)] {
+                if nax {
+                    self.dispatch(
+                        &mut r,
+                        gemm,
+                        &[B::M(outb), B::T(x), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table)],
+                        &ints(which),
+                        &[],
+                        (ntiles, inter.div_ceil(64)),
+                        128,
+                        &pe.resources,
+                    )?;
+                    continue;
+                }
                 self.dispatch(
                     &mut r,
                     "moe_gemm",
@@ -1788,6 +1875,18 @@ impl Backend for MetalBackend {
             }
             let total = rn * inter;
             self.elementwise(&mut r, "swiglu", &[B::M(&a), B::M(&g), B::M(&u)], &[i32_of(total, "size")?], &[], total)?;
+            if nax {
+                self.dispatch(
+                    &mut r,
+                    gemm,
+                    &[B::M(&y), B::M(&a), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table)],
+                    &ints(2),
+                    &[],
+                    (ntiles, d.div_ceil(64)),
+                    128,
+                    &pe.resources,
+                )?;
+            } else {
             self.dispatch(
                 &mut r,
                 "moe_gemm",
@@ -1798,6 +1897,7 @@ impl Backend for MetalBackend {
                 128,
                 &pe.resources,
             )?;
+            }
         }
         // combine per token, in slot order
         let mut per_tok: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];

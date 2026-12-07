@@ -100,6 +100,7 @@ sels! {
     recommended_max = "recommendedMaxWorkingSetSize",
     current_allocated = "currentAllocatedSize",
     set_fast_math = "setFastMathEnabled:",
+    set_language_version = "setLanguageVersion:",
     new_library_with_source = "newLibraryWithSource:options:error:",
     localized_description = "localizedDescription",
     new_function_with_name = "newFunctionWithName:",
