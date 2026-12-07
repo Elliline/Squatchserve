@@ -1894,57 +1894,18 @@ impl Backend for MetalBackend {
                 && pe.q[2] % 8 == 0
                 && inter % 32 == 0
                 && d % 32 == 0;
+            // the matrix-unit kernel takes the affine table at buffer(4);
+            // moe_gemm takes the fp8 table at 4 and the affine one at 5
             let gemm = if nax { "moe_gemm_aff_nax" } else { "moe_gemm" };
+            let tables: &[B] = if nax { &[B::M(&pe.table)] } else { &[B::M(&pe.table), B::M(&pe.table)] };
             for (which, outb) in [(0, &g), (1, &u)] {
-                if nax {
-                    self.dispatch(
-                        &mut r,
-                        gemm,
-                        &[B::M(outb), B::T(x), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table)],
-                        &ints(which),
-                        &[],
-                        (ntiles, inter.div_ceil(64)),
-                        128,
-                        &pe.resources,
-                    )?;
-                    continue;
-                }
-                self.dispatch(
-                    &mut r,
-                    "moe_gemm",
-                    &[B::M(outb), B::T(x), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table), B::M(&pe.table)],
-                    &ints(which),
-                    &[],
-                    (ntiles, inter.div_ceil(64)),
-                    128,
-                    &pe.resources,
-                )?;
+                let bufs = [&[B::M(outb), B::T(x), B::M(&rtok_b), B::M(&tiles_b)][..], tables].concat();
+                self.dispatch(&mut r, gemm, &bufs, &ints(which), &[], (ntiles, inter.div_ceil(64)), 128, &pe.resources)?;
             }
             let total = rn * inter;
             self.elementwise(&mut r, "swiglu", &[B::M(&a), B::M(&g), B::M(&u)], &[i32_of(total, "size")?], &[], total)?;
-            if nax {
-                self.dispatch(
-                    &mut r,
-                    gemm,
-                    &[B::M(&y), B::M(&a), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table)],
-                    &ints(2),
-                    &[],
-                    (ntiles, d.div_ceil(64)),
-                    128,
-                    &pe.resources,
-                )?;
-            } else {
-            self.dispatch(
-                &mut r,
-                "moe_gemm",
-                &[B::M(&y), B::M(&a), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table), B::M(&pe.table)],
-                &ints(2),
-                &[],
-                (ntiles, d.div_ceil(64)),
-                128,
-                &pe.resources,
-            )?;
-            }
+            let bufs = [&[B::M(&y), B::M(&a), B::M(&rtok_b), B::M(&tiles_b)][..], tables].concat();
+            self.dispatch(&mut r, gemm, &bufs, &ints(2), &[], (ntiles, d.div_ceil(64)), 128, &pe.resources)?;
         }
         // combine per token, in slot order
         let mut per_tok: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
