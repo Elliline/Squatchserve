@@ -98,8 +98,7 @@ fn prompt_gemms_with_and_without_the_matrix_units() {
 }
 
 /// Random MLX-style affine weights (the same bytes for every backend).
-fn affine_host(next: &mut impl FnMut() -> u64, m: usize, k: usize, bits: usize) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
-    let group = 64;
+fn affine_host(next: &mut impl FnMut() -> u64, m: usize, k: usize, bits: usize, group: usize) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
     let bytes: Vec<u8> = (0..m * k * bits / 8).map(|_| (next() & 0xFF) as u8).collect();
     let levels = ((1u32 << bits) - 1) as f32;
     let sc: Vec<f32> = (0..m * k / group).map(|_| (0.1 + 0.1 * (next() % 1000) as f32 / 1000.0) / levels).collect();
@@ -108,22 +107,23 @@ fn affine_host(next: &mut impl FnMut() -> u64, m: usize, k: usize, bits: usize) 
     (bytes, bf(&sc), bf(&bi))
 }
 
-fn affine_upload(be: &dyn squatchserve_core::backend::Backend, h: &(Vec<u8>, Vec<u16>, Vec<u16>), m: usize, k: usize, bits: usize) -> squatchserve_core::backend::LinearWeight {
+fn affine_upload(be: &dyn squatchserve_core::backend::Backend, h: &(Vec<u8>, Vec<u16>, Vec<u16>), m: usize, k: usize, bits: usize, group: usize) -> squatchserve_core::backend::LinearWeight {
     use squatchserve_core::backend::HostData;
     squatchserve_core::backend::LinearWeight::Affine {
         w: be.upload(HostData::U8(&h.0), &[m, k * bits / 8]).unwrap(),
-        scales: be.upload(HostData::Bf16(&h.1), &[m, k / 64]).unwrap(),
-        biases: be.upload(HostData::Bf16(&h.2), &[m, k / 64]).unwrap(),
+        scales: be.upload(HostData::Bf16(&h.1), &[m, k / group]).unwrap(),
+        biases: be.upload(HostData::Bf16(&h.2), &[m, k / group]).unwrap(),
         bits,
-        group: 64,
+        group,
         out: m,
         inp: k,
     }
 }
 
 /// The prompt-time MoE grouped GEMM (more routes than the decode kernels
-/// take): 120 tokens x 3 routes, uneven so one expert gets more than 64
-/// routes (two tiles) and others few; gate/up 4-bit, down 5-bit. With and
+/// take): 120 tokens x 3 routes, uneven so two experts get more than 64
+/// routes (two tiles) and others few; gate/up 4-bit, down 5-bit; sizes that
+/// fill the 64-wide tiles and sizes that don't (160 x 288, group 32). With and
 /// without the matrix units, against the CPU (error measured against the
 /// larger of the value and the RMS, as the op suite does for experts).
 #[test]
@@ -138,37 +138,42 @@ fn prompt_moe_with_and_without_the_matrix_units() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         seed >> 33
     };
-    let (inter, hid, ne, tokens) = (256usize, 512usize, 6usize, 120usize);
-    let host: Vec<_> = (0..ne).map(|_| (affine_host(&mut next, inter, hid, 4), affine_host(&mut next, inter, hid, 4), affine_host(&mut next, hid, inter, 5))).collect();
-    let x: Vec<u16> = (0..tokens * hid).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 2001) as f32 / 1000.0 - 1.0)).collect();
-    let mut routes = Vec::new();
-    for t in 0..tokens as u32 {
-        // slot 0: expert 0 for 100 of the tokens; slots 1, 2 spread unevenly
-        let picks = [if t % 6 == 5 { 1 } else { 0 }, 1 + (t % 3), 4 + (t % 7 == 0) as u32];
-        for (s, &e) in picks.iter().enumerate() {
-            routes.push(Route { token: t, slot: s as u32, expert: e, weight: squatchserve_core::numerics::round_bf16(0.2 + 0.1 * s as f32) });
+    for (inter, hid, group) in [(256usize, 512usize, 64usize), (160, 288, 32)] {
+        let (ne, tokens) = (6usize, 120usize);
+        let host: Vec<_> = (0..ne).map(|_| (affine_host(&mut next, inter, hid, 4, group), affine_host(&mut next, inter, hid, 4, group), affine_host(&mut next, hid, inter, 5, group))).collect();
+        let x: Vec<u16> = (0..tokens * hid).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 2001) as f32 / 1000.0 - 1.0)).collect();
+        let mut routes = Vec::new();
+        for t in 0..tokens as u32 {
+            // slot 0: expert 0 for 100 of the tokens; slots 1, 2 spread unevenly
+            let picks = [if t % 6 == 5 { 1 } else { 0 }, 1 + (t % 3), 4 + (t % 7 == 0) as u32];
+            for (s, &e) in picks.iter().enumerate() {
+                routes.push(Route { token: t, slot: s as u32, expert: e, weight: squatchserve_core::numerics::round_bf16(0.2 + 0.1 * s as f32) });
+            }
         }
-    }
-    let run = |be: &dyn Backend| -> Vec<f32> {
-        let experts = host
-            .iter()
-            .map(|(g, u, d)| Expert { gate: affine_upload(be, g, inter, hid, 4), up: affine_upload(be, u, inter, hid, 4), down: affine_upload(be, d, hid, inter, 5) })
-            .collect();
-        let set = be.prepare_experts(experts).unwrap();
-        let xt = be.upload(HostData::Bf16(&x), &[tokens, hid]).unwrap();
-        be.to_host_f32(&be.moe_experts(&xt, &routes, &set).unwrap()).unwrap()
-    };
-    let b = run(&cpu);
-    let rms = (b.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / b.len() as f64).sqrt() as f32;
-    for nax in [true, false] {
-        gpu.set_nax(nax);
-        let a = run(&gpu);
-        let err = |x: f32, y: f32| (x - y).abs() / y.abs().max(rms);
-        let off = a.iter().zip(&b).filter(|(x, y)| err(**x, **y) > 1.0 / 128.0).count();
-        let worst = a.iter().zip(&b).map(|(x, y)| err(*x, *y)).fold(0f32, f32::max);
-        println!("moe_experts {tokens} tokens x 3 routes (matrix units {}): {off} of {} values off by more than a bf16 step of the RMS, largest {worst:.2e}", gpu.nax(), a.len());
-        assert!(a.iter().all(|v| v.is_finite()));
-        assert!(off * 200 <= a.len() && worst < 0.05, "{off} of {} values differ (largest {worst})", a.len());
+        let run = |be: &dyn Backend| -> Vec<f32> {
+            let experts = host
+                .iter()
+                .map(|(g, u, d)| Expert { gate: affine_upload(be, g, inter, hid, 4, group), up: affine_upload(be, u, inter, hid, 4, group), down: affine_upload(be, d, hid, inter, 5, group) })
+                .collect();
+            let set = be.prepare_experts(experts).unwrap();
+            let xt = be.upload(HostData::Bf16(&x), &[tokens, hid]).unwrap();
+            be.to_host_f32(&be.moe_experts(&xt, &routes, &set).unwrap()).unwrap()
+        };
+        let b = run(&cpu);
+        let rms = (b.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / b.len() as f64).sqrt() as f32;
+        for nax in [true, false] {
+            gpu.set_nax(nax);
+            let a = run(&gpu);
+            let err = |x: f32, y: f32| (x - y).abs() / y.abs().max(rms);
+            let off = a.iter().zip(&b).filter(|(x, y)| err(**x, **y) > 1.0 / 128.0).count();
+            let worst = a.iter().zip(&b).map(|(x, y)| err(*x, *y)).fold(0f32, f32::max);
+            if nax && !gpu.nax() {
+                println!("matrix units not built here: that pass ran the older kernel");
+            }
+            println!("moe_experts {inter}x{hid} group {group} {tokens} tokens x 3 routes (matrix units {}): {off} of {} values off by more than a bf16 step of the RMS, largest {worst:.2e}", gpu.nax(), a.len());
+            assert!(a.iter().all(|v| v.is_finite()));
+            assert!(off * 200 <= a.len() && worst < 0.05, "{off} of {} values differ (largest {worst})", a.len());
+        }
     }
     gpu.set_nax(had);
 }
