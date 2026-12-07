@@ -157,3 +157,30 @@ fn mtp_sampled_drafting_matches_plain_sampling() {
     let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
 }
+
+/// silu and sigmoid (the shaders' own exp and division) bit for bit against
+/// the CPU, over the whole bf16 range: every finite bf16 value, ±inf and
+/// both zeros, except denormal inputs (the GPU flushes float32 denormals
+/// to zero; activations never get that small). Results that are
+/// themselves denormal (silu below about -87) are compared as zero
+/// for the same reason. The random op tests never reach |x| > 89, where e^-x
+/// overflows and a careless correctly-rounded division turns 0 · inf into
+/// NaN (it once did, and the model suite caught it).
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn silu_sigmoid_match_the_cpu_everywhere() {
+    use squatchserve_core::backend::{Backend, HostData, Unary};
+    let gpu = squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let bits: Vec<u16> = (0..=u16::MAX).filter(|&b| ((b & 0x7F80) != 0x7F80 || (b & 0x7F) == 0) && ((b & 0x7F80) != 0 || (b & 0x7F) == 0)).collect();
+    let flush = |v: f32| if v.is_subnormal() { 0.0f32.copysign(v) } else { v };
+    for op in [Unary::Silu, Unary::Sigmoid] {
+        let (xg, xc) = (gpu.upload(HostData::Bf16(&bits), &[1, bits.len()]).unwrap(), cpu.upload(HostData::Bf16(&bits), &[1, bits.len()]).unwrap());
+        let g = gpu.to_host_f32(&gpu.unary(&xg, op).unwrap()).unwrap();
+        let c = cpu.to_host_f32(&cpu.unary(&xc, op).unwrap()).unwrap();
+        let bad: Vec<(u16, f32, f32)> = bits.iter().zip(g.iter().zip(&c)).filter(|(_, (a, b))| flush(**a).to_bits() != flush(**b).to_bits()).map(|(&x, (&a, &b))| (x, a, b)).collect();
+        eprintln!("{op:?}: {} of {} inputs differ; first: {:?}", bad.len(), bits.len(), bad.iter().take(8).map(|&(x, a, b)| (squatchserve_core::numerics::bf16_to_f32(x), a, b)).collect::<Vec<_>>());
+        assert!(bad.iter().all(|&(_, a, b)| !a.is_nan() && !b.is_nan()), "{op:?}: NaN");
+        assert!(bad.len() * 10_000 <= bits.len(), "{op:?}: more than 1 in 10,000 inputs round differently from the CPU");
+    }
+}

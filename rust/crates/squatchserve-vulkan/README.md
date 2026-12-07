@@ -80,19 +80,17 @@ greedy text as plain decoding. Speeds are in HANDOFF.md.
 
 ## Conformance note
 
-`conformance::run(vulkan, cpu)`: every line "ok" except `moe_experts 40
-tokens` (53 of 10,240 elements more than one bf16 step from the CPU, limit
-51) and `moe_routed` at 1 token (2 of 256) and 40 tokens (25 of 10,240, but
-up to 0.2 relative). This is summation-order rounding, not a bug: with the test's random FP8
-experts the intermediate values are large, so one bf16 flip in a gate/up
-value moves a whole output row. The CPU rounds every product before adding
-(no fused multiply-add) and sums in four strided partial sums; the GPU paths
-use fused multiply-add. The two GPU paths (grouped GEMM and per-route GEMV)
-differ from each other in 2 elements and from the CPU in the same places,
-and the 1-, 2-, 3- and 8-token cases match exactly. `moe_routed` routes on
-the GPU and picks exactly the CPU's experts and weights (checked bit for
-bit); its output equals Vulkan's own `moe_experts` on those routes, so its
-lines are the same amplification. The model suite is the real check.
+`conformance::run(vulkan, cpu)`: every line "ok". Until 2026-12-06 four
+MoE lines failed (`moe_experts 40 tokens`, `moe_routed 1 tokens`,
+`moe_routed 40 tokens`, `moe 12 rows vs ref`). That was the kernels'
+arithmetic, not summation order: GLSL's `exp` and `/` on RADV are a few
+ulps off (exp via exp2, division via a reciprocal), so `rb(silu(g))`
+rounded differently from the CPU for ~1 in 5,000 values, even with
+bit-identical gate and up inputs. With the test's random FP8 experts the
+down projection's sum cancels to near zero, so each flip moved whole
+output values. silu and sigmoid now use the accurate `exp_acc` and
+correctly rounded `div_rn` (as routing already did); the MoE lines now
+match the CPU as closely as ROCm's do, with no tolerance changed.
 
 ## The ops to implement (`squatchserve_core::backend::Backend`)
 
