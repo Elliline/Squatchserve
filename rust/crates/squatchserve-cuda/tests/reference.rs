@@ -444,3 +444,72 @@ fn scheduler_sampled_drafting_switch_matches_plain() {
     }
     eprintln!("sampled drafting -> batched switch: all outputs identical to plain decoding");
 }
+
+/// The native kernel image (this GPU's own code; on GB10 with Blackwell's
+/// FP8/FP4 conversion instructions) against the portable one (compute_80
+/// PTX, the kernels as they were before sparky-speed-3): every op of the
+/// conformance suite, and the whole model's logits with FP8 and NVFP4
+/// weights (a prompt read at once, single-token decoding and a 3-row verify),
+/// must give exactly the same bits. Needs SQUATCHSERVE_MODEL_DIR and
+/// SQUATCHSERVE_NVFP4_DIR; each model is loaded alone, one image at a time.
+#[test]
+#[ignore = "needs an NVIDIA GPU and both models (SQUATCHSERVE_MODEL_DIR, SQUATCHSERVE_NVFP4_DIR)"]
+fn native_kernels_match_portable() {
+    let _gpu = one_at_a_time();
+    use squatchserve_cuda::{CudaBackend, KernelImage};
+    {
+        let native = Arc::new(CudaBackend::with_kernels(0, KernelImage::Native).expect("CUDA GPU"));
+        let portable = Arc::new(CudaBackend::with_kernels(0, KernelImage::Portable).expect("CUDA GPU"));
+        eprintln!("native image:   {}\nportable image: {}", native.kernels().describe(), portable.kernels().describe());
+        // control: the portable kernels against themselves (a second backend),
+        // to tell ops that differ from run to run from ones the image changes
+        let portable2 = Arc::new(CudaBackend::with_kernels(0, KernelImage::Portable).expect("CUDA GPU"));
+        let same = |r: &squatchserve_core::conformance::OpResult| r.max_rel == 0.0 && r.off == 0 && (r.ok || r.error.is_none());
+        let control = squatchserve_core::conformance::run(portable.clone(), portable2).unwrap();
+        let unstable: Vec<&str> = control.iter().filter(|r| !same(r)).map(|r| r.op.as_str()).collect();
+        // (seen: "attn_project 3 rows gate" and "moe 12 rows": the op test's
+        // two sides don't compute them identically even on one image; there
+        // the native image must give exactly the control's figures)
+        eprintln!("control, portable vs portable: {} of {} ops differ between the test's two sides: {unstable:?}", unstable.len(), control.len());
+        let results = squatchserve_core::conformance::run(native, portable).unwrap();
+        assert_eq!(results.len(), control.len());
+        let differ: Vec<String> = results
+            .iter()
+            .zip(&control)
+            .filter(|(r, c)| !same(r) && !(r.op == c.op && r.off == c.off && r.max_rel == c.max_rel && r.ok == c.ok))
+            .map(|(r, _)| r)
+            .map(|r| format!("{}: {} of {} differ, max rel {:e} {}", r.op, r.off, r.elements, r.max_rel, r.error.clone().unwrap_or_default()))
+            .collect();
+        eprintln!("ops, native vs portable: {} compared, {} differ", results.len(), differ.len());
+        for d in &differ {
+            eprintln!("  {d}");
+        }
+        assert!(differ.is_empty(), "native kernels give different bits from the portable ones");
+    }
+    let prompts = reference_prompts();
+    let (_, prompt, out) = prompts.iter().find(|p| p.1.len() >= 16).cloned().unwrap_or_else(|| prompts[0].clone());
+    // all of it in bits, plus a count of the values
+    let run = |image: KernelImage, dir: &std::ffi::OsStr| -> Vec<u32> {
+        use squatchserve_core::model::{LoadOptions, Model, VerifyCkpt};
+        let be = Arc::new(CudaBackend::with_kernels(0, image).expect("CUDA GPU"));
+        let model = Model::load(dir.as_ref(), be, &LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
+        let mut st = model.new_state(prompt.len() + 16).unwrap();
+        let mut v = model.forward_all_logits(&mut st, &prompt).unwrap(); // grouped (prefill) kernels
+        for &t in out.iter().take(4) {
+            v.extend(model.forward(&mut st, &[t], None).unwrap()); // decode kernels, 1 row
+        }
+        let three: Vec<u32> = out.iter().cycle().skip(4).take(3).cloned().collect();
+        v.extend(model.forward_verify_logits(&mut st, &three, &mut VerifyCkpt::default()).unwrap().0); // small batch, 3 rows
+        v.iter().map(|x| x.to_bits()).collect()
+    };
+    for (what, var) in [("FP8", "SQUATCHSERVE_MODEL_DIR"), ("NVFP4", "SQUATCHSERVE_NVFP4_DIR")] {
+        let dir = std::env::var_os(var).unwrap_or_else(|| panic!("set {var}"));
+        let a = run(KernelImage::Native, &dir);
+        let b = run(KernelImage::Portable, &dir);
+        let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        eprintln!("{what} model, {} prompt tokens + 4 decoded + 3-row verify: {diff} of {} logits differ (native vs portable)", prompt.len(), a.len());
+        assert_eq!(a.len(), b.len());
+        assert_eq!(diff, 0, "{what}: native kernels change the model's logits");
+    }
+    eprintln!("RESULT: native kernels match the portable ones bit for bit");
+}

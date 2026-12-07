@@ -14,6 +14,13 @@ pub type CUstream = *mut c_void;
 pub type CUdeviceptr = u64;
 
 pub const CUDA_SUCCESS: CUresult = 0;
+/// CUdevice_attribute: compute capability
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+/// CUfunction_attribute: the PTX (virtual) and binary (SASS) architecture a
+/// loaded function was built for, as major * 10 + minor
+pub const CU_FUNC_ATTRIBUTE_PTX_VERSION: c_int = 5;
+pub const CU_FUNC_ATTRIBUTE_BINARY_VERSION: c_int = 6;
 
 #[link(name = "cuda")]
 unsafe extern "C" {
@@ -21,6 +28,8 @@ unsafe extern "C" {
     pub fn cuDeviceGet(dev: *mut CUdevice, ordinal: c_int) -> CUresult;
     pub fn cuDeviceGetCount(count: *mut c_int) -> CUresult;
     pub fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: CUdevice) -> CUresult;
+    pub fn cuDeviceGetAttribute(value: *mut c_int, attrib: c_int, dev: CUdevice) -> CUresult;
+    pub fn cuFuncGetAttribute(value: *mut c_int, attrib: c_int, func: CUfunction) -> CUresult;
     pub fn cuDeviceTotalMem_v2(bytes: *mut usize, dev: CUdevice) -> CUresult;
     pub fn cuDevicePrimaryCtxRetain(ctx: *mut CUcontext, dev: CUdevice) -> CUresult;
     pub fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult;
