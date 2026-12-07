@@ -521,6 +521,10 @@ kernel void gemv_aff(device ushort* y [[buffer(0)]], device const ushort* x [[bu
             for (int i = 0; i < 8; i++) xv[i] = b2f(xr[i]);
             for (int r = 0; r < AF_R; r++) {
                 float a = 0.0f;
+                // x and w are bf16 values, so x·w is exact in float32 and
+                // fma gives a + x·w's bits, unless |x·w| < 2^-126 (then the
+                // two can differ in the last bit). Every NT variant uses the
+                // same fma in the same order, so rows stay bit-identical.
                 for (int i = 0; i < 8; i++) a = fma(xv[i], wv[j][r][i], a);
                 acc[r][0] += a;
             }

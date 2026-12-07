@@ -277,7 +277,7 @@ pub fn main() {
             let (np, nt, drafts) = (num(3, 16), num(4, 256), num(5, 1));
             let ids = prompt_ids(&engine, np);
             let o = squatchserve_core::spec::MtpOptions { max_drafts: drafts, adaptive: false, sampled: false };
-            let mut d = squatchserve_core::spec::MtpDecoder::new(&engine.model, np + nt + 16, &o).expect("MTP head");
+            let mut d = squatchserve_core::spec::MtpDecoder::new(&engine.model, np + nt + 2 * (drafts + 1) + 16, &o).expect("MTP head");
             let l = d.read(&ids).unwrap();
             d.start(argmax(&l)).unwrap();
             let _ = d.step().unwrap(); // warm-up

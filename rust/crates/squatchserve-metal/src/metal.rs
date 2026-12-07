@@ -17,6 +17,9 @@ static SOURCE: &str = include_str!("kernels.metal");
 static NAX_SOURCE: &str = include_str!("kernels_nax.metal");
 const NAX_KERNELS: [&str; 3] = ["gemm_affine_nax", "moe_gemm_aff_nax", "attention_nax"];
 /// The matrix-unit library starts with `kernels.metal` up to this line.
+/// Queries per threadgroup of `attention_nax` (AQ in kernels_nax.metal):
+/// `key_runs` checks that each such block shares its first key row.
+const ATTN_NAX_BLOCK: usize = 32;
 const NAX_PRELUDE_END: &str = "// ---------------------------------------------------------------- GEMM";
 /// MTLLanguageVersion4_0 (the tensor types need it).
 const METAL_LANGUAGE_4_0: usize = 4 << 16;
@@ -264,7 +267,9 @@ pub struct MetalBackend {
     /// Prompt GEMMs on the matrix units (`kernels_nax.metal`): on when that
     /// library compiled on an M5 or later GPU; `SQUATCHSERVE_NAX=0` turns
     /// it off, `=1` on wherever it compiled.
-    pub nax: std::sync::atomic::AtomicBool,
+    nax: std::sync::atomic::AtomicBool,
+    /// The matrix-unit kernels built (so `set_nax(true)` can take effect).
+    nax_built: bool,
 }
 
 /// A buffer argument for a dispatch.
@@ -348,24 +353,36 @@ impl MetalBackend {
                     if !lib4.is_null() {
                         let lib4 = Obj(lib4);
                         let w4 = kernel_writes(&src);
-                        nax_ok = true;
+                        // all or nothing: registered only when every kernel
+                        // built and takes the 128 threads it is dispatched with
+                        let mut built = Vec::new();
                         for name in NAX_KERNELS {
                             let f = msg!(lib4.0, s.new_function_with_name, nsstring(&s, name) => Id; Id);
                             let wm = w4.get(name).copied().unwrap_or(0);
                             if f.is_null() || wm == 0 {
-                                nax_ok = false;
                                 break;
                             }
                             let f = Obj(f);
                             let mut err: Id = NIL;
                             let p = msg!(device.0, s.new_pipeline_with_function, f.0 => Id, &mut err => *mut Id; Id);
                             if p.is_null() {
-                                nax_ok = false;
                                 break;
                             }
-                            let max = msg!(p, s.max_threads; usize);
-                            pipes.insert(name, (Obj(p), max));
-                            writes.insert(name, wm);
+                            let p = Obj(p);
+                            let max = msg!(p.0, s.max_threads; usize);
+                            if max < 128 {
+                                break;
+                            }
+                            built.push((name, p, max, wm));
+                        }
+                        if built.len() == NAX_KERNELS.len() {
+                            nax_ok = true;
+                            for (name, p, max, wm) in built {
+                                pipes.insert(name, (p, max));
+                                writes.insert(name, wm);
+                            }
+                        } else if std::env::var_os("SQUATCHSERVE_NAX_DEBUG").is_some() {
+                            eprintln!("matrix-unit kernels: only {} of {} built", built.len(), NAX_KERNELS.len());
                         }
                     } else if std::env::var_os("SQUATCHSERVE_NAX_DEBUG").is_some() {
                         eprintln!("matrix-unit kernels didn't compile: {}", error_text(&s, err));
@@ -400,9 +417,23 @@ impl MetalBackend {
                     writes,
                     concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
                     nax: std::sync::atomic::AtomicBool::new(nax),
+                    nax_built: nax_ok,
                 })
             }
         })
+    }
+
+    /// Whether prompt GEMMs and attention use the matrix-unit kernels.
+    pub fn nax(&self) -> bool {
+        self.nax.load(Ordering::Relaxed)
+    }
+
+    /// Turn the matrix-unit kernels on or off (tests, benchmarks). Turning
+    /// them on does nothing where they didn't build. Returns the new state.
+    pub fn set_nax(&self, on: bool) -> bool {
+        let on = on && self.nax_built;
+        self.nax.store(on, Ordering::Relaxed);
+        on
     }
 
     /// Let dispatches overlap (true) or run them one after another (tests:
@@ -1676,9 +1707,9 @@ impl Backend for MetalBackend {
             return Ok(out);
         }
         // prompts on the matrix units: each query's keys one run of cache
-        // rows, the same start for each block of 32 queries
+        // rows, the same start for each block of ATTN_NAX_BLOCK queries
         if head_dim == 256 && self.nax.load(Ordering::Relaxed) && !self.attn_simple.load(Ordering::Relaxed) {
-            if let Some((ks, kl)) = key_runs(&keys, &off, 32) {
+            if let Some((ks, kl)) = key_runs(&keys, &off, ATTN_NAX_BLOCK) {
                 let iv = [i32_of(n, "rows")?, ints[0], ints[1]];
                 self.dispatch(
                     &mut r,
@@ -1686,7 +1717,7 @@ impl Backend for MetalBackend {
                     &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&ks)), B::H(bytes_of(&kl))],
                     &iv,
                     &[scale],
-                    (n.div_ceil(32), heads),
+                    (n.div_ceil(ATTN_NAX_BLOCK), heads),
                     128,
                     &[],
                 )?;
@@ -1862,9 +1893,7 @@ impl Backend for MetalBackend {
                 && pe.q[1] != 7
                 && pe.q[2] % 8 == 0
                 && inter % 32 == 0
-                && d % 32 == 0
-                && (inter * pe.q[0] as usize) % 32 == 0
-                && (d * pe.q[1] as usize) % 32 == 0;
+                && d % 32 == 0;
             let gemm = if nax { "moe_gemm_aff_nax" } else { "moe_gemm" };
             for (which, outb) in [(0, &g), (1, &u)] {
                 if nax {
@@ -2077,6 +2106,13 @@ impl Backend for MetalBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn matrix_unit_prelude_marker_is_there() {
+        // the matrix-unit library is kernels.metal up to this line, then kernels_nax.metal
+        assert!(super::SOURCE.contains(super::NAX_PRELUDE_END));
+        assert!(super::NAX_SOURCE.contains("#define AQ 32") && super::ATTN_NAX_BLOCK == 32);
+    }
+
     use super::*;
 
     #[test]

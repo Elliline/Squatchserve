@@ -144,7 +144,7 @@ kernel void moe_gemm_aff_nax(device ushort* y [[buffer(0)]], device const ushort
 // masked; an online softmax per query row in float32; O = O·corr + P·V with
 // P in float32. Result rounded to bf16 once at the end.
 // I: n, heads, kv_heads. F: scale
-#define AQ 32
+#define AQ 32  // = ATTN_NAX_BLOCK in metal.rs
 #define AK 32
 #define AHD 256
 kernel void attention_nax(device ushort* out [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* kc [[buffer(2)]],
