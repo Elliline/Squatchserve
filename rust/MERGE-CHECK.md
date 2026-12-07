@@ -87,8 +87,11 @@ B="cargo run --release -p squatchserve-metal --example bench --"
    after ... s". Before the fix it stopped while loading with the
    `shared_expert_gate` shape error.
 2. **Metal op test** (fix 2):
-   `cargo test --release -p squatchserve-metal ops_match -- --ignored --nocapture --test-threads=1`
-   Expected: `test result: ok`. One line `moe nvfp4 vs ref` says
+   `cargo test --release -p squatchserve-metal ops_match -- --nocapture --test-threads=1`
+   (no `--ignored`: on macOS the Metal op tests are ordinary tests, so
+   `--ignored` runs 0 of them and passes without checking anything.)
+   Expected: `test result: ok. 2 passed` (`ops_match_the_cpu_backend` and
+   `mlx_quantized_ops_match_the_cpu_backend`). One line `moe nvfp4 vs ref` says
    "skipped: the metal backend doesn't support NVFP4 experts (CUDA runs
    them)" (not ERROR). Every other line "ok", as before.
 3. **4-bit tolerance** (the Studio's quality check, 4-bit vs FP8):
