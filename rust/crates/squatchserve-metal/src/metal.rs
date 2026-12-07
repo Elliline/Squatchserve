@@ -56,8 +56,12 @@ const EXTRA_KERNELS: [&str; 21] = [
 /// Weight windows: the mapped file is wrapped in buffers of this size.
 const CHUNK: usize = 256 << 20;
 /// Commit the open command buffer after this many dispatches (the GPU
-/// starts on it while the host keeps recording).
-const COMMIT_EVERY: usize = 512;
+/// starts on it while the host keeps recording): the first buffer after a
+/// wait early, so the GPU isn't idle while a whole decode step (~600
+/// dispatches) is recorded, then in steps (Studio: 90.9 -> 93.6 tokens/s
+/// plain decode against one buffer of 512; studio-speed-4).
+const COMMIT_FIRST: usize = 32;
+const COMMIT_EVERY: usize = 128;
 /// Freed activation buffers kept for reuse, at most.
 const POOL_LIMIT: usize = 4 << 30;
 /// Largest host array passed inline with `setBytes` (Metal's limit is 4 KB).
@@ -757,7 +761,8 @@ impl MetalBackend {
         }
         r.dispatches += 1;
         self.dispatch_count.fetch_add(1, Ordering::Relaxed);
-        if r.dispatches >= COMMIT_EVERY {
+        let limit = if r.inflight.is_empty() { COMMIT_FIRST } else { COMMIT_EVERY };
+        if r.dispatches >= limit {
             self.commit(r);
         }
         Ok(())
