@@ -280,6 +280,20 @@ pub fn moe_routed_host<B: Backend + ?Sized>(be: &B, x: &Tensor, logits: &Tensor,
     be.moe_experts(x, &routes, experts)
 }
 
+/// True if any weight of these experts is NVFP4.
+pub fn has_nvfp4_experts(experts: &[Expert]) -> bool {
+    experts.iter().any(|e| [&e.gate, &e.up, &e.down].iter().any(|w| matches!(w, LinearWeight::Nvfp4 { .. })))
+}
+
+/// The one refusal of NVFP4 experts: an error if `be` doesn't support them
+/// (`Backend::supports_nvfp4_experts`) and any of these weights is NVFP4.
+pub fn refuse_unsupported_nvfp4<B: Backend + ?Sized>(be: &B, experts: &[Expert]) -> Result<()> {
+    if !be.supports_nvfp4_experts() && has_nvfp4_experts(experts) {
+        return Err(Error::backend(format!("the {} backend doesn't support NVFP4 experts (CUDA runs them)", be.name())));
+    }
+    Ok(())
+}
+
 /// The hardware layer. All methods are called from one thread at a time per
 /// model (the scheduler serializes forward passes), but implementations
 /// must be `Send + Sync` so a model can move between threads.
@@ -324,9 +338,19 @@ pub trait Backend: Send + Sync {
     /// (same column count and dtype). Used for cache writes.
     fn copy_rows(&self, dst: &Tensor, dst_row: usize, src: &Tensor, src_row: usize, n: usize) -> Result<()>;
 
-    /// Let a backend pack a layer's experts once at load time.
+    /// Let a backend pack a layer's experts once at load time. A backend
+    /// that overrides this starts with `refuse_unsupported_nvfp4(self, &experts)?`.
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        refuse_unsupported_nvfp4(self, &experts)?;
         Ok(ExpertSet { experts: Arc::new(experts), packed: None })
+    }
+
+    /// Whether this backend runs NVFP4 MoE experts. A backend that says no
+    /// refuses them in `prepare_experts` (through `refuse_unsupported_nvfp4`,
+    /// so the answer and the refusal can't disagree); the op conformance
+    /// test skips the NVFP4 comparison on it and checks that refusal.
+    fn supports_nvfp4_experts(&self) -> bool {
+        false
     }
 
     /// Wait for queued device work to finish (for timing). Default: nothing to wait for.

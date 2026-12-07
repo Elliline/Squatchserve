@@ -953,6 +953,10 @@ impl Backend for CudaBackend {
     fn name(&self) -> &'static str {
         "cuda"
     }
+    /// NVFP4 experts: the fused MoE op runs NVFP4 experts (prepare_fp4).
+    fn supports_nvfp4_experts(&self) -> bool {
+        true
+    }
 
     fn info(&self) -> BackendInfo {
         let (mut free, mut total) = (0usize, 0usize);
@@ -1026,6 +1030,7 @@ impl Backend for CudaBackend {
     }
 
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        refuse_unsupported_nvfp4(self, &experts)?;
         let _g = self.enter()?;
         if !experts.is_empty() && experts.iter().all(|e| [&e.gate, &e.up, &e.down].iter().all(|w| matches!(w, LinearWeight::Nvfp4 { .. }))) {
             return self.prepare_fp4(experts);

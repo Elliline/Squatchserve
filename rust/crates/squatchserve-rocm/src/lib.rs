@@ -864,6 +864,10 @@ impl Backend for RocmBackend {
     fn name(&self) -> &'static str {
         "rocm"
     }
+    /// NVFP4 experts: FP8 or int4 experts only.
+    fn supports_nvfp4_experts(&self) -> bool {
+        false
+    }
 
     fn info(&self) -> BackendInfo {
         let (mut free, mut total) = (0usize, 0usize);
@@ -944,6 +948,7 @@ impl Backend for RocmBackend {
     }
 
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        refuse_unsupported_nvfp4(self, &experts)?;
         let _g = self.enter()?;
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;

@@ -39,8 +39,14 @@ later; see "Sparky's results after the fixes" at the end):
    [1, 512], expected [1, 2048]"): `Loader::linear_exact` now reads MLX's
    packed weights, as `Loader::linear` does.
 2. `ops_match_the_cpu_backend` failed on non-CUDA backends only on the
-   three "moe nvfp4" lines: NVFP4 is CUDA-only, so another backend
-   refusing it is now reported as "skipped".
+   three "moe nvfp4" lines. Each backend now says whether it runs NVFP4
+   experts (`Backend::supports_nvfp4_experts`: CUDA and CPU yes, ROCm,
+   Vulkan and Metal no). On a "no" backend the comparison is skipped and
+   the test checks instead that the backend refuses NVFP4 experts (one
+   line, "moe nvfp4 vs ref ... skipped: the <name> backend doesn't
+   support NVFP4 experts (CUDA runs them)"). It no longer matches each
+   backend's error wording (the first try, in b10fea5, did, and missed
+   ROCm's, Vulkan's and Metal's own messages).
 3. With drafting on, the first word after a long prompt came about a
    second late: the draft head ran its full output layer over every
    prompt row. Now it runs only for the last row.
@@ -57,7 +63,7 @@ cd ~/projects/Squatchserve
 git fetch origin
 git checkout merge-dec6
 git reset --hard origin/merge-dec6     # only if you have no local commits to keep
-git log --oneline -1                   # must be 8f6e17b or later
+git log --oneline -3                   # must include "conformance: skip NVFP4 by backend capability, not error text"
 cd rust
 cargo test --release -p squatchserve-core linear_exact   # the new loader test
 ```
@@ -82,8 +88,9 @@ B="cargo run --release -p squatchserve-metal --example bench --"
    `shared_expert_gate` shape error.
 2. **Metal op test** (fix 2):
    `cargo test --release -p squatchserve-metal ops_match -- --ignored --nocapture --test-threads=1`
-   Expected: `test result: ok`. The three lines `moe nvfp4 1/3/12 rows vs
-   ref` say "skipped: ..." (not ERROR). Every other line "ok", as before.
+   Expected: `test result: ok`. One line `moe nvfp4 vs ref` says
+   "skipped: the metal backend doesn't support NVFP4 experts (CUDA runs
+   them)" (not ERROR). Every other line "ok", as before.
 3. **4-bit tolerance** (the Studio's quality check, 4-bit vs FP8):
    two runs, one model at a time (the first saves FP8's logits):
    ```
@@ -119,7 +126,8 @@ export SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8
    cargo test --release -p squatchserve-rocm ops_match -- --ignored --nocapture --test-threads=1
    cargo test --release -p squatchserve-vulkan ops_match -- --ignored --nocapture --test-threads=1
    ```
-   Expected: the three `moe nvfp4 ... vs ref` lines say "skipped: ...".
+   Expected: one `moe nvfp4 vs ref` line saying "skipped: the rocm (or
+   vulkan) backend doesn't support NVFP4 experts (CUDA runs them)".
    ROCm: `test result: ok`. Vulkan: the same three MoE lines above the
    limit as on halo-speed (explained in its README) and nothing else; no
    NVFP4 failure.

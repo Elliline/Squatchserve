@@ -53,6 +53,9 @@ mod other {
         fn name(&self) -> &'static str {
             "metal"
         }
+        fn supports_nvfp4_experts(&self) -> bool {
+            false
+        }
         fn info(&self) -> BackendInfo {
             BackendInfo { name: "metal".into(), device: "unavailable".into(), memory_total: None, memory_free: None }
         }

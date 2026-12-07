@@ -641,6 +641,10 @@ impl Backend for VulkanBackend {
     fn name(&self) -> &'static str {
         "vulkan"
     }
+    /// NVFP4 experts: FP8 or int4 experts only.
+    fn supports_nvfp4_experts(&self) -> bool {
+        false
+    }
 
     fn info(&self) -> BackendInfo {
         BackendInfo { name: "vulkan".into(), device: self.gpu.sh.name.clone(), memory_total: Some(self.gpu.sh.heap_size), memory_free: None }
@@ -705,6 +709,7 @@ impl Backend for VulkanBackend {
     }
 
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        refuse_unsupported_nvfp4(self, &experts)?;
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
         // gate and up: both FP8 or both int4 with the same group, in every

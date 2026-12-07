@@ -2361,4 +2361,23 @@ mod linear_exact_tests {
         }
         assert!(wrong.is_err(), "a packed weight of the wrong size must be refused");
     }
+
+    /// (Here only to reuse HostBytes.) A backend that doesn't claim NVFP4 experts (the default) refuses
+    /// them in `prepare_experts`, and still prepares other experts.
+    #[test]
+    fn nvfp4_experts_refused_without_the_capability() {
+        let be = HostBytes;
+        assert!(!be.supports_nvfp4_experts());
+        let fp4 = || LinearWeight::Nvfp4 {
+            w: be.upload(HostData::U8(&[0u8; 32]), &[2, 16]).unwrap(),
+            scale: be.upload(HostData::U8(&[0x38u8; 4]), &[2, 2]).unwrap(),
+            global: 1.0,
+        };
+        let bf = || LinearWeight::Bf16(be.upload(HostData::Bf16(&[0u16; 64]), &[2, 32]).unwrap());
+        let err = be.prepare_experts(vec![Expert { gate: fp4(), up: fp4(), down: fp4() }]).err().expect("NVFP4 experts must be refused");
+        assert!(err.message.contains("doesn't support NVFP4 experts"), "{}", err.message);
+        // one NVFP4 weight is enough to refuse
+        assert!(be.prepare_experts(vec![Expert { gate: bf(), up: bf(), down: fp4() }]).is_err());
+        assert!(be.prepare_experts(vec![Expert { gate: bf(), up: bf(), down: bf() }]).is_ok());
+    }
 }

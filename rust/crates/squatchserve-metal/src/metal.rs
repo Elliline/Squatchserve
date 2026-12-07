@@ -1115,6 +1115,10 @@ impl Backend for MetalBackend {
     fn name(&self) -> &'static str {
         "metal"
     }
+    /// NVFP4 experts: FP8 or MLX-quantized experts only.
+    fn supports_nvfp4_experts(&self) -> bool {
+        false
+    }
 
     fn info(&self) -> BackendInfo {
         // SAFETY: valid device.
@@ -1206,6 +1210,7 @@ impl Backend for MetalBackend {
     }
 
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+        refuse_unsupported_nvfp4(self, &experts)?;
         let packed = match self.pack_experts(&experts) {
             Ok(p) => Some(Arc::new(p) as Arc<dyn std::any::Any + Send + Sync>),
             // not a form the kernels read: moe_experts reports it if used

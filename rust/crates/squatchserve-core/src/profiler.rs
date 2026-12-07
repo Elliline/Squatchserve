@@ -105,6 +105,9 @@ impl Backend for ProfiledBackend {
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
         self.inner.prepare_experts(experts)
     }
+    fn supports_nvfp4_experts(&self) -> bool {
+        self.inner.supports_nvfp4_experts()
+    }
     fn synchronize(&self) -> Result<()> {
         self.inner.synchronize()
     }

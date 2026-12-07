@@ -425,6 +425,10 @@ impl<E: Elem> Backend for CpuBackend<E> {
     fn name(&self) -> &'static str {
         if E::PRECISE { "cpu-f64" } else { "cpu" }
     }
+    /// NVFP4 experts: the reference implementation (`linear` decodes NVFP4).
+    fn supports_nvfp4_experts(&self) -> bool {
+        true
+    }
 
     fn info(&self) -> BackendInfo {
         BackendInfo {

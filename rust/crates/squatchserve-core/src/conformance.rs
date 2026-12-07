@@ -475,42 +475,40 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     // NVFP4 experts (the fused MoE op; 1 and 3 rows take the decode
     // kernels, 12 the grouped ones on CUDA)
     indexed_large(&mut c, " vs ref")?;
-    // NVFP4 runs on CUDA only, by design: another backend refusing it is
-    // reported as skipped. On CUDA a refusal or a mismatch is a failure.
-    // (The reference side is the CPU backend, which implements NVFP4.)
-    let nvfp4_skipped = |c: &mut Ctx, rows: usize, e: crate::Error| {
-        c.out.push(OpResult { op: format!("moe nvfp4 {rows} rows vs ref"), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
-    };
-    // `?` passes on the reference's errors; the inner error is the
-    // candidate refusing to prepare NVFP4 experts
-    let m4 = match nvfp4_moe(&mut c)? {
-        Ok(m4) => Some(m4),
-        Err(e) if nvfp4_refused(c.a, &e) => {
-            for rows in [1usize, 3, 12] {
-                nvfp4_skipped(&mut c, rows, e.clone());
-            }
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    if let Some(m4) = m4 {
+    // Compared only where the backend says it runs NVFP4 experts
+    // (`supports_nvfp4_experts`); there a refusal or a mismatch is a
+    // failure. Elsewhere the comparison is skipped, but the backend must
+    // refuse NVFP4 experts with an error. (The reference side is the CPU
+    // backend, which implements NVFP4.)
+    if c.a.supports_nvfp4_experts() {
+        let m4 = nvfp4_moe(&mut c)?;
         for rows in [1usize, 3, 12] {
             let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
-            match c.a.moe(&xa, &m4[0].params()) {
-                Err(e) if nvfp4_refused(c.a, &e) => nvfp4_skipped(&mut c, rows, e),
-                ra => c.compare(&format!("moe nvfp4 {rows} rows vs ref"), ra, c.b.moe(&xb, &m4[1].params()), true),
-            }
+            c.compare(&format!("moe nvfp4 {rows} rows vs ref"), c.a.moe(&xa, &m4[0].params()), c.b.moe(&xb, &m4[1].params()), true);
         }
+    } else {
+        let r = nvfp4_refusal(&mut c, "moe nvfp4 vs ref")?;
+        c.out.push(r);
     }
     Ok(c.out)
 }
 
-/// NVFP4 experts are a CUDA feature: a backend other than CUDA may refuse
-/// them with the backends' common message (ROCm, Vulkan and Metal: "NVFP4
-/// weights are only supported by the CUDA backend"). Any other error, and
-/// any error on CUDA, is a failure.
-fn nvfp4_refused(be: &dyn Backend, e: &crate::Error) -> bool {
-    be.name() != "cuda" && e.message.contains("only supported by the CUDA backend")
+/// On a backend that says it doesn't run NVFP4 experts: the comparison is
+/// skipped (ok, with the refusal as its note) if `prepare_experts` refuses
+/// them with the shared refusal (`refuse_unsupported_nvfp4`); accepting
+/// them, or failing some other way, is a failure.
+fn nvfp4_refusal(c: &mut Ctx, op: &str) -> Result<OpResult> {
+    let (gate, _) = c.fp4(512, FD_D)?;
+    let (up, _) = c.fp4(512, FD_D)?;
+    let (down, _) = c.fp4(FD_D, 512)?;
+    let experts = vec![Expert { gate, up, down }];
+    let expected = refuse_unsupported_nvfp4(c.a, &experts).err().map(|e| e.message);
+    let (ok, note) = match c.a.prepare_experts(experts) {
+        Err(e) if Some(&e.message) == expected.as_ref() => (true, e.message),
+        Err(e) => (false, format!("NVFP4 experts failed some other way than the shared refusal: {}", e.message)),
+        Ok(_) => (false, format!("the {} backend says it doesn't support NVFP4 experts but prepared them", c.a.name())),
+    };
+    Ok(OpResult { op: op.into(), elements: 0, off: 0, max_rel: 0.0, ok, error: Some(note) })
 }
 
 /// The indexer's selection at real sizes: budget 512 groups of 4, queries
@@ -534,10 +532,9 @@ fn indexed_large(c: &mut Ctx, sfx: &str) -> Result<()> {
     Ok(())
 }
 
-/// An MoE block with 8 NVFP4 experts (inter 512, top 3) for both backends.
-/// The outer error is any failure except the candidate's (`c.a`) expert
-/// preparation, which is the inner one (a backend may refuse NVFP4).
-fn nvfp4_moe(c: &mut Ctx) -> Result<Result<[MoeW; 2]>> {
+/// An MoE block with 8 NVFP4 experts (inter 512, top 3) for both backends
+/// (both must support NVFP4 experts).
+fn nvfp4_moe(c: &mut Ctx) -> Result<[MoeW; 2]> {
     let (d, inter) = (FD_D, 512usize);
     let lin = |c: &mut Ctx, m: usize, k: usize| -> Result<(LinearWeight, LinearWeight)> {
         let (a, b) = c.bf(&[m, k], 0.05)?;
@@ -554,10 +551,7 @@ fn nvfp4_moe(c: &mut Ctx) -> Result<Result<[MoeW; 2]>> {
         eb.push(Expert { gate: g2, up: u2, down: d2 });
     }
     let esb = c.b.prepare_experts(eb)?;
-    let esa = match c.a.prepare_experts(ea) {
-        Ok(e) => e,
-        Err(e) => return Ok(Err(e)),
-    };
+    let esa = c.a.prepare_experts(ea)?;
     let mut sa = Vec::new();
     let mut sb = Vec::new();
     for (m, k) in [(inter, d), (inter, d), (d, inter), (1, d)] {
@@ -566,7 +560,7 @@ fn nvfp4_moe(c: &mut Ctx) -> Result<Result<[MoeW; 2]>> {
         sb.push(y);
     }
     let arr4 = |v: Vec<LinearWeight>| -> [LinearWeight; 4] { v.try_into().map_err(|_| ()).expect("4 weights") };
-    Ok(Ok([MoeW { router: ra, experts: esa, sh: arr4(sa) }, MoeW { router: rb, experts: esb, sh: arr4(sb) }]))
+    Ok([MoeW { router: ra, experts: esa, sh: arr4(sa) }, MoeW { router: rb, experts: esb, sh: arr4(sb) }])
 }
 
 impl MoeW {
@@ -604,6 +598,9 @@ impl Backend for Composed<'_> {
     }
     fn prepare_experts(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
         self.0.prepare_experts(experts)
+    }
+    fn supports_nvfp4_experts(&self) -> bool {
+        self.0.supports_nvfp4_experts()
     }
     fn synchronize(&self) -> Result<()> {
         self.0.synchronize()
@@ -1022,17 +1019,14 @@ pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResul
         Ok(t)
     })();
     exact("attention_gated".into(), gated_all, gated_one, &mut out);
-    match nvfp4_moe(&mut c)? {
-        Ok(m4) => {
-            let (x4, _) = c.bf(&[rows, d], 1.0)?;
-            let p4 = m4[0].params();
-            match b.moe(&x4, &p4) {
-                Err(e) if nvfp4_refused(b, &e) => out.push(OpResult { op: "moe nvfp4".into(), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
-                all => exact("moe nvfp4".into(), all, one_by_one(&x4, &mut |r| b.moe(r, &p4)), &mut out),
-            }
-        }
-        Err(e) if nvfp4_refused(b, &e) => out.push(OpResult { op: "moe nvfp4".into(), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
-        Err(e) => return Err(e),
+    // NVFP4 experts only where the backend says it runs them (see `run`)
+    if b.supports_nvfp4_experts() {
+        let m4 = nvfp4_moe(&mut c)?;
+        let (x4, _) = c.bf(&[rows, d], 1.0)?;
+        let p4 = m4[0].params();
+        exact("moe nvfp4".into(), b.moe(&x4, &p4), one_by_one(&x4, &mut |r| b.moe(r, &p4)), &mut out);
+    } else {
+        out.push(nvfp4_refusal(&mut c, "moe nvfp4")?);
     }
     Ok(out)
 }
