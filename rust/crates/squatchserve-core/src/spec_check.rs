@@ -1,9 +1,10 @@
 //! Checks that MTP drafting changes nothing but speed, shared by every
 //! backend's tests (they need the model; see each crate's tests/reference.rs):
 //!
-//! - `greedy_drafting_matches_plain`: greedy output with 1-3 drafts is
-//!   token for token the plain greedy output.
-//! - `sampled_drafting_matches_plain`: sampled output with 1-3 drafts has
+//! - `greedy_drafting_matches_plain`: greedy output with 1-3 drafts, and
+//!   with adaptive drafting, is token for token the plain greedy output.
+//! - `sampled_drafting_matches_plain`: sampled output with 1-3 drafts, and
+//!   with adaptive drafting, has
 //!   the plain sampling distribution (a chi-square test per position over
 //!   many short replies; written on the Mac Studio, moved here at the
 //!   merge so CUDA, ROCm and Vulkan run the same test).
@@ -16,6 +17,19 @@ use crate::spec::MtpOptions;
 /// `Backend::invariant_rows`.
 pub fn draft_counts(engine: &Engine) -> std::ops::RangeInclusive<usize> {
     1..=3usize.min(engine.model.backend.invariant_rows().saturating_sub(1))
+}
+
+/// The drafting settings to check: each fixed count of `draft_counts`,
+/// then adaptive drafting up to the largest (which also decodes plainly
+/// between drafting steps). Empty if the backend can't draft.
+fn settings(engine: &Engine, sampled: bool) -> Vec<(String, MtpOptions)> {
+    let counts = draft_counts(engine);
+    let top = *counts.end();
+    let mut v: Vec<(String, MtpOptions)> = counts.map(|n| (format!("{n} drafts"), MtpOptions { max_drafts: n, adaptive: false, sampled })).collect();
+    if !v.is_empty() {
+        v.push((format!("adaptive (0-{top} drafts)"), MtpOptions { max_drafts: top, adaptive: true, sampled }));
+    }
+    v
 }
 
 /// `n` tokens after `prompt`, observed by a sampler with `params` and
@@ -45,16 +59,15 @@ pub fn greedy_drafting_matches_plain(engine: &Engine, prompts: &[(&str, Vec<u32>
     let greedy = SamplingParams::greedy();
     for (name, ids) in prompts {
         let (plain, _) = reply(engine, ids, n, &greedy, 0, None)?;
-        for drafts in draft_counts(engine) {
-            let o = MtpOptions { max_drafts: drafts, adaptive: false, sampled: false };
+        for (drafts, o) in settings(engine, false) {
             let (out, (acc, prop)) = reply(engine, ids, n, &greedy, 0, Some(o))?;
             let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
-            eprintln!("{name}, {drafts} drafts: {acc} of {prop} drafts accepted; same as plain for {same} of {n} tokens");
+            eprintln!("{name}, {drafts}: {acc} of {prop} drafts accepted; same as plain for {same} of {n} tokens");
             if out != plain {
-                return Err(format!("{name}, {drafts} drafts: differs from plain greedy at token {same}"));
+                return Err(format!("{name}, {drafts}: differs from plain greedy at token {same}"));
             }
             if acc >= prop {
-                return Err(format!("{name}, {drafts} drafts: no draft was ever rejected, so rollback went untested"));
+                return Err(format!("{name}, {drafts}: no draft was ever rejected, so rollback went untested"));
             }
         }
     }
@@ -84,12 +97,13 @@ pub fn sampled_drafting_matches_plain(engine: &Engine, runs: u64) -> Result<f64,
             SamplingParams { temperature: 0.6, top_p: 0.95, top_k: 50, presence_penalty: 1.5, repetition_penalty: 1.1, ..SamplingParams::qwen_thinking() },
         ),
     ];
-    let counts = draft_counts(engine);
-    if counts.is_empty() {
+    let drafting = self::settings(engine, true);
+    if drafting.is_empty() {
         return Err("this backend can't draft (Backend::invariant_rows is 1)".into());
     }
-    // len positions x draft counts x settings tests: fail below 0.001 / tests
-    let tests = len * counts.clone().count() * settings.len();
+    // len positions x drafting settings x sampling settings tests: fail
+    // below 0.001 / tests
+    let tests = len * drafting.len() * settings.len();
     let alpha = 0.001 / tests as f64;
     let mut worst = 1.0f64;
     for (name, params) in &settings {
@@ -108,8 +122,7 @@ pub fn sampled_drafting_matches_plain(engine: &Engine, runs: u64) -> Result<f64,
                 return Err(format!("the test cannot tell temperature 1.0 from 0.8 (p = {pv:.2e}): more runs needed"));
             }
         }
-        for drafts in counts.clone() {
-            let o = MtpOptions { max_drafts: drafts, adaptive: false, sampled: true };
+        for (drafts, o) in &drafting {
             let mut stats = (0, 0);
             let mut drafted = Vec::with_capacity(runs as usize);
             for i in 0..runs {
@@ -122,16 +135,16 @@ pub fn sampled_drafting_matches_plain(engine: &Engine, runs: u64) -> Result<f64,
             let low = ps.iter().copied().fold(1.0, f64::min);
             worst = worst.min(low);
             eprintln!(
-                "{name}, {drafts} drafts: {} of {} drafts accepted; p-values by position {}",
+                "{name}, {drafts}: {} of {} drafts accepted; p-values by position {}",
                 stats.0,
                 stats.1,
                 ps.iter().map(|p| format!("{p:.3}")).collect::<Vec<_>>().join(" ")
             );
             if !(stats.0 > 0 && stats.0 < stats.1) {
-                return Err(format!("{name}, {drafts} drafts: acceptance and rejection must both happen"));
+                return Err(format!("{name}, {drafts}: acceptance and rejection must both happen"));
             }
             if low <= alpha {
-                return Err(format!("{name}, {drafts} drafts: token frequencies differ from plain sampling (p = {low:.2e})"));
+                return Err(format!("{name}, {drafts}: token frequencies differ from plain sampling (p = {low:.2e})"));
             }
         }
     }

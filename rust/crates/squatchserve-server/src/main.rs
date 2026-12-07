@@ -2,7 +2,7 @@
 //!
 //!   squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal]
 //!                [--models-dir ~/models] [--config-dir ~/.config/squatchserve]
-//!                [--max-context 262144] [--no-mtp] [--mtp 0-7|aN] [--mtp-sampled-drafts 0-7]
+//!                [--max-context 262144] [--no-mtp] [--mtp 0-7|aN] [--mtp-sampled-drafts 0-7|aN]
 //!                [--mtp-dir DIR] [--weights bf16|fp8|q8|q4] [--ple-prefetch auto|on|off] [--load NAME]
 //!
 //! Settings can also come from SQUATCHSERVE_HOST, SQUATCHSERVE_BACKEND,
@@ -39,6 +39,7 @@ pub struct Args {
     /// backend's default), checked by speculative sampling (same output
     /// distribution as without drafting).
     pub mtp_sampled_drafts: Option<usize>,
+    pub mtp_sampled_adaptive: bool,
     /// Where to take the MTP head from if the model's files have none.
     pub mtp_dir: Option<PathBuf>,
     /// How bf16 weights are kept (bf16 = exact; fp8, q8 = 8-bit and q4 = 4-bit: faster, lossy).
@@ -76,6 +77,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         mtp_drafts: None,
         mtp_adaptive: false,
         mtp_sampled_drafts: None,
+        mtp_sampled_adaptive: false,
         mtp_dir: None,
         weights: match env_nonempty("SQUATCHSERVE_WEIGHTS") {
             Some(v) => WeightFormat::parse(&v).ok_or_else(|| "SQUATCHSERVE_WEIGHTS must be bf16, fp8, q8 or q4".to_string())?,
@@ -89,10 +91,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if let Some(v) = env_nonempty("SQUATCHSERVE_MTP_SAMPLED") {
         let (n, ad) = parse_mtp(&v).map_err(|e| format!("SQUATCHSERVE_MTP_SAMPLED: {e}"))?;
-        if ad {
-            return Err("SQUATCHSERVE_MTP_SAMPLED takes a fixed number of drafts (0-7)".into());
-        }
-        a.mtp_sampled_drafts = Some(n);
+        (a.mtp_sampled_drafts, a.mtp_sampled_adaptive) = (Some(n), ad);
     }
     let mut i = 0;
     while i < argv.len() {
@@ -133,10 +132,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--mtp-sampled-drafts" => {
                 let (n, ad) = parse_mtp(&value()?).map_err(|e| format!("{flag}: {e}"))?;
-                if ad {
-                    return Err("--mtp-sampled-drafts takes a fixed number of drafts (0-7)".into());
-                }
-                a.mtp_sampled_drafts = Some(n);
+                (a.mtp_sampled_drafts, a.mtp_sampled_adaptive) = (Some(n), ad);
             }
             "--mtp-dir" => {
                 // resolved once at start: a real folder, not a path that
@@ -170,7 +166,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 const USAGE: &str = "usage: squatchserve [--host 127.0.0.1] [--port 8111] [--backend auto|cpu|cuda|rocm|vulkan|metal] \
-[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--mtp 0-7|aN] [--mtp-sampled-drafts 0-7] [--mtp-dir DIR] \
+[--models-dir DIR] [--config-dir DIR] [--max-context N] [--no-mtp] [--mtp 0-7|aN] [--mtp-sampled-drafts 0-7|aN] [--mtp-dir DIR] \
 [--weights bf16|fp8|q8|q4] [--ple-prefetch auto|on|off] [--load NAME]";
 
 fn main() {
@@ -205,6 +201,7 @@ fn main() {
         mtp_drafts: args.mtp_drafts,
         mtp_adaptive: args.mtp_adaptive,
         mtp_sampled_drafts: args.mtp_sampled_drafts,
+        mtp_sampled_adaptive: args.mtp_sampled_adaptive,
         mtp_dir: args.mtp_dir.clone(),
         weights: args.weights,
         max_context: args.max_context,
@@ -272,6 +269,19 @@ mod tests {
         assert_eq!(args(&["--ple-prefetch", "off"]).unwrap().ple_prefetch, PlePrefetch::Never);
         assert_eq!(args(&["--ple-prefetch=on"]).unwrap().ple_prefetch, PlePrefetch::Always);
         assert!(args(&["--ple-prefetch", "lots"]).is_err());
+        // drafting: greedy and sampled settings are separate
+        unsafe { std::env::remove_var("SQUATCHSERVE_MTP") };
+        unsafe { std::env::set_var("SQUATCHSERVE_MTP_SAMPLED", "a3") };
+        let a = args(&[]).unwrap();
+        assert_eq!((a.mtp_sampled_drafts, a.mtp_sampled_adaptive), (Some(3), true));
+        assert_eq!(a.mtp_drafts, None);
+        unsafe { std::env::set_var("SQUATCHSERVE_MTP", "a2") };
+        let a = args(&["--mtp-sampled-drafts", "1"]).unwrap();
+        assert_eq!((a.mtp_drafts, a.mtp_adaptive), (Some(2), true));
+        assert_eq!((a.mtp_sampled_drafts, a.mtp_sampled_adaptive), (Some(1), false));
+        unsafe { std::env::remove_var("SQUATCHSERVE_MTP") };
+        unsafe { std::env::remove_var("SQUATCHSERVE_MTP_SAMPLED") };
+        assert!(args(&["--mtp-sampled-drafts", "a9"]).is_err());
     }
 
     #[test]

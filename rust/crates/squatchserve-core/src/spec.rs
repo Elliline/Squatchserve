@@ -1,4 +1,4 @@
-//! Greedy decoding with the model's own MTP head drafting tokens.
+//! Decoding with the model's own MTP head drafting tokens.
 //!
 //! Each step the main model checks `[last token, draft 1..k]` in one batch
 //! (`Model::forward_verify`) and keeps the drafts up to the first one it
@@ -13,6 +13,10 @@
 //! drawn from the head's distribution (with the request's settings) and
 //! checked by speculative sampling (`speculative::check`), so the tokens
 //! have exactly the distribution plain sampling gives.
+//!
+//! With adaptive drafting (`MtpOptions::adaptive`) the number of drafts is
+//! chosen step by step, and may be 0: the decoder then decodes plainly
+//! (one main-model pass, no draft head) and probes with a draft now and then.
 
 use crate::backend::Tensor;
 use crate::error::{Error, Result};
@@ -23,16 +27,46 @@ use std::time::Instant;
 
 #[derive(Debug, Default, Clone)]
 pub struct SpecStats {
-    /// Verify steps run.
+    /// Verify (drafting) steps run.
     pub steps: usize,
+    /// Adaptive drafting: plain steps (0 drafts) run, and draft head
+    /// catch-ups after a plain stretch.
+    pub plain_steps: usize,
+    pub resumes: usize,
     /// Draft tokens proposed and accepted.
     pub drafted: usize,
     pub accepted: usize,
-    /// Seconds in the draft head and in verify steps (rollback included).
+    /// Seconds in the draft head and in verify steps (rollback included;
+    /// plain steps count as verify time).
     pub draft_s: f64,
     pub verify_s: f64,
     /// Seconds to the first token (prompt read + MTP over the prompt).
     pub first_s: f64,
+    /// Per draft position j (0 = first draft): steps that checked draft j
+    /// (every draft before it was kept), and steps that kept it.
+    pub checked_at: [usize; MAX_DRAFTS],
+    pub kept_at: [usize; MAX_DRAFTS],
+}
+
+impl SpecStats {
+    /// Count one verify step that offered `k` drafts and kept `a`.
+    fn record(&mut self, k: usize, a: usize) {
+        self.steps += 1;
+        self.drafted += k;
+        self.accepted += a;
+        for c in &mut self.checked_at[..checked(k, a)] {
+            *c += 1;
+        }
+        for c in &mut self.kept_at[..a.min(MAX_DRAFTS)] {
+            *c += 1;
+        }
+    }
+}
+
+/// Draft positions a step with `k` drafts that kept `a` checked: every
+/// draft up to and including the first rejected one.
+fn checked(k: usize, a: usize) -> usize {
+    k.min(a + 1).min(MAX_DRAFTS)
 }
 
 /// How many draft tokens to propose.
@@ -40,8 +74,12 @@ pub struct SpecStats {
 pub struct MtpOptions {
     /// 1..=7
     pub max_drafts: usize,
-    /// Start at one draft; after a step that kept every draft try one more
-    /// (up to `max_drafts`), after one that kept none go back one.
+    /// Choose the number of drafts (0 to `max_drafts`) step by step from
+    /// how often each draft position has been kept so far and what a step
+    /// of each size costs on this backend (`step_costs`); at 0 the decoder
+    /// decodes plainly and tries a one-draft step now and then
+    /// (`MtpDecoder::adapt`). Decisions use only past tokens, so greedy
+    /// output and the sampled distribution are unchanged.
     pub adaptive: bool,
     /// Draw and check the drafts with the request's sampler
     /// (`MtpDecoder::step_sampled`) instead of comparing argmaxes.
@@ -91,16 +129,57 @@ pub const MAX_DRAFTS: usize = 7;
 /// - CUDA (Sparky): 1 greedy draft (+36% writing speed, cuda-speed night);
 ///   sampled drafting off until measured to pay.
 /// - ROCm and Vulkan (Halo): 1 draft for both (+20-30%, halo-speed).
-/// - Metal (Studio): off for both: checking 2 rows costs about 1.8x one
-///   row there, so chat replies lose; 1 pays only for code.
+/// - Metal (Studio): adaptive up to 3 for both (`default_adaptive`): a
+///   fixed draft loses on chat there (checking 2 rows costs ~1.56x one row),
+///   adaptive drafting falls back to plain decoding on chat (within 2%)
+///   and drafts on code (+19-23%; studio-speed-4).
 /// - CPU: off (a reference backend, not batch-invariant).
 pub fn default_drafts(backend: &str) -> (usize, usize) {
     match backend {
         "cuda" => (1, 0),
         "rocm" | "vulkan" => (1, 1),
+        "metal" => (3, 3),
         _ => (0, 0),
     }
 }
+
+/// Adaptive drafting per backend unless SQUATCHSERVE_MTP says otherwise.
+/// - Metal: on (up to 3 drafts): drafting pays for code, and with
+///   adaptive drafting chat falls back to plain decoding.
+pub fn default_adaptive(backend: &str) -> bool {
+    backend == "metal"
+}
+
+/// Wall time of a step with k drafts (index k) relative to a plain decoding
+/// step, per backend and for greedy or sampled requests: what adaptive
+/// drafting weighs the expected tokens against. Metal: measured on the
+/// Studio (M5 Max, Qwen4-35B-A3B 4-bit; bench mtpprof and gen); others: a
+/// rough guess until measured.
+pub fn step_costs(backend: &str, sampled: bool) -> [f32; MAX_DRAFTS + 1] {
+    match (backend, sampled) {
+        // 1-3 drafts: bench mtpprof against plain (1.52, 1.90, 2.20), a
+        // little more on short chat replies (1.56 greedy, 1.57 sampled in
+        // bench gen); sampled steps also copy every row's logits to the host
+        ("metal", false) => [1.0, 1.54, 1.93, 2.23, 2.55, 2.85, 3.15, 3.45],
+        ("metal", true) => [1.0, 1.56, 1.96, 2.27, 2.6, 2.9, 3.2, 3.5],
+        _ => [1.0, 1.35, 1.65, 1.95, 2.25, 2.55, 2.85, 3.15],
+    }
+}
+
+/// Adaptive drafting: plain steps between one-draft probes start at this
+/// many and double (to `PROBE_GAP_MAX`) while probes keep choosing plain.
+const PROBE_GAP_MIN: usize = 16;
+const PROBE_GAP_MAX: usize = 64;
+/// How fast the kept-draft estimates follow new steps: an average over
+/// the steps seen (the starting guess counting as one) until it has this
+/// weight, then an exponential average.
+const KEEP_RATE: f32 = 0.2;
+/// Adaptive drafting: the draft head catches up only on the last this many
+/// rows of the prompt and of each plain stretch. Its own attention over
+/// older positions adds little (Studio, Qwen4-35B-A3B: first drafts kept
+/// 92-94% on code either way; 44 of 51 vs 45 of 50 at 3,500 tokens), and a
+/// full catch-up costs ~0.15 ms a row, more than a plain stretch saves.
+const CATCH_UP_TAIL: usize = 4;
 
 /// Drafting changes nothing only for plain greedy decoding: no temperature,
 /// no penalties (they depend on the tokens so far, which a draft batch
@@ -117,10 +196,11 @@ pub fn sampled_drafting_ok(p: &SamplingParams) -> bool {
     p.temperature == 0.0 || (p.top_k > 0 && p.top_k < 1024)
 }
 
-/// SQUATCHSERVE_MTP_SAMPLED if set and valid (0-7 drafts for sampled requests).
-pub fn sampled_drafts_from_env() -> Option<usize> {
-    let v = std::env::var("SQUATCHSERVE_MTP_SAMPLED").ok()?;
-    v.trim().parse::<usize>().ok().filter(|&n| n <= MAX_DRAFTS)
+/// SQUATCHSERVE_MTP_SAMPLED if set and valid: drafts per step for sampled
+/// requests, read like SQUATCHSERVE_MTP ("0"/"off", "N", "aN"):
+/// (drafts, adaptive).
+pub fn sampled_drafts_from_env() -> Option<(usize, bool)> {
+    MtpOptions::from_env_var("SQUATCHSERVE_MTP_SAMPLED").map(|o| o.map_or((0, false), |o| (o.max_drafts, o.adaptive)))
 }
 
 fn rows(model: &Model, t: &Tensor, from: usize, n: usize) -> Result<Tensor> {
@@ -133,9 +213,9 @@ fn rows(model: &Model, t: &Tensor, from: usize, n: usize) -> Result<Tensor> {
     Ok(r)
 }
 
-/// Step-by-step drafted greedy decoding of one sequence: `read` the prompt
-/// (in pieces if wanted), `start` with the first token, then each `step`
-/// returns the next tokens (one or more).
+/// Step-by-step drafted decoding of one sequence: `read` the prompt (in
+/// pieces if wanted), `start` with the first token, then each `step` (greedy)
+/// or `step_sampled` returns the next tokens (one or more).
 pub struct MtpDecoder<'a> {
     model: &'a Model,
     st: SeqState,
@@ -157,7 +237,24 @@ pub struct MtpDecoder<'a> {
     q1: Vec<f32>,
     mh_last: Option<Tensor>,
     pub stats: SpecStats,
+    /// Adaptive drafting: estimated chance that draft j is kept when the
+    /// ones before it were, and each step size's relative cost.
+    keep: [f32; MAX_DRAFTS],
+    seen: [usize; MAX_DRAFTS],
+    costs: [f32; MAX_DRAFTS + 1],
+    /// Plain stretch (k = 0): the main model's streams for the tokens
+    /// decoded plainly (rows from position `plain_p0`) and the token after
+    /// each; the draft head catches up on them before the next draft.
+    plain_hs: Option<Tensor>,
+    plain_ids: Vec<u32>,
+    plain_p0: usize,
+    /// Plain steps left before the next one-draft probe, and the next gap.
+    plain_left: usize,
+    probe_gap: usize,
 }
+
+/// Most plain steps between draft head catch-ups (the stretch buffer's rows).
+const PLAIN_CAP: usize = PROBE_GAP_MAX;
 
 impl<'a> MtpDecoder<'a> {
     pub fn new(model: &'a Model, capacity: usize, opts: &MtpOptions) -> Result<Self> {
@@ -165,7 +262,11 @@ impl<'a> MtpDecoder<'a> {
             return Err(Error::invalid("this model was loaded without its MTP head"));
         }
         let opts = MtpOptions { max_drafts: opts.max_drafts.clamp(1, MAX_DRAFTS), ..opts.clone() };
-        let k = if opts.adaptive { 1 } else { opts.max_drafts };
+        let costs = step_costs(model.backend.name(), opts.sampled);
+        // before any step: a first draft kept about 3 times in 4, later ones about half the time
+        let mut keep = [0.5f32; MAX_DRAFTS];
+        keep[0] = 0.75;
+        let k = if opts.adaptive { best_drafts(&keep, &costs, opts.max_drafts).max(1) } else { opts.max_drafts };
         Ok(MtpDecoder {
             model,
             st: model.new_state(capacity)?,
@@ -181,6 +282,14 @@ impl<'a> MtpDecoder<'a> {
             q1: Vec::new(),
             mh_last: None,
             stats: SpecStats::default(),
+            keep,
+            seen: [0; MAX_DRAFTS],
+            costs,
+            plain_hs: None,
+            plain_ids: Vec::new(),
+            plain_p0: 0,
+            plain_left: 0,
+            probe_gap: PROBE_GAP_MIN,
         })
     }
 
@@ -197,10 +306,22 @@ impl<'a> MtpDecoder<'a> {
 
     /// MTP rows for the last piece read, now that the token after it is
     /// known (`last`: the prompt is complete, the next draft comes from them).
+    /// Adaptive drafting skips earlier pieces and runs only the last piece's
+    /// last `CATCH_UP_TAIL` rows (fewer if that piece is shorter).
     fn flush_pending(&mut self, next: u32, last: bool) -> Result<()> {
         if let Some((p0, hs)) = self.pending.take() {
             let mut ids: Vec<u32> = self.prompt[p0 + 1..].to_vec();
             ids.push(next);
+            let tail = if self.opts.adaptive { CATCH_UP_TAIL } else { 0 };
+            if !last && tail > 0 {
+                return Ok(());
+            }
+            let (p0, hs, ids) = if tail > 0 && ids.len() > tail {
+                let n = ids.len();
+                (p0 + n - tail, rows(self.model, &hs, n - tail, tail)?, ids[n - tail..].to_vec())
+            } else {
+                (p0, hs, ids)
+            };
             // only the last chunk's last row needs the head's prediction
             let mh = if !last {
                 self.model.mtp_catch_up(&mut self.ms, &hs, &ids, p0)?
@@ -250,12 +371,17 @@ impl<'a> MtpDecoder<'a> {
         self.st
     }
 
-    /// One draft + verify step: the next tokens (at least one). A sampled
+    /// One draft + verify step, or a plain step when adaptive drafting chose
+    /// 0 drafts: the next tokens (at least one). A sampled
     /// decoder needs the request's sampler: use `step_sampled`.
     pub fn step(&mut self) -> Result<Vec<u32>> {
         if self.opts.sampled {
             return Err(Error::invalid("a sampled MTP decoder steps with its sampler (step_sampled)"));
         }
+        if self.k == 0 {
+            return self.step_plain(None);
+        }
+        self.resume()?;
         let (model, k) = (self.model, self.k);
         let mut mh_last = self.mh_last.take().ok_or_else(|| Error::invalid("MtpDecoder::step before start"))?;
         let t = Instant::now();
@@ -276,9 +402,7 @@ impl<'a> MtpDecoder<'a> {
         }
         model.rollback(&mut self.st, &self.ck, a + 1)?;
         self.stats.verify_s += t.elapsed().as_secs_f64();
-        self.stats.steps += 1;
-        self.stats.drafted += k;
-        self.stats.accepted += a;
+        self.stats.record(k, a);
         let mut out: Vec<u32> = d[..a].to_vec();
         out.push(g[a]);
         // the draft head catches up on the kept positions
@@ -294,14 +418,97 @@ impl<'a> MtpDecoder<'a> {
         Ok(out)
     }
 
+    /// Adaptive drafting after a step with `k` drafts that kept `a`:
+    /// update the kept-draft estimates of the positions checked, then take
+    /// the step size with the most expected tokens per unit of cost. At 0,
+    /// decode plainly for `probe_gap` tokens, then probe with one draft.
     fn adapt(&mut self, k: usize, a: usize) {
-        if self.opts.adaptive {
-            if a == k {
-                self.k = (k + 1).min(self.opts.max_drafts);
-            } else if a == 0 {
-                self.k = k.saturating_sub(1).max(1);
-            }
+        if !self.opts.adaptive {
+            return;
         }
+        for j in 0..checked(k, a) {
+            let kept = if a > j { 1.0 } else { 0.0 };
+            self.seen[j] += 1;
+            let rate = (1.0 / (self.seen[j] + 1) as f32).max(KEEP_RATE);
+            self.keep[j] += rate * (kept - self.keep[j]);
+        }
+        let best = best_drafts(&self.keep, &self.costs, self.opts.max_drafts);
+        if best == 0 {
+            self.k = 0;
+            self.plain_left = self.probe_gap;
+            self.probe_gap = (self.probe_gap * 2).min(PROBE_GAP_MAX);
+        } else {
+            self.k = best;
+            self.probe_gap = PROBE_GAP_MIN;
+        }
+    }
+
+    /// A plain step (adaptive drafting at 0 drafts): the main model alone
+    /// on the last token, the next token by argmax or by the request's
+    /// sampler exactly as plain sampling draws it. The streams wait for the
+    /// draft head (`resume`).
+    fn step_plain(&mut self, sampler: Option<&mut Sampler>) -> Result<Vec<u32>> {
+        let model = self.model;
+        let be = model.backend.as_ref();
+        let t = Instant::now();
+        let (mut logits, hs) = model.forward_hidden(&mut self.st, &[self.x], None)?;
+        let next = match sampler {
+            None => argmax(&logits),
+            Some(s) => s.sample(&mut logits),
+        };
+        if self.plain_ids.is_empty() {
+            self.plain_p0 = self.m;
+        }
+        let buf = match &self.plain_hs {
+            Some(b) => b.clone(),
+            None => {
+                let b = be.empty(hs.dtype, &[PLAIN_CAP, hs.cols()])?;
+                self.plain_hs = Some(b.clone());
+                b
+            }
+        };
+        be.copy_rows(&buf, self.plain_ids.len(), &hs, 0, 1)?;
+        self.plain_ids.push(next);
+        self.stats.plain_steps += 1;
+        self.stats.verify_s += t.elapsed().as_secs_f64();
+        self.m += 1;
+        self.x = next;
+        self.plain_left = self.plain_left.saturating_sub(1);
+        if self.plain_left == 0 || self.plain_ids.len() == PLAIN_CAP {
+            // probe: one draft next step
+            self.k = 1;
+        }
+        Ok(vec![next])
+    }
+
+    /// After a plain stretch: the draft head catches up on its tokens in
+    /// one pass and predicts the next draft.
+    fn resume(&mut self) -> Result<()> {
+        if self.plain_ids.is_empty() {
+            return Ok(());
+        }
+        let (model, n) = (self.model, self.plain_ids.len());
+        let buf = self.plain_hs.clone().ok_or_else(|| Error::backend("MTP: plain stretch without its streams"))?;
+        let t = Instant::now();
+        let skip = n.saturating_sub(CATCH_UP_TAIL);
+        let hs = rows(model, &buf, skip, n - skip)?;
+        let tids = self.plain_ids[skip..].to_vec();
+        let p0 = self.plain_p0 + skip;
+        let n = n - skip;
+        let mh = if self.opts.sampled {
+            let (lg, mh) = model.mtp_step_logits(&mut self.ms, &hs, &tids, p0)?;
+            self.q1 = lg;
+            mh
+        } else {
+            let (d1, mh) = model.mtp_step_last(&mut self.ms, &hs, &tids, p0)?;
+            self.d1 = d1;
+            mh
+        };
+        self.mh_last = Some(rows(model, &mh, n - 1, 1)?);
+        self.plain_ids.clear();
+        self.stats.resumes += 1;
+        self.stats.draft_s += t.elapsed().as_secs_f64();
+        Ok(())
     }
 
     /// `step` for a sampled request. `sampler` has observed every token
@@ -316,6 +523,10 @@ impl<'a> MtpDecoder<'a> {
         if !self.opts.sampled {
             return Err(Error::invalid("step_sampled on a greedy MTP decoder"));
         }
+        if self.k == 0 {
+            return self.step_plain(Some(sampler));
+        }
+        self.resume()?;
         let (model, k) = (self.model, self.k);
         let mut mh_last = self.mh_last.take().ok_or_else(|| Error::invalid("MtpDecoder::step_sampled before start"))?;
         if self.q1.is_empty() {
@@ -371,9 +582,7 @@ impl<'a> MtpDecoder<'a> {
         let (a, new) = res.ok_or_else(|| Error::backend("MTP check: no result"))?;
         model.rollback(&mut self.st, &self.ck, a + 1)?;
         self.stats.verify_s += t.elapsed().as_secs_f64();
-        self.stats.steps += 1;
-        self.stats.drafted += k;
-        self.stats.accepted += a;
+        self.stats.record(k, a);
         let mut out: Vec<u32> = d[..a].to_vec();
         out.push(new);
         // the draft head catches up on the kept positions
@@ -388,6 +597,22 @@ impl<'a> MtpDecoder<'a> {
         self.adapt(k, a);
         Ok(out)
     }
+}
+
+/// The number of drafts (0..=max) with the most expected tokens per unit
+/// of step cost: k drafts give 1 + keep[0] + keep[0]·keep[1] + ... tokens.
+fn best_drafts(keep: &[f32; MAX_DRAFTS], costs: &[f32; MAX_DRAFTS + 1], max: usize) -> usize {
+    let (mut best, mut best_rate) = (0, 1.0 / costs[0]);
+    let (mut expect, mut reach) = (1.0f32, 1.0f32);
+    for k in 1..=max.min(MAX_DRAFTS) {
+        reach *= keep[k - 1];
+        expect += reach;
+        let rate = expect / costs[k];
+        if rate > best_rate {
+            (best, best_rate) = (k, rate);
+        }
+    }
+    best
 }
 
 /// Plain greedy decoding: `max_new` tokens after `prompt` (stops early
@@ -438,4 +663,33 @@ pub fn greedy_mtp_with(model: &Model, prompt: &[u32], max_new: usize, opts: &Mtp
         }
     }
     Ok((out, dec.stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn best_drafts_weighs_kept_drafts_against_step_cost() {
+        let costs = step_costs("metal", false);
+        let mut keep = [0.5f32; MAX_DRAFTS];
+        // chat-like: half the first drafts kept, below a step's cost: plain
+        keep[0] = 0.5;
+        assert_eq!(best_drafts(&keep, &costs, 3), 0);
+        // code-like: first drafts nearly always kept, later ones half: one draft
+        keep[0] = 0.93;
+        assert_eq!(best_drafts(&keep, &costs, 3), 1);
+        // every draft nearly always kept: as many as allowed
+        keep = [0.99; MAX_DRAFTS];
+        assert_eq!(best_drafts(&keep, &costs, 3), 3);
+        assert_eq!(best_drafts(&keep, &costs, 1), 1);
+    }
+
+    #[test]
+    fn checked_positions_stop_at_the_first_rejected_draft() {
+        assert_eq!(checked(3, 0), 1);
+        assert_eq!(checked(3, 1), 2);
+        assert_eq!(checked(3, 3), 3);
+        assert_eq!(checked(9, 9), MAX_DRAFTS);
+    }
 }
