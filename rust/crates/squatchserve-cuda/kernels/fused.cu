@@ -524,6 +524,69 @@ __global__ void idx_select(uint32_t* keys, const uint32_t* off, const float* sco
     for (uint32_t k = cg * gs + tid; k <= p; k += 256) keys[base + (size_t)budget * gs + (k - cg * gs)] = k;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// attn_split for head size 256 (8 values per lane) with its arrays at fixed
+// size, so they stay in registers: built from the sm_121a PTX, the general
+// version below keeps qv/acc in local memory (indexed by the runtime `per`)
+// and ran 4.5x slower than the JIT-compiled compute_80 code (2026-12-06).
+// The same operations in the same order as the per == 8 branch below, so the
+// same bits. Only in GB10's native code; the 3090 and portable code are as before.
+__device__ __forceinline__ void attn_split_hd256(float* part, const bf16* q, const bf16* kc, const bf16* vc, const uint32_t* keys, uint32_t base,
+                                                 uint32_t a, uint32_t b, int i, int h, int kh, int heads, int hd, size_t qcols, size_t kcols,
+                                                 float scale, int splits, int s, int lane) {
+    float qv[8], acc[8];
+#pragma unroll
+    for (int e = 0; e < 8; e++) { qv[e] = b2f(q[i * qcols + (size_t)h * hd + lane * 8 + e]); acc[e] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    for (uint32_t kk = a; kk < b; kk += 8) {
+        int cnt = min(8u, b - kk);
+        float d[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            d[u] = -INFINITY;
+            if (u < cnt) {
+                size_t p = keys ? keys[base + kk + u] : kk + u;
+                float kf[8];
+                unpack8(*(const uint4*)(kc + p * kcols + (size_t)kh * hd + lane * 8), kf);
+                float x = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; e++) x = fmaf(qv[e], kf[e], x);
+                d[u] = x;
+            }
+        }
+        float mn = m;
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            if (u < cnt) {
+                d[u] = warp_sum(d[u]) * scale;
+                mn = fmaxf(mn, d[u]);
+            }
+        }
+        float corr = expf(m - mn);
+        l *= corr;
+#pragma unroll
+        for (int e = 0; e < 8; e++) acc[e] *= corr;
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            if (u < cnt) {
+                size_t p = keys ? keys[base + kk + u] : kk + u;
+                float vf[8];
+                unpack8(*(const uint4*)(vc + p * kcols + (size_t)kh * hd + lane * 8), vf);
+                float w = expf(d[u] - mn);
+#pragma unroll
+                for (int e = 0; e < 8; e++) acc[e] = fmaf(w, vf[e], acc[e]);
+                l += w;
+            }
+        }
+        m = mn;
+    }
+    float* o = part + (((size_t)i * heads + h) * splits + s) * (hd + 2);
+#pragma unroll
+    for (int e = 0; e < 8; e++) o[lane * 8 + e] = acc[e];
+    if (lane == 0) { o[hd] = m; o[hd + 1] = l; }
+}
+#endif
+
 // Split attention, part 1. grid (kv_heads, splits, n); one warp per query head sharing the
 // kv head (blockDim = 32 * heads/kv_heads). Query i's keys: keys[off[i]..off[i+1]) or, if
 // keys is null, positions 0..pos[i]. Split s takes keys [s*chunk, (s+1)*chunk) of that list;
@@ -539,6 +602,12 @@ __global__ void attn_split(float* part, const bf16* q, const bf16* kc, const bf1
     uint32_t base = keys ? off[i] : 0;
     uint32_t L = keys ? off[i + 1] - off[i] : pos[i] + 1;
     uint32_t a = (uint32_t)s * chunk, b = min(L, a + (uint32_t)chunk);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if (per == 8) {
+        attn_split_hd256(part, q, kc, vc, keys, base, a, b, i, h, kh, heads, hd, qcols, kcols, scale, splits, s, lane);
+        return;
+    }
+#endif
     float qv[MAX_PER], acc[MAX_PER];
     for (int e = 0; e < per; e++) { qv[e] = b2f(q[i * qcols + (size_t)h * hd + lane * per + e]); acc[e] = 0.0f; }
     float m = -INFINITY, l = 0.0f;

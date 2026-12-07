@@ -352,21 +352,25 @@ pub struct KernelInfo {
     /// the PTX architecture the loaded code came from (121 on GB10's native
     /// code, 86 on a 3090's, 80 when the compute_80 PTX was JIT-compiled)
     pub ptx_version: i32,
-    /// the SASS architecture it runs as (always the GPU's own)
+    /// the SASS architecture of the loaded code (the GPU's own, or a lower
+    /// minor version of it whose code it can run, e.g. sm_86 on an RTX 4090)
     pub binary_version: i32,
 }
 
+/// The PTX architecture both images carry (build.rs, SQUATCHSERVE_CUDA_ARCH).
+const PTX_ARCH: &str = env!("SQUATCHSERVE_CUDA_PTX_ARCH");
+
 impl KernelInfo {
-    /// True when the GPU runs code built for its own chip generation (not the
-    /// compute_80 PTX).
+    /// True when the GPU runs native code from the fat binary rather than the
+    /// JIT-compiled PTX.
     pub fn native(&self) -> bool {
-        self.ptx_version == self.device_cc
+        self.image == KernelImage::Native && PTX_ARCH.parse::<i32>().map_or(true, |p| self.ptx_version != p)
     }
 
     pub fn describe(&self) -> String {
         let cc = |v: i32| format!("{}.{}", v / 10, v % 10);
         if self.native() {
-            format!("kernels: native code for compute capability {} (sm_{})", cc(self.device_cc), self.binary_version)
+            format!("kernels: native sm_{} code on compute capability {}", self.binary_version, cc(self.device_cc))
         } else {
             format!(
                 "kernels: compute_{} PTX JIT-compiled for compute capability {} ({} image)",

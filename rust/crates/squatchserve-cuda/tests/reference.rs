@@ -461,6 +461,9 @@ fn native_kernels_match_portable() {
         let native = Arc::new(CudaBackend::with_kernels(0, KernelImage::Native).expect("CUDA GPU"));
         let portable = Arc::new(CudaBackend::with_kernels(0, KernelImage::Portable).expect("CUDA GPU"));
         eprintln!("native image:   {}\nportable image: {}", native.kernels().describe(), portable.kernels().describe());
+        // otherwise both sides run the same PTX and the test proves nothing
+        assert!(native.kernels().native(), "no native code for this GPU in the build: {}", native.kernels().describe());
+        assert!(!portable.kernels().native());
         // control: the portable kernels against themselves (a second backend),
         // to tell ops that differ from run to run from ones the image changes
         let portable2 = Arc::new(CudaBackend::with_kernels(0, KernelImage::Portable).expect("CUDA GPU"));
@@ -476,7 +479,10 @@ fn native_kernels_match_portable() {
         let differ: Vec<String> = results
             .iter()
             .zip(&control)
-            .filter(|(r, c)| !same(r) && !(r.op == c.op && r.off == c.off && r.max_rel == c.max_rel && r.ok == c.ok))
+            // an excused op must match the control's figures exactly, and those
+            // must be finite (a NaN makes max_rel infinite on both and hides the rest);
+            // the logits below cover these ops bit for bit as well
+            .filter(|(r, c)| !same(r) && !(r.op == c.op && r.off == c.off && r.max_rel == c.max_rel && r.ok == c.ok && c.max_rel.is_finite()))
             .map(|(r, _)| r)
             .map(|r| format!("{}: {} of {} differ, max rel {:e} {}", r.op, r.off, r.elements, r.max_rel, r.error.clone().unwrap_or_default()))
             .collect();

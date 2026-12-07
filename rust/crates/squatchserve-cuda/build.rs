@@ -37,10 +37,15 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
     // what this nvcc can build natively ("sm_121a" is listed as sm_121)
+    // a toolkit upgraded in place changes what can be built
+    println!("cargo:rerun-if-changed={nvcc}");
     let listed = Command::new(&nvcc)
         .arg("--list-gpu-code")
         .output()
         .unwrap_or_else(|e| panic!("can't run {nvcc} ({e}); install the CUDA toolkit or set NVCC / CUDA_HOME"));
+    if !listed.status.success() {
+        println!("cargo:warning={nvcc} --list-gpu-code failed; building only the {arch} PTX (every GPU will JIT-compile it)");
+    }
     let listed = String::from_utf8_lossy(&listed.stdout).split_whitespace().map(String::from).collect::<Vec<_>>();
     let mut gencode = Vec::new();
     for t in targets.split(',').map(str::trim).filter(|t| !t.is_empty()) {
@@ -74,7 +79,9 @@ fn main() {
         .status()
         .unwrap_or_else(|e| panic!("can't run {nvcc} ({e})"));
     assert!(status.success(), "nvcc failed to compile kernels/kernels.cu to PTX");
-    println!("cargo:rustc-env=SQUATCHSERVE_CUDA_BUILT={}", gencode.join(" "));
+    // the PTX architecture as a number (compute_80 -> 80), so the backend can
+    // tell JIT-compiled PTX from native code
+    println!("cargo:rustc-env=SQUATCHSERVE_CUDA_PTX_ARCH={}", arch.trim_start_matches("compute_").trim_end_matches(['a', 'f']));
 
     for dir in [format!("{home}/lib64"), format!("{home}/lib"), format!("{home}/lib64/stubs"), "/usr/lib/aarch64-linux-gnu".into(), "/usr/lib/x86_64-linux-gnu".into()] {
         if std::path::Path::new(&dir).exists() {
