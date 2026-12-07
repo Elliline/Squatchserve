@@ -134,3 +134,105 @@ kernel void moe_gemm_aff_nax(device ushort* y [[buffer(0)]], device const ushort
     nax_tile(wl, x, rtok + start, which != 2, start, cnt, int(tg.y) * NX_N, m, k, y, xs, ws, tid);
 }
 
+// Prompt attention on the matrix units (flash-attention style, our own
+// design). Grid (ceil(n/32), heads), 128 threads: 32 queries of one head.
+// Needs head_dim 256 and, for each query, keys that are one run of cache
+// rows kstart[i] .. kstart[i] + klen[i] with the same kstart for all 32
+// queries of a block (a causal prompt: each query takes a prefix of the
+// same run); the host checks this and otherwise uses attention_gqa8.
+// Per 32-key block: S = Q·Kᵀ (bf16 x bf16, float32 sums), scaled and
+// masked; an online softmax per query row in float32; O = O·corr + P·V with
+// P in float32. Result rounded to bf16 once at the end.
+// I: n, heads, kv_heads. F: scale
+#define AQ 32
+#define AK 32
+#define AHD 256
+kernel void attention_nax(device ushort* out [[buffer(0)]], device const ushort* q [[buffer(1)]], device const ushort* kc [[buffer(2)]],
+                          device const ushort* vc [[buffer(3)]], device const uint* kstart [[buffer(4)]], device const uint* klen [[buffer(5)]], IP, FP,
+                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float Ss[AQ * AK];  // scores, then weights P [query][key]
+    threadgroup float Cs[AQ], Ls[AQ];
+    const int n = I[0], heads = I[1], kv_heads = I[2];
+    const float scale = F[0];
+    const int i0 = int(tg.x) * AQ, nq = min(AQ, n - i0), h = int(tg.y), kh = h / (heads / kv_heads);
+    const int qcols = heads * AHD, kcols = kv_heads * AHD;
+    const ulong p0 = kstart[i0];
+    int lmax = 0;
+    for (int j = 0; j < nq; j++) lmax = max(lmax, int(klen[i0 + j]));
+    // this thread's row for the softmax: 4 threads per query row
+    const int sr = int(tid) / 4, sp = int(tid) % 4;
+    const int slen = sr < nq ? int(klen[i0 + sr]) : 0;
+    float m = -INFINITY, l = 0.0f;
+
+    auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat*)(q + (ulong)i0 * qcols + (ulong)h * AHD),
+                                                                        dextents<int32_t, 2>(AHD, nq), array<int32_t, 2>{1, qcols});
+    constexpr auto dS = matmul2d_descriptor(AQ, AK, AHD, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<dS, execution_simdgroups<4>> opS;
+    constexpr auto dO = matmul2d_descriptor(AQ, AHD, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dO, execution_simdgroups<4>> opO;
+    auto tK0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat*)kc, dextents<int32_t, 2>(AHD, AK), array<int32_t, 2>{1, kcols});
+    auto tV0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat*)vc, dextents<int32_t, 2>(AHD, AK), array<int32_t, 2>{1, kcols});
+    auto tP0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(Ss, dextents<int32_t, 2>(AK, AQ), array<int32_t, 2>{1, AK});
+    auto cS = opS.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK0), float>();
+    auto cO = opO.template get_destination_cooperative_tensor<decltype(tP0), decltype(tV0), float>();
+    #pragma unroll
+    for (uint16_t e = 0; e < cO.get_capacity(); ++e)
+        if (cO.is_valid_element(e)) cO[e] = 0.0f;
+
+    for (int kb = 0; kb < lmax; kb += AK) {
+        const int nk = min(AK, lmax - kb);
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat*)(kc + (p0 + kb) * kcols + (ulong)kh * AHD),
+                                                                            dextents<int32_t, 2>(AHD, nk), array<int32_t, 2>{1, kcols});
+        opS.run(tQ, tK, cS);
+        #pragma unroll
+        for (uint16_t e = 0; e < cS.get_capacity(); ++e) {
+            if (!cS.is_valid_element(e)) continue;
+            auto ix = cS.get_multidimensional_index(e);  // (key, query)
+            Ss[int(ix[1]) * AK + int(ix[0])] = cS[e] * scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // online softmax: row sr, keys sp*8 .. sp*8+8 of this block
+        float s[8], bm = -INFINITY;
+        for (int j = 0; j < 8; j++) {
+            const int c = sp * 8 + j;
+            s[j] = (c < nk && kb + c < slen) ? Ss[sr * AK + c] : -INFINITY;
+            bm = max(bm, s[j]);
+        }
+        bm = max(bm, simd_shuffle_xor(bm, 1));
+        bm = max(bm, simd_shuffle_xor(bm, 2));
+        const float mn = max(m, bm);
+        const float corr = mn == -INFINITY ? 1.0f : precise::exp(m - mn);
+        float ps = 0.0f;
+        for (int j = 0; j < 8; j++) {
+            const float p = s[j] == -INFINITY ? 0.0f : precise::exp(s[j] - mn);
+            ps += p;
+            Ss[sr * AK + sp * 8 + j] = p;
+        }
+        ps += simd_shuffle_xor(ps, 1);
+        ps += simd_shuffle_xor(ps, 2);
+        l = l * corr + ps;
+        m = mn;
+        if (sp == 0) Cs[sr] = corr;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint16_t e = 0; e < cO.get_capacity(); ++e) {
+            if (!cO.is_valid_element(e)) continue;
+            auto ix = cO.get_multidimensional_index(e);  // (dim, query)
+            cO[e] *= Cs[int(ix[1])];
+        }
+        auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(Ss, dextents<int32_t, 2>(nk, AQ), array<int32_t, 2>{1, AK});
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>((device bfloat*)(vc + (p0 + kb) * kcols + (ulong)kh * AHD),
+                                                                            dextents<int32_t, 2>(AHD, nk), array<int32_t, 2>{1, kcols});
+        opO.run(tP, tV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sp == 0) Ls[sr] = l;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint16_t e = 0; e < cO.get_capacity(); ++e) {
+        if (!cO.is_valid_element(e)) continue;
+        auto ix = cO.get_multidimensional_index(e);
+        const int d = int(ix[0]), r = int(ix[1]);
+        if (r < nq && d < AHD) out[(ulong)(i0 + r) * qcols + (ulong)h * AHD + d] = f2b(cO[e] / Ls[r]);
+    }
+}

@@ -15,7 +15,7 @@ static SOURCE: &str = include_str!("kernels.metal");
 /// Kernels for the GPU's matrix units (Metal 4 tensor ops), compiled as a
 /// second library after the shared helpers of `kernels.metal`.
 static NAX_SOURCE: &str = include_str!("kernels_nax.metal");
-const NAX_KERNELS: [&str; 2] = ["gemm_affine_nax", "moe_gemm_aff_nax"];
+const NAX_KERNELS: [&str; 3] = ["gemm_affine_nax", "moe_gemm_aff_nax", "attention_nax"];
 /// The matrix-unit library starts with `kernels.metal` up to this line.
 const NAX_PRELUDE_END: &str = "// ---------------------------------------------------------------- GEMM";
 /// MTLLanguageVersion4_0 (the tensor types need it).
@@ -1675,6 +1675,24 @@ impl Backend for MetalBackend {
             self.dispatch(&mut r, "attention_merge", &[B::T(&out), B::M(&part)], &iv, &[], (n * heads, 1), 32, &[])?;
             return Ok(out);
         }
+        // prompts on the matrix units: each query's keys one run of cache
+        // rows, the same start for each block of 32 queries
+        if head_dim == 256 && self.nax.load(Ordering::Relaxed) && !self.attn_simple.load(Ordering::Relaxed) {
+            if let Some((ks, kl)) = key_runs(&keys, &off, 32) {
+                let iv = [i32_of(n, "rows")?, ints[0], ints[1]];
+                self.dispatch(
+                    &mut r,
+                    "attention_nax",
+                    &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&ks)), B::H(bytes_of(&kl))],
+                    &iv,
+                    &[scale],
+                    (n.div_ceil(32), heads),
+                    128,
+                    &[],
+                )?;
+                return Ok(out);
+            }
+        }
         // many queries (prompts): read each key once for the 8 heads that share it
         if head_dim == 256 && heads == 8 * kv_heads && !self.attn_simple.load(Ordering::Relaxed) {
             self.dispatch(
@@ -2072,4 +2090,29 @@ mod tests {
         assert_eq!(w["moe_route"], 0b11, "moe_route writes experts and weights");
         assert_eq!(w["binary"], 1);
     }
+}
+
+/// For the matrix-unit prompt attention: each query's key list as (first
+/// cache row, count) when it is one run of consecutive rows and every block
+/// of `block` queries starts at the same row; else None.
+fn key_runs(keys: &[u32], off: &[u32], block: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    let n = off.len().saturating_sub(1);
+    let mut ks = Vec::with_capacity(n);
+    let mut kl = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, b) = (off[i] as usize, off[i + 1] as usize);
+        if b <= a {
+            return None;
+        }
+        let run = &keys[a..b];
+        if run.windows(2).any(|w| w[1] != w[0].wrapping_add(1)) {
+            return None;
+        }
+        if i % block != 0 && run[0] != ks[i - i % block] {
+            return None;
+        }
+        ks.push(run[0]);
+        kl.push((b - a) as u32);
+    }
+    Some((ks, kl))
 }

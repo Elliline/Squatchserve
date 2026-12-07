@@ -44,6 +44,52 @@ fn mlx_quantized_ops_match_the_cpu_backend() {
 /// Long key lists take the split (flash-decoding) path; compare with the CPU.
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn prompt_attention_on_the_matrix_units() {
+    // a causal prompt after a cached prefix (each query's keys one run of
+    // cache rows): the matrix-unit kernel where the GPU has them, compared
+    // with the CPU backend, and the older prompt kernel the same way
+    use squatchserve_core::backend::*;
+    use std::sync::atomic::Ordering;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let (h, hkv, hd, cap) = (16usize, 2usize, 256usize, 700usize);
+    let mut seed = 11u64;
+    let mut rnd = |n: usize| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                squatchserve_core::numerics::f32_to_bf16_bits(((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 4.0)
+            })
+            .collect()
+    };
+    let (k, v) = (rnd(cap * hkv * hd), rnd(cap * hkv * hd));
+    // 70 queries: blocks of 32 with a short last one; key counts not multiples of 32
+    let nq = 70usize;
+    let q = rnd(nq * h * hd);
+    let queries: Vec<AttnQuery> = (0..nq).map(|j| AttnQuery { pos: 590 + j, keys: KeySelection::Causal }).collect();
+    let run = |be: &dyn Backend| -> Vec<f32> {
+        let kt = be.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
+        let vt = be.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
+        let qt = be.upload(HostData::Bf16(&q), &[nq, h * hd]).unwrap();
+        let o = be.attention(&qt, &kt, &vt, &queries, h, hkv, hd, 4, 0.0625).unwrap();
+        be.to_host_f32(&o).unwrap()
+    };
+    let b = run(&cpu);
+    let had = gpu.nax.load(Ordering::Relaxed);
+    for nax in [true, false] {
+        gpu.nax.store(nax && had, Ordering::Relaxed);
+        let a = run(&gpu);
+        let off = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > (x.abs().max(y.abs()) * (1.0 / 128.0)).max(1e-3)).count();
+        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        println!("prompt attention (matrix units {}): {off} of {} values off by more than a bf16 step (largest difference {worst})", nax && had, a.len());
+        assert!(a.iter().all(|x| x.is_finite()));
+        assert!(off * 200 <= a.len(), "{off} of {} values differ", a.len());
+    }
+    gpu.nax.store(had, Ordering::Relaxed);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
 fn long_attention_matches_the_cpu_backend() {
     use squatchserve_core::backend::*;
     let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
