@@ -540,7 +540,8 @@ __global__ void idx_select(uint32_t* keys, const uint32_t* off, const float* sco
 // version below keeps qv/acc in local memory (indexed by the runtime `per`)
 // and ran 4.5x slower than the JIT-compiled compute_80 code (2026-12-06).
 // The same operations in the same order as the per == 8 branch below, so the
-// same bits. Only in GB10's native code; the 3090 and portable code are as before.
+// same bits. Only in code for compute capability 12.0 and up (GB10's sm_121a
+// here); the 3090 and portable code are as before. (Keep the two copies in step.)
 __device__ __forceinline__ void attn_split_hd256(float* part, const bf16* q, const bf16* kc, const bf16* vc, const uint32_t* keys, uint32_t base,
                                                  uint32_t a, uint32_t b, int i, int h, int kh, int heads, int hd, size_t qcols, size_t kcols,
                                                  float scale, int splits, int s, int lane) {

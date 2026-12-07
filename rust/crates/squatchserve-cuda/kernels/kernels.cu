@@ -17,9 +17,9 @@ __device__ __forceinline__ float rb(float x) { return __bfloat162float(__float2b
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-// Blackwell's own FP8 conversion (GB10): built only into the native GB10
-// image, like SS_NATIVE_FP4 below; the RTX 3090 image and the portable PTX
-// keep the bit-twiddling version. Every E4M3 value is an FP16 value, so this
+// Blackwell's own FP8 conversion: built into code for compute capability
+// 12.0 and up (in this build, GB10's sm_121a); the RTX 3090 image and the
+// portable compute_80 PTX keep the bit-twiddling version. Every E4M3 value is an FP16 value, so this
 // is exact too and gives the same bits.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define SS_NATIVE_FP8 1
@@ -45,8 +45,8 @@ __device__ __forceinline__ float fp8_e4m3(uint8_t b) {
 #endif
 }
 
-// Blackwell's own FP4 conversion (GB10). This code is built only into the
-// native GB10 image (sm_121a); the RTX 3090 image (sm_86) and the portable
+// Blackwell's own FP4 conversion. Built only into arch-specific sm_120a/sm_121a
+// code (in this build, GB10's sm_121a); the RTX 3090 image (sm_86) and the portable
 // compute_80 PTX keep the bit-twiddling e2m1f in fused.cu. Every E2M1 value is
 // an FP16 value, so the conversion is exact and the kernels give the same
 // bits either way (checked by the native_kernels_match_portable test).

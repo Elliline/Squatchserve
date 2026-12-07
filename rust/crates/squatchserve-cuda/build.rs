@@ -34,6 +34,11 @@ fn main() {
     let targets = std::env::var("SQUATCHSERVE_CUDA_TARGETS").unwrap_or_else(|_| "sm_86,sm_121a".into());
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     assert!(ok(&arch) && arch.starts_with("compute_"), "SQUATCHSERVE_CUDA_ARCH {arch:?} doesn't look like a PTX target (e.g. compute_80)");
+    // the portable image must stay free of the Blackwell paths (they are
+    // guarded by __CUDA_ARCH__ >= 1200), or native_kernels_match_portable
+    // would compare that code with itself
+    let ptx_num: u32 = arch.trim_start_matches("compute_").trim_end_matches(['a', 'f']).parse().unwrap_or(0);
+    assert!((75..120).contains(&ptx_num), "SQUATCHSERVE_CUDA_ARCH {arch:?}: use a PTX target below compute_120 (default compute_80); GB10 gets its own native code");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
     // what this nvcc can build natively ("sm_121a" is listed as sm_121)
