@@ -6,6 +6,7 @@
 // sums are float32. Simple, readable kernels first; speed comes later.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <stdint.h>
 
 typedef __nv_bfloat16 bf16;
@@ -25,6 +26,21 @@ __device__ __forceinline__ float fp8_e4m3(uint8_t b) {
     else mag = __int_as_float(((exp + 120) << 23) | (man << 20));
     return sign ? -mag : mag;
 }
+
+// Blackwell's own FP4 conversion (GB10). This code is built only into the
+// native GB10 image (sm_121a); the RTX 3090 image (sm_86) and the portable
+// compute_80 PTX keep the bit-twiddling e2m1f in fused.cu. Every E2M1 value is
+// an FP16 value, so the conversion is exact and the kernels give the same
+// bits either way (checked by the native_kernels_match_portable test).
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#define SS_NATIVE_FP4 1
+// two E2M1 values (one byte, low nibble first) -> two floats (low nibble in .x)
+__device__ __forceinline__ float2 e2m1x2_f2(uint32_t byte) {
+    uint32_t h;
+    asm("{\n\t.reg .b8 t;\n\tcvt.u8.u32 t, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, t;\n\t}" : "=r"(h) : "r"(byte));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+#endif
 
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
