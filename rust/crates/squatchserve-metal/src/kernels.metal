@@ -936,6 +936,48 @@ kernel void moe_route(device uint* oe [[buffer(0)]], device float* ow [[buffer(1
 
 // ---------------------------------------------------------------- copies
 
+// Index of the largest value in each bf16 row, exactly as the host's
+// sampling::argmax picks it: the first index holding the strict maximum,
+// NaN never chosen, and 0 when nothing is above -inf. One threadgroup per
+// row; each thread scans indices tid, tid + T, ... (its first maximum), then
+// the larger value wins and ties go to the lower index.
+// I: cols. Grid (rows, 1), 1024 threads.
+inline void am_pick(thread float& v, thread uint& i, float v2, uint i2) {
+    if (v2 > v || (v2 == v && i2 < i)) {
+        v = v2;
+        i = i2;
+    }
+}
+kernel void argmax_rows(device uint* out [[buffer(0)]], device const ushort* x [[buffer(1)]], IP,
+                        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tv[32];
+    threadgroup uint ti[32];
+    const uint c = uint(I[0]);
+    device const ushort* xr = x + (ulong)row * c;
+    float bv = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    for (uint j = tid; j < c; j += nt) {
+        float v = b2f(xr[j]);
+        if (v > bv) {  // NaN never compares greater; -inf never beats -inf
+            bv = v;
+            bi = j;
+        }
+    }
+    for (uint o = 16; o > 0; o >>= 1) am_pick(bv, bi, simd_shuffle_down(bv, o), simd_shuffle_down(bi, o));
+    if (lane == 0) {
+        tv[sg] = bv;
+        ti[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    const uint nsg = (nt + 31) / 32;
+    bv = lane < nsg ? tv[lane] : -INFINITY;
+    bi = lane < nsg ? ti[lane] : 0xFFFFFFFFu;
+    for (uint o = 16; o > 0; o >>= 1) am_pick(bv, bi, simd_shuffle_down(bv, o), simd_shuffle_down(bi, o));
+    if (lane == 0) out[row] = bi == 0xFFFFFFFFu ? 0u : bi;
+}
+
 kernel void fill_zero(device uint* out [[buffer(0)]], IP, uint gid [[thread_position_in_grid]]) {
     if (gid < uint(I[0])) out[gid] = 0;
 }

@@ -248,3 +248,48 @@ fn concurrent_dispatch_matches_serial() {
     assert_eq!(ids_c, ids_s, "tokens differ between overlapping and serial dispatch");
     assert!(last_c == last_s, "logits differ between overlapping and serial dispatch");
 }
+
+/// The GPU argmax picks exactly what the host's `sampling::argmax` picks:
+/// the first index of the strict maximum, NaN never, 0 when nothing is
+/// above -inf. Rows of several widths (not multiples of the thread count),
+/// with ties, NaNs, infinities and maxima at either end.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn argmax_rows_matches_the_host() {
+    use squatchserve_core::backend::{Backend, HostData};
+    use squatchserve_core::numerics::f32_to_bf16_bits;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let mut seed = 7u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for &cols in &[1usize, 3, 31, 1000, 1025, 4097, 248_320] {
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        // random values from a small set (many ties)
+        rows.push((0..cols).map(|_| (next() % 7) as f32 - 3.0).collect());
+        // the maximum at the last index only
+        let mut v: Vec<f32> = (0..cols).map(|_| -1.0).collect();
+        v[cols - 1] = 2.0;
+        rows.push(v);
+        // NaNs everywhere but a few values; a NaN where the maximum would be
+        let mut v: Vec<f32> = (0..cols).map(|i| if i % 3 == 0 { f32::NAN } else { (next() % 5) as f32 }).collect();
+        v[0] = f32::NAN;
+        rows.push(v);
+        // all NaN; all -inf; -inf with one +inf
+        rows.push(vec![f32::NAN; cols]);
+        rows.push(vec![f32::NEG_INFINITY; cols]);
+        let mut v = vec![f32::NEG_INFINITY; cols];
+        v[cols / 2] = f32::INFINITY;
+        rows.push(v);
+        let n = rows.len();
+        let flat: Vec<u16> = rows.iter().flatten().map(|&x| f32_to_bf16_bits(x)).collect();
+        let x = gpu.upload(HostData::Bf16(&flat), &[n, cols]).unwrap();
+        let got = gpu.argmax_rows(&x).unwrap();
+        for (r, row) in rows.iter().enumerate() {
+            // the host compares the bf16 values (as the logits are bf16)
+            let back: Vec<f32> = row.iter().map(|&x| squatchserve_core::numerics::bf16_to_f32(f32_to_bf16_bits(x))).collect();
+            assert_eq!(got[r], squatchserve_core::sampling::argmax(&back), "cols {cols}, row {r}");
+        }
+    }
+}

@@ -18,8 +18,9 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 20] = [
+const EXTRA_KERNELS: [&str; 21] = [
     "ple_gate",
+    "argmax_rows",
     "attention_part",
     "attention_merge",
     "moe_route",
@@ -1908,6 +1909,22 @@ impl Backend for MetalBackend {
             Some(out) => Ok(out),
             None => moe_routed_host(self, x, logits, experts, top_k, normalize),
         }
+    }
+
+    /// The argmax on the GPU: only the row indices come back to the host,
+    /// not the whole logits (a drafting step needs two of these).
+    fn argmax_rows(&self, x: &Tensor) -> Result<Vec<u32>> {
+        let (n, c) = shape2(x);
+        if x.dtype != DType::BF16 || n == 0 || c == 0 {
+            let v = self.to_host_f32(x)?;
+            return Ok((0..n).map(|r| squatchserve_core::sampling::argmax(&v[r * c..(r + 1) * c])).collect());
+        }
+        let out = self.alloc(n * 4, true)?;
+        let mut r = self.lock()?;
+        self.dispatch(&mut r, "argmax_rows", &[B::M(&out), B::T(x)], &[i32_of(c, "cols")?], &[], (n, 1), 1024, &[])?;
+        self.sync(&mut r)?;
+        // SAFETY: the GPU is idle and `out` holds n u32 written by the kernel.
+        Ok(unsafe { std::slice::from_raw_parts(out.ptr() as *const u32, n).to_vec() })
     }
 
     /// Rows up to 4: the matrix-vector kernels give each row exactly what it
