@@ -57,10 +57,12 @@ float rb(float x) { return b2f(f2b(x)); }
 // which flipped the bf16 rounding of rb(silu(g)) for ~1 in 5,000 values;
 // the experts' down projection then amplified each flip (the 4 MoE lines
 // ops_match used to flag).
-// exp(x): Cody-Waite reduction and a degree-7 polynomial (~1 ulp).
+// exp(x): Cody-Waite reduction and a degree-7 polynomial (~1 ulp). Results
+// below 2^-126 come out as 0 (the GPU flushes denormals; the CPU keeps
+// them), which nothing here can tell apart after rounding to bf16.
 float exp_acc(float x) {
     if (x < -104.0) return 0.0;
-    if (x > 89.0) return uintBitsToFloat(0x7f800000u);
+    if (x > 88.72283935546875) return uintBitsToFloat(0x7f800000u); // past ln(FLT_MAX)
     float n = round(x * 1.4426950408889634);
     precise float r = fma(-n, 0.693145751953125, x);
     r = fma(-n, 1.4286068203094172e-06, r);
@@ -74,14 +76,21 @@ float exp_acc(float x) {
     p = fma(p, r, 1.0);
     return ldexp(p, int(n));
 }
-// a / b rounded correctly (one Newton step on the reciprocal's quotient).
-// b = ±0 or ±inf, or an infinite quotient: the plain quotient (the step
-// would compute 0 · inf = NaN; silu(x) for x < -89 divides by inf).
+// a / b like IEEE division: two Newton corrections of the quotient (the
+// GPU's reciprocal is itself ~1 ulp, so one isn't always enough). a = ±0,
+// b = ±0 or ±inf, NaNs, or an infinite quotient: the plain quotient (signs
+// and specials right; the steps would compute 0 · inf = NaN or lose -0).
+// |b| >= 2^125 is scaled by 1/4 first (exact), so the reciprocal stays a
+// normal number instead of flushing to 0 (silu(x) for x near -88).
 float div_rn(float a, float b) {
+    if (a == 0.0 || b == 0.0 || isinf(b) || isnan(a) || isnan(b)) return a / b;
+    if (abs(b) >= uintBitsToFloat(0x7E000000u)) { a *= 0.25; b *= 0.25; }
     precise float y = 1.0 / b;
     precise float q = a * y;
-    if (b == 0.0 || isinf(b) || isinf(q)) return q;
+    if (isinf(q)) return q;
     precise float rr = fma(-q, b, a);
+    q = fma(rr, y, q);
+    rr = fma(-q, b, a);
     return fma(rr, y, q);
 }
 float silu_f(float x) { return div_rn(x, 1.0 + exp_acc(-x)); }

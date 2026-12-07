@@ -157,8 +157,7 @@ fn linear_unary_fused_matches_separate() {
 
 /// Up to `invariant_rows()` rows at once give, bit for bit, what each row
 /// gives alone (the fused ops, both expert kinds, DeltaNet and attention
-/// token by token): what MTP verification relies on. The expert kernels
-/// read an expert once for all the rows routed to it (halo-speed-3).
+/// token by token): what MTP verification relies on.
 #[test]
 #[ignore = "needs the ROCm device"]
 fn small_batches_are_batch_invariant() {
@@ -169,4 +168,20 @@ fn small_batches_are_batch_invariant() {
         eprintln!("{rows} rows:\n{}", squatchserve_core::conformance::report(&results));
         assert!(results.iter().all(|r| r.ok), "{rows} rows at once give different bits than one at a time");
     }
+    // an FP8 linear runs one "route" per row, all on one weight: 8 rows at
+    // once, each row summed exactly as alone
+    use squatchserve_core::backend::{HostData, LinearWeight};
+    let (m, k) = (512usize, 2048usize);
+    let w: Vec<u8> = (0..m * k).map(|i| ((i * 37 + i / 7) % 251) as u8 & 0x7E).collect();
+    let sc: Vec<f32> = (0..(m / 128) * (k / 128)).map(|i| 0.01 + 0.001 * i as f32).collect();
+    let lw = LinearWeight::Fp8Block { w: gpu.upload(HostData::U8(&w), &[m, k]).unwrap(), scale: gpu.upload(HostData::F32(&sc), &[m / 128, k / 128]).unwrap(), block: [128, 128] };
+    let xs: Vec<u16> = (0..8 * k).map(|i| squatchserve_core::numerics::f32_to_bf16_bits(((i * 7919) % 1000) as f32 / 250.0 - 2.0)).collect();
+    let x = gpu.upload(HostData::Bf16(&xs), &[8, k]).unwrap();
+    let all = gpu.to_host_f32(&gpu.linear(&x, &lw).unwrap()).unwrap();
+    for r in 0..8 {
+        let xr = gpu.upload(HostData::Bf16(&xs[r * k..(r + 1) * k]), &[1, k]).unwrap();
+        let one = gpu.to_host_f32(&gpu.linear(&xr, &lw).unwrap()).unwrap();
+        assert!(one.iter().zip(&all[r * m..(r + 1) * m]).all(|(a, b)| a.to_bits() == b.to_bits()), "fp8 linear, 8 rows: row {r} differs from the row alone");
+    }
+    eprintln!("fp8 linear, 8 rows at once: every row bit for bit as alone");
 }

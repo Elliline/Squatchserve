@@ -163,9 +163,12 @@ fn mtp_sampled_drafting_matches_plain_sampling() {
 /// both zeros, except denormal inputs (the GPU flushes float32 denormals
 /// to zero; activations never get that small). Results that are
 /// themselves denormal (silu below about -87) are compared as zero
-/// for the same reason. The random op tests never reach |x| > 89, where e^-x
-/// overflows and a careless correctly-rounded division turns 0 · inf into
-/// NaN (it once did, and the model suite caught it).
+/// for the same reason, and so is silu of the smallest normal inputs
+/// (|x| < 2^-124), whose float32 result x/2 is denormal before the bf16
+/// rounding. Everything else must match exactly: -0, the overflow edge
+/// (|x| > 88.7, where e^-x is inf and a careless division turns 0 · inf
+/// into NaN, as it once did) and silu near -88, where the divisor is so
+/// large that its reciprocal is denormal (div_rn scales it first).
 #[test]
 #[ignore = "needs a Vulkan 1.3 GPU"]
 fn silu_sigmoid_match_the_cpu_everywhere() {
@@ -181,7 +184,9 @@ fn silu_sigmoid_match_the_cpu_everywhere() {
         let bad: Vec<(u16, f32, f32)> = bits.iter().zip(g.iter().zip(&c)).filter(|(_, (a, b))| flush(**a).to_bits() != flush(**b).to_bits()).map(|(&x, (&a, &b))| (x, a, b)).collect();
         eprintln!("{op:?}: {} of {} inputs differ; first: {:?}", bad.len(), bits.len(), bad.iter().take(8).map(|&(x, a, b)| (squatchserve_core::numerics::bf16_to_f32(x), a, b)).collect::<Vec<_>>());
         assert!(bad.iter().all(|&(_, a, b)| !a.is_nan() && !b.is_nan()), "{op:?}: NaN");
-        assert!(bad.len() * 10_000 <= bits.len(), "{op:?}: more than 1 in 10,000 inputs round differently from the CPU");
+        let tiny = |x: u16| squatchserve_core::numerics::bf16_to_f32(x).abs() < 2.0f32.powi(-124);
+        let real: Vec<_> = bad.iter().filter(|&&(x, a, _)| !(op == Unary::Silu && tiny(x) && a == 0.0)).collect();
+        assert!(real.is_empty(), "{op:?}: {} inputs round differently from the CPU: {real:?}", real.len());
     }
 }
 
@@ -243,8 +248,7 @@ fn linear_unary_fused_matches_separate() {
 
 /// Up to `invariant_rows()` rows at once give, bit for bit, what each row
 /// gives alone (the fused ops, both expert kinds, DeltaNet and attention
-/// token by token): what MTP verification relies on. The expert kernels
-/// read an expert once for all the rows routed to it (halo-speed-3).
+/// token by token): what MTP verification relies on.
 #[test]
 #[ignore = "needs a Vulkan 1.3 GPU"]
 fn small_batches_are_batch_invariant() {
@@ -255,4 +259,20 @@ fn small_batches_are_batch_invariant() {
         eprintln!("{rows} rows:\n{}", squatchserve_core::conformance::report(&results));
         assert!(results.iter().all(|r| r.ok), "{rows} rows at once give different bits than one at a time");
     }
+    // an FP8 linear runs one "route" per row, all on one weight: 8 rows at
+    // once, each row summed exactly as alone
+    use squatchserve_core::backend::{HostData, LinearWeight};
+    let (m, k) = (512usize, 2048usize);
+    let w: Vec<u8> = (0..m * k).map(|i| ((i * 37 + i / 7) % 251) as u8 & 0x7E).collect();
+    let sc: Vec<f32> = (0..(m / 128) * (k / 128)).map(|i| 0.01 + 0.001 * i as f32).collect();
+    let lw = LinearWeight::Fp8Block { w: gpu.upload(HostData::U8(&w), &[m, k]).unwrap(), scale: gpu.upload(HostData::F32(&sc), &[m / 128, k / 128]).unwrap(), block: [128, 128] };
+    let xs: Vec<u16> = (0..8 * k).map(|i| squatchserve_core::numerics::f32_to_bf16_bits(((i * 7919) % 1000) as f32 / 250.0 - 2.0)).collect();
+    let x = gpu.upload(HostData::Bf16(&xs), &[8, k]).unwrap();
+    let all = gpu.to_host_f32(&gpu.linear(&x, &lw).unwrap()).unwrap();
+    for r in 0..8 {
+        let xr = gpu.upload(HostData::Bf16(&xs[r * k..(r + 1) * k]), &[1, k]).unwrap();
+        let one = gpu.to_host_f32(&gpu.linear(&xr, &lw).unwrap()).unwrap();
+        assert!(one.iter().zip(&all[r * m..(r + 1) * m]).all(|(a, b)| a.to_bits() == b.to_bits()), "fp8 linear, 8 rows: row {r} differs from the row alone");
+    }
+    eprintln!("fp8 linear, 8 rows at once: every row bit for bit as alone");
 }

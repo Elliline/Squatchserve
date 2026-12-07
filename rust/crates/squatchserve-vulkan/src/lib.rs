@@ -254,6 +254,9 @@ impl VulkanBackend {
     /// `rows`/`experts` are staged u32 arrays; `wtab`/`stab` per-expert pointer tables.
     #[allow(clippy::too_many_arguments)]
     fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2]) -> Result<()> {
+        if routes == 0 {
+            return Ok(());
+        }
         if k.is_multiple_of(16) && block[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
             let r = fp8_rows_per_group(m);
             return self.launch(
@@ -273,6 +276,9 @@ impl VulkanBackend {
     /// `which` 0 gate, 1 up, 2 down.
     #[allow(clippy::too_many_arguments)]
     fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize) -> Result<()> {
+        if routes == 0 {
+            return Ok(());
+        }
         let (wt, st, m, k) = match which {
             0 => (&pe.gate_w, &pe.gate_s, pe.inter, pe.hidden),
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
@@ -673,7 +679,8 @@ impl Backend for VulkanBackend {
     /// on bf16), the rollback test was exact for 1-3 drafts, and the sampled
     /// drafting test passed for 1-3 drafts. For 3-4 rows the linears use the
     /// 4-row kernels (`gemv_n4` for bf16, `qgemv8_n4`/`qgemv4_n4` for q8/q4),
-    /// fp8 and the experts one route per row; q8 and fp8 match by reading
+    /// fp8 and the experts one route per row (checked bit for bit by
+    /// `small_batches_are_batch_invariant`); q8 and fp8 match by reading
     /// the kernels, not by a run. It relies on top_k * 4 <= ROUTE_GEMV_MAX
     /// and k % 8 == 0 (true for Qwen4-35B-A3B).
     fn invariant_rows(&self) -> usize {
@@ -895,8 +902,14 @@ impl Backend for VulkanBackend {
     }
 
     fn unary_chain(&self, x: &Tensor, ops: &[Unary]) -> Result<Tensor> {
-        if ops.is_empty() || ops.len() > 3 {
-            return Err(Error::backend("unary_chain: 1 to 3 ops"));
+        if ops.len() > 3 {
+            // the kernel takes 3 ops; a chain rounds between ops exactly as
+            // separate calls do, so longer ones run in pieces
+            let first = self.unary_chain(x, &ops[..3])?;
+            return self.unary_chain(&first, &ops[3..]);
+        }
+        if ops.is_empty() {
+            return Err(Error::backend("unary_chain: at least 1 op"));
         }
         let n = x.numel();
         let out = self.act(&x.shape)?;
