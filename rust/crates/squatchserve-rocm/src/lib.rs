@@ -769,7 +769,32 @@ impl RocmBackend {
         )
     }
 
-    fn linear_into(&self, x: u64, n: usize, w: &LinearWeight, y: u64) -> Result<()> {
+    /// The kernel arguments of an elementwise chain fused into a
+    /// matrix-vector kernel (`epi_chain` in kernels.hip): count, then
+    /// (op, constant) for 3 slots; and whether a non-empty chain is fused
+    /// (chains longer than 3 aren't: the caller applies them).
+    fn epi_args(epi: &[Unary]) -> ([Arg; 7], bool) {
+        let mut a = [Arg::I(0), Arg::I(0), Arg::F(0.0), Arg::I(0), Arg::F(0.0), Arg::I(0), Arg::F(0.0)];
+        if epi.is_empty() || epi.len() > 3 {
+            return (a, false);
+        }
+        a[0] = Arg::I(epi.len() as i32);
+        for (i, op) in epi.iter().enumerate() {
+            let (code, c) = match op {
+                Unary::Silu => (0, 0.0),
+                Unary::Sigmoid => (1, 0.0),
+                Unary::Scale(c) => (2, *c),
+            };
+            a[1 + 2 * i] = Arg::I(code);
+            a[2 + 2 * i] = Arg::F(c);
+        }
+        (a, true)
+    }
+
+    /// `y = x · wᵀ`; with a non-empty `epi`, also the chain `epi` applied
+    /// in the matrix-vector kernels when they run (returns whether it was;
+    /// if not, the caller applies it).
+    fn linear_into(&self, x: u64, n: usize, w: &LinearWeight, y: u64, epi: &[Unary]) -> Result<bool> {
         let (m, k) = (w.out_features(), w.in_features());
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
@@ -781,9 +806,13 @@ impl RocmBackend {
                     3 | 4 => "gemv_n4",
                     _ => "gemv_n8",
                 };
-                self.launch(name, grid2(m), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(t)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)])
+                let (e, fused) = Self::epi_args(epi);
+                let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(self.ptr(t)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)];
+                args.extend(e);
+                self.launch(name, grid2(m), 256, &args)?;
+                Ok(fused)
             }
-            LinearWeight::Bf16(t) => self.gemm(x, n, k, self.ptr(t)?, m, y),
+            LinearWeight::Bf16(t) => self.gemm(x, n, k, self.ptr(t)?, m, y).map(|_| false),
             LinearWeight::Fp8Block { w, scale, block } if n <= ROUTE_GEMV_MAX && k % 4 == 0 && block[1] % 4 == 0 => {
                 // one "route" per row, all with expert 0 = this weight
                 let wp = self.stage(&self.ptr(w)?.to_le_bytes())?;
@@ -791,7 +820,7 @@ impl RocmBackend {
                 let rows: Vec<u32> = (0..n as u32).collect();
                 let rowb = self.upload_u32(&rows)?;
                 let expb = self.upload_u32(&vec![0u32; n])?;
-                self.fp8_gemv(y, x, k, rowb.ptr, expb.ptr, n, wp.ptr, sp.ptr, m, k, *block)
+                self.fp8_gemv(y, x, k, rowb.ptr, expb.ptr, n, wp.ptr, sp.ptr, m, k, *block).map(|_| false)
             }
             LinearWeight::Quant { w, scale, bits, group, cols } => {
                 let per = if *bits == 8 { 16 } else { 32 };
@@ -810,19 +839,23 @@ impl RocmBackend {
                         _ => "qgemv4_n8",
                     };
                     let r = quant_rows_per_group(k / per);
-                    return self.launch(name, grid2(m.div_ceil(r)), 256, &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32), Arg::I(r as i32)]);
+                    let (e, fused) = Self::epi_args(epi);
+                    let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32), Arg::I(r as i32)];
+                    args.extend(e);
+                    self.launch(name, grid2(m.div_ceil(r)), 256, &args)?;
+                    return Ok(fused);
                 }
                 // prompts: the tiled GEMM reads the integers directly (the
                 // layout check above guarantees k % 16 == 0)
                 if use_wmma() && k.is_multiple_of(32) {
-                    return self.wmma_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, None, n, m, k, [1, 1], *bits, *group, None);
+                    return self.wmma_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, None, n, m, k, [1, 1], *bits, *group, None).map(|_| false);
                 }
-                self.tile_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group))
+                self.tile_gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group)).map(|_| false)
             }
             LinearWeight::Fp8Block { w, scale, block } => {
                 let tmp = self.alloc_raw(m * k * 2, true)?;
                 self.dequant(w, scale, *block, tmp.ptr)?;
-                self.gemm(x, n, k, tmp.ptr, m, y)
+                self.gemm(x, n, k, tmp.ptr, m, y).map(|_| false)
             }
         }
     }
@@ -1039,8 +1072,27 @@ impl Backend for RocmBackend {
             return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
         }
         let out = self.act(&[n, w.out_features()])?;
-        self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?)?;
+        self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?, &[])?;
         Ok(out)
+    }
+
+    /// The chain runs in the matrix-vector kernels' store when they are
+    /// used (decoding shapes): one launch instead of two, the same bits
+    /// (see `epi_chain`). Otherwise a separate `unary_chain`.
+    fn linear_unary(&self, x: &Tensor, w: &LinearWeight, ops: &[Unary]) -> Result<Tensor> {
+        let out = {
+            let _g = self.enter()?;
+            let (n, k) = shape2(x);
+            if k != w.in_features() {
+                return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
+            }
+            let out = self.act(&[n, w.out_features()])?;
+            if self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?, ops)? || ops.is_empty() {
+                return Ok(out);
+            }
+            out
+        };
+        self.unary_chain(&out, ops)
     }
 
     fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> {

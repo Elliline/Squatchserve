@@ -88,6 +88,23 @@ float silu_f(float x) { return div_rn(x, 1.0 + exp_acc(-x)); }
 float sigmoid_f(float x) { return div_rn(1.0, 1.0 + exp_acc(-x)); }
 float ld(uint64_t p, uint i) { return b2f(uint(BF(p).v[i])); }
 void st(uint64_t p, uint i, float x) { BF(p).v[i] = uint16_t(f2b(x)); }
+// An elementwise chain after a linear (Backend::linear_unary), fused into
+// the matrix-vector kernels' store: push constants from `base` hold nops
+// (0 = none) and up to 3 (op, constant) pairs (op: 0 silu, 1 sigmoid,
+// 2 scale). The linear's result is rounded to bf16 first and every op but
+// the last too, exactly as a separate `unary` dispatch on its output does.
+float epi_chain(float sum, uint base) {
+    uint nops = AU(base);
+    if (nops == 0u) return sum;
+    float v = rb(sum);
+    for (uint i = 0u; i < nops; i++) {
+        uint op = AU(base + 1u + 2u * i);
+        float c = AF(base + 2u + 2u * i);
+        float r = op == 0u ? silu_f(v) : (op == 1u ? sigmoid_f(v) : v * c);
+        v = i + 1u < nops ? rb(r) : r;
+    }
+    return v;
+}
 
 // FP8 E4M3 (fn) -> float, exact.
 float fp8_e4m3(uint b) {
@@ -1118,8 +1135,8 @@ void main() {
 // need several to keep all 256 threads busy), the 8/R subgroups of a row
 // splitting its k range; 16-byte loads (16 int8 or 32 int4 weights), each
 // chunk's dot product times its group scale. Workgroups numbered y * width + x.
-// k % PER == 0, group % PER == 0.
-// out, x, w, scale, n, m, k, group, R
+// k % PER == 0, group % PER == 0. Then the epilogue chain (epi_chain).
+// out, x, w, scale, n, m, k, group, R, nops, op0, c0, op1, c1, op2, c2
 layout(local_size_x = 256) in;
 shared float qpart[8][NMAX];
 void main() {
@@ -1171,7 +1188,7 @@ void main() {
     if (orl < R && r < n && orow < mm) {
         float sum = 0.0;
         for (uint p = 0; p < S; p++) sum += qpart[orl * S + p][r];
-        st(A(0), r * mm + orow, sum);
+        st(A(0), r * mm + orow, epi_chain(sum, 9u));
     }
 }
 #endif
@@ -1191,7 +1208,8 @@ void main() {
 // its k range (R = 1 measured fastest on Halo). 16-byte loads; more loads in
 // flight per lane (UNR) only helped when the weight was already in cache.
 // Workgroups may form a 2-D grid (numbered y * width + x). Requires k % 8 == 0.
-// out, x, w, n, m, k, R
+// Then the epilogue chain (epi_chain).
+// out, x, w, n, m, k, R, nops, op0, c0, op1, c1, op2, c2
 layout(local_size_x = 256) in;
 shared float gpart[8][NMAX];
 void main() {
@@ -1239,7 +1257,7 @@ void main() {
         if (orow < mm) {
             float sum = 0.0;
             for (uint p = 0; p < S; p++) sum += gpart[rl2 * S + p][r];
-            st(A(0), r * mm + orow, sum);
+            st(A(0), r * mm + orow, epi_chain(sum, 7u));
         }
     }
 }
