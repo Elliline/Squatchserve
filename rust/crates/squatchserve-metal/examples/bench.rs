@@ -269,6 +269,48 @@ pub fn main() {
             }
             show(&format!("decode, per step of {rows} rows"), 16);
         }
+        "mtpprof" => {
+            // bench <dir> mtpprof [prompt tokens] [tokens] [drafts]: greedy
+            // drafting through MtpDecoder, with the time in the draft head
+            // and in verify steps (and per-kernel GPU time when run with
+            // SQUATCHSERVE_METAL_PROFILE=1)
+            let (np, nt, drafts) = (num(3, 16), num(4, 256), num(5, 1));
+            let ids = prompt_ids(&engine, np);
+            let o = squatchserve_core::spec::MtpOptions { max_drafts: drafts, adaptive: false, sampled: false };
+            let mut d = squatchserve_core::spec::MtpDecoder::new(&engine.model, np + nt + 16, &o).expect("MTP head");
+            let l = d.read(&ids).unwrap();
+            d.start(argmax(&l)).unwrap();
+            let _ = d.step().unwrap(); // warm-up
+            let _ = backend.take_profile();
+            let _ = backend.take_gpu_seconds();
+            let s0 = d.stats.clone();
+            let t = Instant::now();
+            let mut n = 0;
+            while n < nt {
+                n += d.step().unwrap().len();
+            }
+            let secs = t.elapsed().as_secs_f64();
+            let gpu = backend.take_gpu_seconds();
+            let steps = (d.stats.steps - s0.steps) as f64;
+            println!(
+                "{drafts} drafts: {n} tokens in {:.0} steps, {:.2} tokens/step, {:.1} tokens/s; per step: {:.2} ms wall, GPU busy {:.2} ms, draft head {:.2} ms, verify {:.2} ms",
+                steps,
+                n as f64 / steps,
+                n as f64 / secs,
+                secs * 1e3 / steps,
+                gpu * 1e3 / steps,
+                (d.stats.draft_s - s0.draft_s) * 1e3 / steps,
+                (d.stats.verify_s - s0.verify_s) * 1e3 / steps
+            );
+            let p = backend.take_profile();
+            let total: f64 = p.iter().map(|x| x.1).sum();
+            if total > 0.0 {
+                println!("per step, profiled: GPU {:.2} ms", total * 1e3 / steps);
+                for (k, t, c) in p.iter().take(16) {
+                    println!("  {k:<18} {:>9.2} ms {:>5.1}%  {:>7.1} calls", t * 1e3 / steps, 100.0 * t / total, *c as f64 / steps);
+                }
+            }
+        }
         "breakdown" => {
             // Device busy time per part (each part synchronized, so the
             // gaps between parts aren't counted), then the real unsynchronized
