@@ -1028,6 +1028,41 @@ pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResul
     } else {
         out.push(nvfp4_refusal(&mut c, "moe nvfp4")?);
     }
+    // (added last, so the cases above keep their inputs)
+    // int4 experts (WeightFormat::Q4), routed by the backend: 6 experts,
+    // top 3, so rows share experts (a backend that refuses them: reported)
+    let (inter, hid) = (512usize, 512usize);
+    let mut qe = Vec::new();
+    for _ in 0..6 {
+        let g = c.quant(inter, hid, 4, 32)?.0;
+        let u = c.quant(inter, hid, 4, 32)?.0;
+        let dn = c.quant(hid, inter, 4, 32)?.0;
+        qe.push(Expert { gate: g, up: u, down: dn });
+    }
+    let qs = b.prepare_experts(qe)?;
+    let (qx, _) = c.bf(&[rows, hid], 1.0)?;
+    let (ql, _) = c.bf(&[rows, 6], 2.0)?;
+    match b.moe_routed(&qx, &ql, &qs, 3, true) {
+        Err(e) if e.message.contains("needs FP8") || e.message.contains("not supported") => {
+            out.push(OpResult { op: "moe_routed int4 experts".into(), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
+        }
+        all => {
+            let one = (|| -> Result<Tensor> {
+                let t = b.zeros(DType::BF16, &[rows, hid])?;
+                for i in 0..rows {
+                    let (xr, lr) = (b.zeros(DType::BF16, &[1, hid])?, b.zeros(DType::BF16, &[1, 6])?);
+                    b.copy_rows(&xr, 0, &qx, i, 1)?;
+                    b.copy_rows(&lr, 0, &ql, i, 1)?;
+                    b.copy_rows(&t, i, &b.moe_routed(&xr, &lr, &qs, 3, true)?, 0, 1)?;
+                }
+                Ok(t)
+            })();
+            exact("moe_routed int4 experts".into(), all, one, &mut out);
+        }
+    }
+    // a linear with an elementwise chain (hyper-connection reads)
+    let chain = [Unary::Scale(0.25), Unary::Sigmoid, Unary::Scale(2.0)];
+    exact("linear_unary".into(), b.linear_unary(&x, lw, &chain), one_by_one(&x, &mut |r| b.linear_unary(r, lw, &chain)), &mut out);
     Ok(out)
 }
 
