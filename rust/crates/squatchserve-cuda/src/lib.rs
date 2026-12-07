@@ -1135,8 +1135,17 @@ impl Backend for CudaBackend {
                     LinearWeight::Fp8Block { w, scale, block } => {
                         cols[2 * i].push(self.ptr(w)?);
                         cols[2 * i + 1].push(self.ptr(scale)?);
-                        if i == 0 {
+                        if i == 0 && meta.is_none() {
                             meta = Some((w.shape[0], w.shape[1], *block));
+                        }
+                        // the packed kernels use one block for every
+                        // projection: anything else (e.g. MXFP8 [1, 32]
+                        // next to 128x128) runs unpacked, each weight with
+                        // its own block
+                        let (m, k) = (w.shape[0], w.shape[1]);
+                        let fits = |b: [usize; 2]| b[0] > 0 && b[1] > 0 && scale.numel() >= m.div_ceil(b[0]) * k.div_ceil(b[1]);
+                        if meta.is_some_and(|(_, _, b)| b != *block) || !fits(*block) {
+                            all_fp8 = false;
                         }
                     }
                     _ => all_fp8 = false,

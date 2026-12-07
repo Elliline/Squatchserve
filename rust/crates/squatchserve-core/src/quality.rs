@@ -274,11 +274,15 @@ fn fact_answers(engine: &Engine) -> Result<Vec<(String, bool, String)>> {
 /// The whole check on one backend: the exact model first (its rows are kept
 /// in memory, about 2.5 GB), then each format in `modes`. With `llama_dir`,
 /// llama.cpp's Q4_K_M is scored too (as the "llama-q4_k_m" mode).
-pub fn run(backend: Arc<dyn crate::backend::Backend>, model_dir: &Path, modes: &[WeightFormat], llama_dir: Option<&Path>, log: &mut dyn Write) -> Result<Vec<ModeReport>> {
+/// `checkpoints`: other checkpoints of the same model (name, folder), e.g.
+/// community quantizations, each loaded as stored and scored against the
+/// exact model's logits like a weight format (report mode `ckpt:<name>`).
+pub fn run(backend: Arc<dyn crate::backend::Backend>, model_dir: &Path, modes: &[WeightFormat], checkpoints: &[(String, PathBuf)], llama_dir: Option<&Path>, log: &mut dyn Write) -> Result<Vec<ModeReport>> {
     let mut reports = Vec::new();
     let load = |w: WeightFormat| Engine::load(model_dir, backend.clone(), &LoadOptions { load_mtp: false, weights: w, ..Default::default() });
     let _ = writeln!(log, "exact model ...");
     let engine = load(WeightFormat::Bf16)?;
+    let vocab = engine.model.cfg.vocab_size;
     let texts = Texts::load(&engine, llama_dir)?;
     let mut exact: Vec<Vec<Vec<f32>>> = Vec::new();
     let mut rep = ModeReport { mode: "bf16".into(), load_seconds: engine.model.load_seconds, ..Default::default() };
@@ -315,13 +319,18 @@ pub fn run(backend: Arc<dyn crate::backend::Backend>, model_dir: &Path, modes: &
         let _ = writeln!(log, "{}", line(&rep));
         reports.push(rep);
     }
-    for &w in modes {
-        if w == WeightFormat::Bf16 {
-            continue;
+    let lossy = modes.iter().filter(|&&w| w != WeightFormat::Bf16).map(|&w| (w.name().to_string(), None));
+    let others = checkpoints.iter().map(|(n, d)| (format!("ckpt:{n}"), Some(d.as_path())));
+    for (mode, dir) in lossy.chain(others) {
+        let _ = writeln!(log, "{mode} ...");
+        let engine = match dir {
+            None => load(WeightFormat::parse(&mode).expect("a weight format's own name"))?,
+            Some(d) => Engine::load(d, backend.clone(), &LoadOptions { load_mtp: false, ..Default::default() })?,
+        };
+        if engine.model.cfg.vocab_size != vocab {
+            return Err(Error::invalid(format!("{mode}: vocabulary size differs from the exact model's")));
         }
-        let _ = writeln!(log, "{} ...", w.name());
-        let engine = load(w)?;
-        let mut rep = ModeReport { mode: w.name().into(), load_seconds: engine.model.load_seconds, ..Default::default() };
+        let mut rep = ModeReport { mode, load_seconds: engine.model.load_seconds, ..Default::default() };
         for (ti, ch) in texts.chunks.iter().enumerate() {
             let mut rows = Vec::new();
             for c in ch {
@@ -482,8 +491,18 @@ pub fn run_from_env(backend: Arc<dyn crate::backend::Backend>, log: &mut dyn Wri
         .map(|s| WeightFormat::parse(s.trim()).ok_or_else(|| Error::invalid(format!("unknown weight format {s:?}"))))
         .collect::<Result<_>>()?;
     let llama = std::env::var_os("SQUATCHSERVE_QUALITY_LLAMA").map(PathBuf::from);
+    // SQUATCHSERVE_QUALITY_CHECKPOINTS=name=folder[,name=folder...]
+    let checkpoints: Vec<(String, PathBuf)> = std::env::var("SQUATCHSERVE_QUALITY_CHECKPOINTS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| match s.split_once('=') {
+            Some((n, d)) if !n.trim().is_empty() && !d.trim().is_empty() => Ok((n.trim().to_string(), PathBuf::from(d.trim()))),
+            _ => Err(Error::invalid(format!("SQUATCHSERVE_QUALITY_CHECKPOINTS: {s:?} is not name=folder"))),
+        })
+        .collect::<Result<_>>()?;
     let name = backend.name().to_string();
-    let reports = run(backend, Path::new(&dir), &modes, llama.as_deref(), log)?;
+    let reports = run(backend, Path::new(&dir), &modes, &checkpoints, llama.as_deref(), log)?;
     if let Some(out) = std::env::var_os("SQUATCHSERVE_QUALITY_OUT") {
         let mut v = Value::obj(Vec::<(String, Value)>::new());
         for r in &reports {

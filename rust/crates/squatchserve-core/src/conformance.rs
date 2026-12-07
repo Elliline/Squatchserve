@@ -490,6 +490,29 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         let r = nvfp4_refusal(&mut c, "moe nvfp4 vs ref")?;
         c.out.push(r);
     }
+    // FP8 with block [1, 32] (MXFP8 weights as the loader reads them, see
+    // `numerics::mxfp8_scales`), compared exactly like the 128x128 cases;
+    // last, so every case above keeps its inputs
+    c.lenient = false;
+    for (rows, k, m) in [(1usize, 256usize, 384usize), (4, 512, 200), (8, 256, 256), (70, 256, 128)] {
+        let (xa, xb) = c.bf(&[rows, k], 1.0)?;
+        let (fa, fb) = c.fp8(m, k, [1, 32])?;
+        c.compare(&format!("linear mxfp8 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
+        let ops = [Unary::Scale(0.25), Unary::Silu];
+        c.compare(&format!("linear_unary mxfp8 {rows}x{k}->{m}"), c.a.linear_unary(&xa, &fa, &ops), c.b.linear_unary(&xb, &fb, &ops), true);
+    }
+    // real E8M0 scales: powers of two varying per row and group (2^-27..2^8)
+    for (rows, k, m) in [(1usize, 512usize, 256usize), (6, 256, 200)] {
+        let (xa, xb) = c.bf(&[rows, k], 1.0)?;
+        let bytes: Vec<u8> = (0..m * k).map(|_| (c.rng.next_u64() % 255) as u8).map(|b| if b & 0x7F == 0x7F { 0x3F } else { b }).collect();
+        let codes: Vec<u8> = (0..m * k / 32).map(|_| 100 + (c.rng.next_u64() % 36) as u8).collect();
+        let sc = crate::numerics::mxfp8_scales(&codes, &bytes, m, k).map_err(crate::error::Error::invalid)?;
+        let mk = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Fp8Block { w: be.upload(HostData::U8(&bytes), &[m, k])?, scale: be.upload(HostData::F32(&sc), &[m, k / 32])?, block: [1, 32] })
+        };
+        let (fa, fb) = (mk(c.a)?, mk(c.b)?);
+        c.compare(&format!("linear mxfp8 e8m0 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
+    }
     Ok(c.out)
 }
 
