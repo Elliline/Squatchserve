@@ -40,6 +40,38 @@ pub fn main() {
             be.synchronize().unwrap();
         }
     }
+    if std::env::args().nth(1).as_deref() == Some("bw") {
+        // kbench bw: the GPU's memory bandwidth as our kernels see it:
+        // a 1 GiB row copy (read + write) and a 1 GiB bf16 matrix-vector
+        // product (read only), each the middle of 9 timed calls
+        let (r, c) = (65536usize, 8192usize);
+        let a = be.zeros(DType::BF16, &[r, c]).unwrap();
+        let b = be.zeros(DType::BF16, &[r, c]).unwrap();
+        let w = LinearWeight::Bf16(be.zeros(DType::BF16, &[r, c]).unwrap());
+        let x = be.zeros(DType::BF16, &[1, c]).unwrap();
+        let gib = (r * c * 2) as f64;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            f();
+            be.synchronize().unwrap();
+            let mut v: Vec<f64> = (0..9)
+                .map(|_| {
+                    let _ = be.take_gpu_seconds();
+                    f();
+                    be.synchronize().unwrap();
+                    be.take_gpu_seconds()
+                })
+                .collect();
+            v.sort_by(f64::total_cmp);
+            v[4]
+        };
+        let tc = time(&mut || be.copy_rows(&b, 0, &a, 0, r).unwrap());
+        let tg = time(&mut || {
+            let _ = be.linear(&x, &w).unwrap();
+        });
+        println!("copy 1 GiB:          {:>7.2} ms GPU, {:>5.0} GB/s (read + write)", tc * 1e3, 2.0 * gib / tc / 1e9);
+        println!("bf16 gemv 1 GiB:     {:>7.2} ms GPU, {:>5.0} GB/s (read)", tg * 1e3, gib / tg / 1e9);
+        return;
+    }
     let rows: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1);
     // (name, out, in, bits; 16 = bf16)
     // the real decode shapes of the Unsloth MLX checkpoint (most dense
