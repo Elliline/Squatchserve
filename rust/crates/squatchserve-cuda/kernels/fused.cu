@@ -243,11 +243,21 @@ __device__ __forceinline__ float fp8_dot16(uint4 wv, float sc, const bf16* x, fl
     unpack8(xb, xf + 8);
 #pragma unroll
     for (int q = 0; q < 4; q++) {
+#ifdef SS_NATIVE_FP8
+        // one hardware conversion per two weights; same products, same order
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float2 w = e4m3x2_f2(ws[q] >> (16 * j));
+            acc = fmaf(xf[4 * q + 2 * j], rb(w.x * sc), acc);
+            acc = fmaf(xf[4 * q + 2 * j + 1], rb(w.y * sc), acc);
+        }
+#else
 #pragma unroll
         for (int e = 0; e < 4; e++) {
             float wv1 = rb(fp8_e4m3((ws[q] >> (8 * e)) & 0xFF) * sc);
             acc = fmaf(xf[4 * q + e], wv1, acc);
         }
+#endif
     }
     return acc;
 }
@@ -758,9 +768,18 @@ __global__ void moe_sort(int* sorted, int* tile_expert, int* tile_row0, int* til
 __device__ __forceinline__ void fp8x16_to_smem(bf16* dst, uint4 v, float sc) {
     const uint32_t ws[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-    for (int q = 0; q < 4; q++)
+    for (int q = 0; q < 4; q++) {
+#ifdef SS_NATIVE_FP8
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float2 w = e4m3x2_f2(ws[q] >> (16 * j));
+            *reinterpret_cast<__nv_bfloat162*>(dst + 4 * q + 2 * j) = __floats2bfloat162_rn(w.x * sc, w.y * sc);
+        }
+#else
 #pragma unroll
         for (int e = 0; e < 4; e++) dst[4 * q + e] = f2b(fp8_e4m3((ws[q] >> (8 * e)) & 0xFF) * sc);
+#endif
+    }
 }
 
 // gate+up+SwiGLU for every tile. grid (inter / GG_BN, max tiles), 128 threads.

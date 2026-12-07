@@ -17,14 +17,32 @@ __device__ __forceinline__ float rb(float x) { return __bfloat162float(__float2b
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// Blackwell's own FP8 conversion (GB10): built only into the native GB10
+// image, like SS_NATIVE_FP4 below; the RTX 3090 image and the portable PTX
+// keep the bit-twiddling version. Every E4M3 value is an FP16 value, so this
+// is exact too and gives the same bits.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define SS_NATIVE_FP8 1
+// two E4M3 bytes (low byte first) -> two floats (low byte in .x)
+__device__ __forceinline__ float2 e4m3x2_f2(uint32_t two) {
+    uint32_t h;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((unsigned short)(two & 0xFFFFu)));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+#endif
+
 // FP8 E4M3 (fn) -> float, exact.
 __device__ __forceinline__ float fp8_e4m3(uint8_t b) {
+#ifdef SS_NATIVE_FP8
+    return e4m3x2_f2(b).x;
+#else
     uint32_t sign = b >> 7, exp = (b >> 3) & 0xF, man = b & 0x7;
     float mag;
     if (exp == 0xF && man == 0x7) mag = __int_as_float(0x7fc00000);
     else if (exp == 0) mag = (float)man * (1.0f / 512.0f);
     else mag = __int_as_float(((exp + 120) << 23) | (man << 20));
     return sign ? -mag : mag;
+#endif
 }
 
 // Blackwell's own FP4 conversion (GB10). This code is built only into the
