@@ -87,13 +87,106 @@ fn prompt_gemms_with_and_without_the_matrix_units() {
             assert!(off * 200 <= a.len(), "{off} of {} values differ", a.len());
         }
     }
-    // the MoE prompt path (moe_experts with 40 tokens) and the rest of the
-    // affine ops, with the matrix units off (on is mlx_quantized_ops_match_the_cpu_backend)
+    // the rest of the affine ops with the matrix units off (on:
+    // mlx_quantized_ops_match_the_cpu_backend; these shapes don't reach the
+    // matrix-unit kernels, see prompt_moe_with_and_without_the_matrix_units)
     gpu.set_nax(false);
     let results = squatchserve_core::conformance::run_affine(gpu.clone(), Arc::new(squatchserve_cpu::CpuBackend::new())).unwrap();
     gpu.set_nax(had);
     eprintln!("{}", squatchserve_core::conformance::report(&results));
     assert!(results.iter().all(|r| r.ok), "some Metal affine ops differ from the CPU backend without the matrix units");
+}
+
+/// Random MLX-style affine weights (the same bytes for every backend).
+fn affine_host(next: &mut impl FnMut() -> u64, m: usize, k: usize, bits: usize) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
+    let group = 64;
+    let bytes: Vec<u8> = (0..m * k * bits / 8).map(|_| (next() & 0xFF) as u8).collect();
+    let levels = ((1u32 << bits) - 1) as f32;
+    let sc: Vec<f32> = (0..m * k / group).map(|_| (0.1 + 0.1 * (next() % 1000) as f32 / 1000.0) / levels).collect();
+    let bi: Vec<f32> = sc.iter().map(|&s| -s * levels / 2.0).collect();
+    let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+    (bytes, bf(&sc), bf(&bi))
+}
+
+fn affine_upload(be: &dyn squatchserve_core::backend::Backend, h: &(Vec<u8>, Vec<u16>, Vec<u16>), m: usize, k: usize, bits: usize) -> squatchserve_core::backend::LinearWeight {
+    use squatchserve_core::backend::HostData;
+    squatchserve_core::backend::LinearWeight::Affine {
+        w: be.upload(HostData::U8(&h.0), &[m, k * bits / 8]).unwrap(),
+        scales: be.upload(HostData::Bf16(&h.1), &[m, k / 64]).unwrap(),
+        biases: be.upload(HostData::Bf16(&h.2), &[m, k / 64]).unwrap(),
+        bits,
+        group: 64,
+        out: m,
+        inp: k,
+    }
+}
+
+/// The prompt-time MoE grouped GEMM (more routes than the decode kernels
+/// take): 120 tokens x 3 routes, uneven so one expert gets more than 64
+/// routes (two tiles) and others few; gate/up 4-bit, down 5-bit. With and
+/// without the matrix units, against the CPU (error measured against the
+/// larger of the value and the RMS, as the op suite does for experts).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn prompt_moe_with_and_without_the_matrix_units() {
+    use squatchserve_core::backend::*;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let had = gpu.nax();
+    let mut seed = 31u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let (inter, hid, ne, tokens) = (256usize, 512usize, 6usize, 120usize);
+    let host: Vec<_> = (0..ne).map(|_| (affine_host(&mut next, inter, hid, 4), affine_host(&mut next, inter, hid, 4), affine_host(&mut next, hid, inter, 5))).collect();
+    let x: Vec<u16> = (0..tokens * hid).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 2001) as f32 / 1000.0 - 1.0)).collect();
+    let mut routes = Vec::new();
+    for t in 0..tokens as u32 {
+        // slot 0: expert 0 for 100 of the tokens; slots 1, 2 spread unevenly
+        let picks = [if t % 6 == 5 { 1 } else { 0 }, 1 + (t % 3), 4 + (t % 7 == 0) as u32];
+        for (s, &e) in picks.iter().enumerate() {
+            routes.push(Route { token: t, slot: s as u32, expert: e, weight: squatchserve_core::numerics::round_bf16(0.2 + 0.1 * s as f32) });
+        }
+    }
+    let run = |be: &dyn Backend| -> Vec<f32> {
+        let experts = host
+            .iter()
+            .map(|(g, u, d)| Expert { gate: affine_upload(be, g, inter, hid, 4), up: affine_upload(be, u, inter, hid, 4), down: affine_upload(be, d, hid, inter, 5) })
+            .collect();
+        let set = be.prepare_experts(experts).unwrap();
+        let xt = be.upload(HostData::Bf16(&x), &[tokens, hid]).unwrap();
+        be.to_host_f32(&be.moe_experts(&xt, &routes, &set).unwrap()).unwrap()
+    };
+    let b = run(&cpu);
+    let rms = (b.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / b.len() as f64).sqrt() as f32;
+    for nax in [true, false] {
+        gpu.set_nax(nax);
+        let a = run(&gpu);
+        let err = |x: f32, y: f32| (x - y).abs() / y.abs().max(rms);
+        let off = a.iter().zip(&b).filter(|(x, y)| err(**x, **y) > 1.0 / 128.0).count();
+        let worst = a.iter().zip(&b).map(|(x, y)| err(*x, *y)).fold(0f32, f32::max);
+        println!("moe_experts {tokens} tokens x 3 routes (matrix units {}): {off} of {} values off by more than a bf16 step of the RMS, largest {worst:.2e}", gpu.nax(), a.len());
+        assert!(a.iter().all(|v| v.is_finite()));
+        assert!(off * 200 <= a.len() && worst < 0.05, "{off} of {} values differ (largest {worst})", a.len());
+    }
+    gpu.set_nax(had);
+}
+
+/// The matrix units must build on M5 and later (a Metal 4 library that
+/// stops compiling would otherwise only turn the fast path off quietly).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn matrix_units_build_on_m5_and_later() {
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let name = squatchserve_core::backend::Backend::info(&gpu).device;
+    let had = gpu.nax();
+    let on = gpu.set_nax(true);
+    gpu.set_nax(had);
+    println!("{name}: matrix-unit kernels {}", if on { "built" } else { "not built" });
+    if ["M5", "M6", "M7", "M8", "M9"].iter().any(|g| name.contains(&format!("Apple {g}"))) {
+        assert!(on, "the matrix-unit kernels didn't build on {name} (SQUATCHSERVE_NAX_DEBUG=1 shows why)");
+    }
 }
 
 /// Long key lists take the split (flash-decoding) path; compare with the CPU.

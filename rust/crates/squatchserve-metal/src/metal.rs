@@ -2110,7 +2110,7 @@ mod tests {
     fn matrix_unit_prelude_marker_is_there() {
         // the matrix-unit library is kernels.metal up to this line, then kernels_nax.metal
         assert!(super::SOURCE.contains(super::NAX_PRELUDE_END));
-        assert!(super::NAX_SOURCE.contains("#define AQ 32") && super::ATTN_NAX_BLOCK == 32);
+        assert!(super::NAX_SOURCE.contains(&format!("#define AQ {}  //", super::ATTN_NAX_BLOCK)));
     }
 
     use super::*;
