@@ -80,7 +80,8 @@ The official `Qwen/Qwen4-35B-A3B-FP8` checkpoint (revision
   distribution. One implementation for every backend: `spec::MtpDecoder`.
   `--mtp-drafts N|aN` (greedy; `--mtp N` is the same flag) and
   `--mtp-sampled-drafts N`; defaults per backend (`spec::default_drafts`):
-  CUDA 1 / 0, ROCm and Vulkan 1 / 1, Metal and CPU 0 / 0. A request drafts
+  CUDA 1 / 0, ROCm and Vulkan 1 / 1, Metal adaptive up to 3 / adaptive up
+  to 3 (`spec::default_adaptive`, studio-speed-4), CPU 0 / 0. A request drafts
   only while it runs alone, and at most `Backend::invariant_rows() - 1`
   tokens per step (CUDA 7; Metal, ROCm and Vulkan 3, checked on the Studio
   and Halo). The defaults draft 1 (see below).
@@ -331,6 +332,16 @@ backends to reuse:
   speculative sampling, merged into `MtpDecoder::step_sampled`) is off by
   default on CUDA (`--mtp-sampled-drafts 1` turns it on); test
   `mtp_sampled_drafting_matches_plain_sampling`.
+- **MXFP8** (sparky-speed-4, merged 2026-12-09; `Loader::mxfp8` in
+  `model.rs`): ModelOpt's mixed-precision builds store some linears as E4M3
+  with one E8M0 scale per 32 columns (`weight_scale`, U8 `[out, in/32]`).
+  They load as `Fp8Block [1, 32]`, which every backend's FP8 path already
+  handles (scale index divides by the block). Scale codes are accepted from
+  10 to 246; a layer whose experts mix FP8 block sizes is refused. On CUDA
+  they decode through dequantise + cuBLAS, so they are slower than bf16
+  until an FP8 matrix-vector kernel exists. `--weights q4` does not convert
+  MXFP8 experts (they stay 8-bit). Checked by the `linear mxfp8` /
+  `mxfp8 e8m0` lines of `conformance::run`.
 - **NVFP4** (`LinearWeight::Nvfp4`, ModelOpt layout: packed E2M1 pairs,
   E4M3 scales per 16 columns, a float32 global): loads
   RadixArk/Qwen4-35B-A3B-NVFP4. Checked against the FP8 reference within a
@@ -378,7 +389,7 @@ SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8 \
 suite passes on FP8. Serve the 4-bit model with drafting:
 
 ```
-target/release/squatchserve --backend metal --mtp-drafts 1 --mtp-dir ~/models/Qwen4-35B-A3B-FP8 --models-dir ~/models --load <model name>
+target/release/squatchserve --backend metal --mtp-dir ~/models/Qwen4-35B-A3B-FP8 --models-dir ~/models --load <model name>
 ```
 
 **Speeds** (M5 Max, 4-bit Unsloth MLX), after night 2 (branch
@@ -386,8 +397,10 @@ target/release/squatchserve --backend metal --mtp-drafts 1 --mtp-dir ~/models/Qw
 (night 1: 64), 77 after 2,048 or 8,192 tokens (night 1: 58); drafting
 helps on code (sampled 92–94 vs 87–88 plain, greedy 93–96 vs 90) and
 repetitive text, but costs on chat (checking 2 rows still costs ~1.8× one
-row), so both `--mtp-drafts` and `--mtp-sampled-drafts` default to 0;
-use 1 for code-heavy work. Prompts: 2,048 tokens in 2.5 s, 8,192 in
+row). Since studio-speed-4 (merged 2026-12-09) Metal drafts adaptively by
+default (up to 3, greedy and sampled): plain decoding on chat, drafting on
+code. `--mtp-drafts N` / `--mtp-sampled-drafts N` give a fixed count
+instead (and turn adaptive off for that kind); `0` turns drafting off. Prompts: 2,048 tokens in 2.5 s, 8,192 in
 11.6 s (unchanged). FP8: 55 tok/s plain. Full numbers:
 `~/reports/studio-metal-night1.md` and `studio-metal-night2.md` on the
 Studio (not in the repo).
@@ -513,8 +526,9 @@ the output:
   only while the request runs alone and at most
   `Backend::invariant_rows() - 1` per step. Defaults per backend
   (`spec::default_drafts`): CUDA greedy 1 / sampled 0, ROCm and Vulkan 1 / 1,
-  Metal and CPU 0 / 0. On Metal, checking drafts still costs too much for
-  chat replies to gain. The MTP head is about 1.5 GB; `--no-mtp` skips it.
+  Metal adaptive up to 3 for both, CPU 0 / 0. On Metal a fixed draft still
+  costs too much for chat replies to gain, so adaptive drafting falls back
+  to plain decoding there. The MTP head is about 1.5 GB; `--no-mtp` skips it.
 - With sampling and a seed, drafting draws the random numbers differently,
   so a seeded request gives different (equally distributed) text with
   drafting on and off.

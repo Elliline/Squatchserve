@@ -1,3 +1,32 @@
+# merge-speed-2026-12-09: what was checked
+
+Branch `merge-speed-2026-12-09` is `rust-core` (5a4eb04) plus
+`sparky-speed-4` (c60ddd2, CUDA + the MXFP8 loader), `halo-speed-3`
+(b6c1ec0, ROCm + Vulkan) and `studio-speed-4` (b7bef1a, Metal + adaptive
+drafting), merged on Sparky with no conflicts. Results and speeds:
+`~/reports/squatchserve-merge-2026-12-09.md` on Sparky.
+
+New shared checks that now reach other backends:
+- `conformance::run` gained Sparky's `linear mxfp8`, `linear_unary mxfp8`
+  and `mxfp8 e8m0` lines: run `ops_match` on ROCm, Vulkan and Metal.
+- `conformance::batch_invariance` gained Halo's int4-expert and
+  `linear_unary` cases: run `small_batches_are_batch_invariant` on CUDA.
+- Metal drafts adaptively by default (up to 3).
+
+**Still to run on Sparky** (the GPU was held by the agent server on
+2026-12-09, so no CUDA test could create a context): `ops_match_the_cpu_backend`,
+`small_batches_are_batch_invariant`, `native_kernels_match_portable`, then the
+model tests one at a time, and the speed set:
+
+```
+cd ~/projects/Squatchserve/rust
+cargo test --release -p squatchserve-cuda --test reference -- --ignored --test-threads=1 ops_match_the_cpu_backend small_batches_are_batch_invariant native_kernels_match_portable
+```
+
+The merge-dec6 notes below are kept for their history.
+
+---
+
 # merge-dec6: checks for Halo and the Mac Studio
 
 Branch `merge-dec6` (github.com/Elliline/Squatchserve) is `rust-core` plus
