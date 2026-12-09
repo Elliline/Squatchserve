@@ -237,8 +237,20 @@ hyper-connection state bit for bit with plain forwarding
 ```
 cd ~/projects/Squatchserve/rust
 cargo build --release -p squatchserve-server --features cuda     # needs /usr/local/cuda (nvcc, cuBLAS)
-SQUATCHSERVE_CUDA_ARCH=compute_121 cargo build ...               # optional: PTX for GB10 directly
 ```
+
+The kernels are built into one fat binary with native code for both the
+AI Server's RTX 3090s (sm_86) and Sparky's GB10 (sm_121a), plus compute_80
+PTX that the driver JIT-compiles on any other GPU from Ampere on. The driver
+loads the code built for the card it runs on; the backend prints which on
+start (`cuda: NVIDIA GB10, kernels: native code for compute capability 12.1`).
+GB10's code converts FP8/FP4 weights with Blackwell's own instructions; the
+3090 code keeps the portable conversion. Both give the same bits.
+- `SQUATCHSERVE_CUDA_TARGETS=sm_86,sm_121a` (default) picks the native targets;
+  one this nvcc can't build is skipped with a warning (sm_121a needs CUDA 12.9+).
+- `SQUATCHSERVE_CUDA_KERNELS=portable` runs the compute_80 PTX instead (the
+  kernels as they were before sparky-speed-3), to compare or fall back.
+- Check what a build holds: `cuobjdump --list-elf --list-ptx target/release/build/squatchserve-cuda-*/out/kernels.fatbin`.
 
 **Run**
 

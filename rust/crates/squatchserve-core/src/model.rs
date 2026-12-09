@@ -628,7 +628,7 @@ impl Loader<'_> {
     fn expert_linear(&self, prefix: &str, out: usize, inp: usize, keep: bool) -> Result<LinearWeight> {
         if let Some((bits, group)) = self.weights.expert_quant().filter(|_| !keep) {
             let v = self.ck.get(&self.name(&format!("{prefix}.weight")))?;
-            if v.dtype == StDtype::F8E4M3 {
+            if v.dtype == StDtype::F8E4M3 && self.ck.contains(&self.name(&format!("{prefix}.weight_scale_inv"))) {
                 let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{prefix} is FP8 but config.json has no FP8 block size")))?;
                 let sv = self.ck.get(&self.name(&format!("{prefix}.weight_scale_inv")))?;
                 let sshape = [out.div_ceil(block[0]), inp.div_ceil(block[1])];
@@ -662,6 +662,7 @@ impl Loader<'_> {
         }
         match v.dtype {
             StDtype::BF16 => Ok(LinearWeight::Bf16(self.tensor(&wname, &[out, inp], DType::BF16)?)),
+            StDtype::F8E4M3 if !self.ck.contains(&sname) && self.ck.contains(&format!("{}.weight_scale", self.name(prefix))) => self.mxfp8(prefix, out, inp),
             StDtype::F8E4M3 => {
                 let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{wname} is FP8 but config.json has no FP8 block size")))?;
                 let sshape = [out.div_ceil(block[0]), inp.div_ceil(block[1])];
@@ -677,6 +678,27 @@ impl Loader<'_> {
             }
             other => Err(Error::model(format!("{wname} has unsupported dtype {other:?}"))),
         }
+    }
+
+    /// An MXFP8 linear weight (ModelOpt's mixed-precision builds): E4M3
+    /// `weight [out, in]` and E8M0 `weight_scale [out, in/32]`. Each scale
+    /// is a power of two, exact in float32, so this is a block-scaled FP8
+    /// weight with block `[1, 32]` that dequantizes to the same numbers.
+    fn mxfp8(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        use crate::numerics::{mxfp8_scales, MXFP8_GROUP};
+        let wname = format!("{prefix}.weight");
+        let sname = format!("{prefix}.weight_scale");
+        let w = self.ck.get_checked(&self.name(&wname), StDtype::F8E4M3, &[out, inp])?;
+        if inp % MXFP8_GROUP != 0 {
+            return Err(Error::model(format!("{wname}: MXFP8 needs the input size to be a multiple of {MXFP8_GROUP}")));
+        }
+        let sshape = [out, inp / MXFP8_GROUP];
+        let sv = self.ck.get(&self.name(&sname))?;
+        if sv.dtype != StDtype::U8 || sv.shape != sshape {
+            return Err(Error::model(format!("{sname} is {:?} {:?}, expected U8 (E8M0) {sshape:?}", sv.dtype, sv.shape)));
+        }
+        let scale = mxfp8_scales(sv.bytes(), w.bytes(), out, inp).map_err(|m| Error::model(format!("{sname}: {m}")))?;
+        Ok(LinearWeight::Fp8Block { w: self.tensor(&wname, &[out, inp], DType::U8)?, scale: self.be.upload(HostData::F32(&scale), &sshape)?, block: [1, MXFP8_GROUP] })
     }
 
     /// An NVFP4 linear weight (ModelOpt): packed `weight [out, in/2]`,
@@ -833,6 +855,19 @@ impl Loader<'_> {
                 up: self.expert_linear(&format!("{ep}.up_proj"), c.moe_intermediate, d, !small)?,
                 down: self.expert_linear(&format!("{ep}.down_proj"), d, c.moe_intermediate, true)?,
             });
+        }
+        // one FP8 layout per layer: a checkpoint mixing MXFP8 ([1, 32]) and
+        // block-scaled FP8 experts is refused (packed expert kernels take
+        // one block size for the whole layer)
+        let mixed = {
+            let mut blocks = experts.iter().flat_map(|e| [&e.gate, &e.up, &e.down]).filter_map(|w| match w {
+            LinearWeight::Fp8Block { block, .. } => Some(*block),
+            _ => None,
+        });
+            blocks.next().and_then(|b0| blocks.find(|b| *b != b0).map(|b| (b0, b)))
+        };
+        if let Some((b0, b)) = mixed {
+            return Err(Error::model(format!("{p}: experts mix FP8 blocks {b0:?} and {b:?}")));
         }
         Ok(MoeWeights {
             router: self.linear_exact(&format!("{p}.gate"), c.num_experts, d)?,

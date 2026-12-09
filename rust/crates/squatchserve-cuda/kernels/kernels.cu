@@ -6,6 +6,7 @@
 // sums are float32. Simple, readable kernels first; speed comes later.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <stdint.h>
 
 typedef __nv_bfloat16 bf16;
@@ -16,15 +17,48 @@ __device__ __forceinline__ float rb(float x) { return __bfloat162float(__float2b
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// Blackwell's own FP8 conversion: built into code for compute capability
+// 12.0 and up (in this build, GB10's sm_121a); the RTX 3090 image and the
+// portable compute_80 PTX keep the bit-twiddling version. Every E4M3 value is an FP16 value, so this
+// is exact too and gives the same bits.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define SS_NATIVE_FP8 1
+// two E4M3 bytes (low byte first) -> two floats (low byte in .x)
+__device__ __forceinline__ float2 e4m3x2_f2(uint32_t two) {
+    uint32_t h;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((unsigned short)(two & 0xFFFFu)));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+#endif
+
 // FP8 E4M3 (fn) -> float, exact.
 __device__ __forceinline__ float fp8_e4m3(uint8_t b) {
+#ifdef SS_NATIVE_FP8
+    return e4m3x2_f2(b).x;
+#else
     uint32_t sign = b >> 7, exp = (b >> 3) & 0xF, man = b & 0x7;
     float mag;
     if (exp == 0xF && man == 0x7) mag = __int_as_float(0x7fc00000);
     else if (exp == 0) mag = (float)man * (1.0f / 512.0f);
     else mag = __int_as_float(((exp + 120) << 23) | (man << 20));
     return sign ? -mag : mag;
+#endif
 }
+
+// Blackwell's own FP4 conversion. Built only into arch-specific sm_120a/sm_121a
+// code (in this build, GB10's sm_121a); the RTX 3090 image (sm_86) and the portable
+// compute_80 PTX keep the bit-twiddling e2m1f in fused.cu. Every E2M1 value is
+// an FP16 value, so the conversion is exact and the kernels give the same
+// bits either way (checked by the native_kernels_match_portable test).
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#define SS_NATIVE_FP4 1
+// two E2M1 values (one byte, low nibble first) -> two floats (low nibble in .x)
+__device__ __forceinline__ float2 e2m1x2_f2(uint32_t byte) {
+    uint32_t h;
+    asm("{\n\t.reg .b8 t;\n\tcvt.u8.u32 t, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, t;\n\t}" : "=r"(h) : "r"(byte));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+#endif
 
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);

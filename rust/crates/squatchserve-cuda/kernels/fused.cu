@@ -243,11 +243,21 @@ __device__ __forceinline__ float fp8_dot16(uint4 wv, float sc, const bf16* x, fl
     unpack8(xb, xf + 8);
 #pragma unroll
     for (int q = 0; q < 4; q++) {
+#ifdef SS_NATIVE_FP8
+        // one hardware conversion per two weights; same products, same order
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float2 w = e4m3x2_f2(ws[q] >> (16 * j));
+            acc = fmaf(xf[4 * q + 2 * j], rb(w.x * sc), acc);
+            acc = fmaf(xf[4 * q + 2 * j + 1], rb(w.y * sc), acc);
+        }
+#else
 #pragma unroll
         for (int e = 0; e < 4; e++) {
             float wv1 = rb(fp8_e4m3((ws[q] >> (8 * e)) & 0xFF) * sc);
             acc = fmaf(xf[4 * q + e], wv1, acc);
         }
+#endif
     }
     return acc;
 }
@@ -524,6 +534,70 @@ __global__ void idx_select(uint32_t* keys, const uint32_t* off, const float* sco
     for (uint32_t k = cg * gs + tid; k <= p; k += 256) keys[base + (size_t)budget * gs + (k - cg * gs)] = k;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// attn_split for head size 256 (8 values per lane) with its arrays at fixed
+// size, so they stay in registers: built from the sm_121a PTX, the general
+// version below keeps qv/acc in local memory (indexed by the runtime `per`)
+// and ran 4.5x slower than the JIT-compiled compute_80 code (2026-12-06).
+// The same operations in the same order as the per == 8 branch below, so the
+// same bits. Only in code for compute capability 12.0 and up (GB10's sm_121a
+// here); the 3090 and portable code are as before. (Keep the two copies in step.)
+__device__ __forceinline__ void attn_split_hd256(float* part, const bf16* q, const bf16* kc, const bf16* vc, const uint32_t* keys, uint32_t base,
+                                                 uint32_t a, uint32_t b, int i, int h, int kh, int heads, int hd, size_t qcols, size_t kcols,
+                                                 float scale, int splits, int s, int lane) {
+    float qv[8], acc[8];
+#pragma unroll
+    for (int e = 0; e < 8; e++) { qv[e] = b2f(q[i * qcols + (size_t)h * hd + lane * 8 + e]); acc[e] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    for (uint32_t kk = a; kk < b; kk += 8) {
+        int cnt = min(8u, b - kk);
+        float d[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            d[u] = -INFINITY;
+            if (u < cnt) {
+                size_t p = keys ? keys[base + kk + u] : kk + u;
+                float kf[8];
+                unpack8(*(const uint4*)(kc + p * kcols + (size_t)kh * hd + lane * 8), kf);
+                float x = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; e++) x = fmaf(qv[e], kf[e], x);
+                d[u] = x;
+            }
+        }
+        float mn = m;
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            if (u < cnt) {
+                d[u] = warp_sum(d[u]) * scale;
+                mn = fmaxf(mn, d[u]);
+            }
+        }
+        float corr = expf(m - mn);
+        l *= corr;
+#pragma unroll
+        for (int e = 0; e < 8; e++) acc[e] *= corr;
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            if (u < cnt) {
+                size_t p = keys ? keys[base + kk + u] : kk + u;
+                float vf[8];
+                unpack8(*(const uint4*)(vc + p * kcols + (size_t)kh * hd + lane * 8), vf);
+                float w = expf(d[u] - mn);
+#pragma unroll
+                for (int e = 0; e < 8; e++) acc[e] = fmaf(w, vf[e], acc[e]);
+                l += w;
+            }
+        }
+        m = mn;
+    }
+    float* o = part + (((size_t)i * heads + h) * splits + s) * (hd + 2);
+#pragma unroll
+    for (int e = 0; e < 8; e++) o[lane * 8 + e] = acc[e];
+    if (lane == 0) { o[hd] = m; o[hd + 1] = l; }
+}
+#endif
+
 // Split attention, part 1. grid (kv_heads, splits, n); one warp per query head sharing the
 // kv head (blockDim = 32 * heads/kv_heads). Query i's keys: keys[off[i]..off[i+1]) or, if
 // keys is null, positions 0..pos[i]. Split s takes keys [s*chunk, (s+1)*chunk) of that list;
@@ -539,6 +613,12 @@ __global__ void attn_split(float* part, const bf16* q, const bf16* kc, const bf1
     uint32_t base = keys ? off[i] : 0;
     uint32_t L = keys ? off[i + 1] - off[i] : pos[i] + 1;
     uint32_t a = (uint32_t)s * chunk, b = min(L, a + (uint32_t)chunk);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if (per == 8) {
+        attn_split_hd256(part, q, kc, vc, keys, base, a, b, i, h, kh, heads, hd, qcols, kcols, scale, splits, s, lane);
+        return;
+    }
+#endif
     float qv[MAX_PER], acc[MAX_PER];
     for (int e = 0; e < per; e++) { qv[e] = b2f(q[i * qcols + (size_t)h * hd + lane * per + e]); acc[e] = 0.0f; }
     float m = -INFINITY, l = 0.0f;
@@ -689,9 +769,18 @@ __global__ void moe_sort(int* sorted, int* tile_expert, int* tile_row0, int* til
 __device__ __forceinline__ void fp8x16_to_smem(bf16* dst, uint4 v, float sc) {
     const uint32_t ws[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-    for (int q = 0; q < 4; q++)
+    for (int q = 0; q < 4; q++) {
+#ifdef SS_NATIVE_FP8
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float2 w = e4m3x2_f2(ws[q] >> (16 * j));
+            *reinterpret_cast<__nv_bfloat162*>(dst + 4 * q + 2 * j) = __floats2bfloat162_rn(w.x * sc, w.y * sc);
+        }
+#else
 #pragma unroll
         for (int e = 0; e < 4; e++) dst[4 * q + e] = f2b(fp8_e4m3((ws[q] >> (8 * e)) & 0xFF) * sc);
+#endif
+    }
 }
 
 // gate+up+SwiGLU for every tile. grid (inter / GG_BN, max tiles), 128 threads.
@@ -827,8 +916,18 @@ __device__ __forceinline__ float fp4_dot16(uint2 wv, float sc, const bf16* x, fl
     unpack8(xb, xf + 8);
 #pragma unroll
     for (int q = 0; q < 2; q++) {
+#ifdef SS_NATIVE_FP4
+        // one hardware conversion per two weights; same products, same order
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float2 w = e2m1x2_f2((ws[q] >> (8 * j)) & 0xFFu);
+            acc = fmaf(xf[8 * q + 2 * j], rb(w.x * sc), acc);
+            acc = fmaf(xf[8 * q + 2 * j + 1], rb(w.y * sc), acc);
+        }
+#else
 #pragma unroll
         for (int e = 0; e < 8; e++) acc = fmaf(xf[8 * q + e], rb(e2m1f(ws[q] >> (4 * e)) * sc), acc);
+#endif
     }
     return acc;
 }
@@ -912,9 +1011,18 @@ __global__ void __launch_bounds__(256) moe_down_fp4(bf16* y, const bf16* a, cons
 __device__ __forceinline__ void fp4x16_to_smem(bf16* dst, uint2 v, float sc) {
     const uint32_t ws[2] = {v.x, v.y};
 #pragma unroll
-    for (int q = 0; q < 2; q++)
+    for (int q = 0; q < 2; q++) {
+#ifdef SS_NATIVE_FP4
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float2 w = e2m1x2_f2((ws[q] >> (8 * j)) & 0xFFu);
+            *reinterpret_cast<__nv_bfloat162*>(dst + 8 * q + 2 * j) = __floats2bfloat162_rn(w.x * sc, w.y * sc);
+        }
+#else
 #pragma unroll
         for (int e = 0; e < 8; e++) dst[8 * q + e] = f2b(e2m1f(ws[q] >> (4 * e)) * sc);
+#endif
+    }
 }
 
 // gate+up+SwiGLU for every tile. grid (inter / GG_BN, max tiles), 128 threads.

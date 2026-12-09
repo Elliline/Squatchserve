@@ -39,7 +39,25 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Native code for each target GPU plus compute_80 PTX (see build.rs); the
+/// driver loads the code built for this GPU. Aligned because the driver reads
+/// the fat binary's header in place.
+#[repr(C, align(16))]
+struct Align16<B: ?Sized>(B);
+static FATBIN: &Align16<[u8]> = &Align16(*include_bytes!(concat!(env!("OUT_DIR"), "/kernels.fatbin")));
+/// The portable build alone (compute_80 PTX, JIT-compiled by the driver):
+/// today's kernels on every GPU, for checks against the native code.
 static PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
+
+/// Which kernel image a backend loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelImage {
+    /// The fat binary: this GPU's native code if it was built for it (GB10,
+    /// RTX 3090), the compute_80 PTX otherwise. The default.
+    Native,
+    /// compute_80 PTX only, on every GPU (SQUATCHSERVE_CUDA_KERNELS=portable).
+    Portable,
+}
 
 fn check(r: CUresult, what: &str) -> Result<()> {
     if r == CUDA_SUCCESS {
@@ -243,6 +261,7 @@ pub struct CudaBackend {
     /// Small constant tables uploaded once (rotary frequencies), by content.
     consts: Mutex<HashMap<Vec<u32>, Arc<CudaBuf>>>,
     device_name: String,
+    kernels: KernelInfo,
 }
 
 #[derive(Clone)]
@@ -324,9 +343,59 @@ const FUNCS: [&str; 50] = [
     "attn_split", "attn_merge", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
 ];
 
+/// The kernel code a backend loaded, as the driver reports it.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelInfo {
+    pub image: KernelImage,
+    /// the GPU's compute capability, major * 10 + minor (GB10: 121, RTX 3090: 86)
+    pub device_cc: i32,
+    /// the PTX architecture the loaded code came from (121 on GB10's native
+    /// code, 86 on a 3090's, 80 when the compute_80 PTX was JIT-compiled)
+    pub ptx_version: i32,
+    /// the SASS architecture of the loaded code (the GPU's own, or a lower
+    /// minor version of it whose code it can run, e.g. sm_86 on an RTX 4090)
+    pub binary_version: i32,
+}
+
+/// The PTX architecture both images carry (build.rs, SQUATCHSERVE_CUDA_ARCH).
+const PTX_ARCH: &str = env!("SQUATCHSERVE_CUDA_PTX_ARCH");
+
+impl KernelInfo {
+    /// True when the GPU runs native code from the fat binary rather than the
+    /// JIT-compiled PTX.
+    pub fn native(&self) -> bool {
+        self.image == KernelImage::Native && PTX_ARCH.parse::<i32>().map_or(true, |p| self.ptx_version != p)
+    }
+
+    pub fn describe(&self) -> String {
+        let cc = |v: i32| format!("{}.{}", v / 10, v % 10);
+        if self.native() {
+            format!("kernels: native sm_{} code on compute capability {}", self.binary_version, cc(self.device_cc))
+        } else {
+            format!(
+                "kernels: compute_{} PTX JIT-compiled for compute capability {} ({} image)",
+                self.ptx_version,
+                cc(self.device_cc),
+                if self.image == KernelImage::Portable { "portable" } else { "no native code for this GPU in the" }
+            )
+        }
+    }
+}
+
 impl CudaBackend {
-    /// Open GPU `ordinal` and load the kernels.
+    /// Open GPU `ordinal` and load the kernels: the native image, or the
+    /// portable one if SQUATCHSERVE_CUDA_KERNELS=portable.
     pub fn new(ordinal: i32) -> Result<CudaBackend> {
+        let image = match std::env::var("SQUATCHSERVE_CUDA_KERNELS").as_deref() {
+            Ok("portable") => KernelImage::Portable,
+            Ok("native") | Err(_) => KernelImage::Native,
+            Ok(v) => return Err(Error::invalid(format!("SQUATCHSERVE_CUDA_KERNELS={v:?}: use native or portable"))),
+        };
+        Self::with_kernels(ordinal, image)
+    }
+
+    /// Open GPU `ordinal` with the given kernel image.
+    pub fn with_kernels(ordinal: i32, image: KernelImage) -> Result<CudaBackend> {
         // SAFETY: plain driver API calls with valid out-pointers.
         unsafe {
             check(cuInit(0), "init")?;
@@ -343,15 +412,31 @@ impl CudaBackend {
             let mut name = [0 as std::ffi::c_char; 256];
             check(cuDeviceGetName(name.as_mut_ptr(), 256, dev), "device name")?;
             let device_name = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
-            let ptx = CString::new(PTX).map_err(|_| Error::backend("PTX contains a NUL byte"))?;
+            let (mut major, mut minor) = (0, 0);
+            check(cuDeviceGetAttribute(&mut major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "compute capability")?;
+            check(cuDeviceGetAttribute(&mut minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev), "compute capability")?;
             let mut module = std::ptr::null_mut();
-            check(cuModuleLoadData(&mut module, ptx.as_ptr() as *const c_void), "load kernels")?;
+            match image {
+                KernelImage::Native => check(cuModuleLoadData(&mut module, FATBIN.0.as_ptr() as *const c_void), "load kernels")?,
+                KernelImage::Portable => {
+                    let ptx = CString::new(PTX).map_err(|_| Error::backend("PTX contains a NUL byte"))?;
+                    check(cuModuleLoadData(&mut module, ptx.as_ptr() as *const c_void), "load kernels")?
+                }
+            }
             let mut funcs = HashMap::new();
             for f in FUNCS {
                 let cname = CString::new(f).unwrap();
                 let mut func = std::ptr::null_mut();
                 check(cuModuleGetFunction(&mut func, module, cname.as_ptr()), f)?;
                 funcs.insert(f, func);
+            }
+            // what the driver actually loaded (any kernel: one image)
+            let (mut ptxv, mut binv) = (0, 0);
+            check(cuFuncGetAttribute(&mut ptxv, CU_FUNC_ATTRIBUTE_PTX_VERSION, funcs["moe_gateup_fp4"]), "kernel attributes")?;
+            check(cuFuncGetAttribute(&mut binv, CU_FUNC_ATTRIBUTE_BINARY_VERSION, funcs["moe_gateup_fp4"]), "kernel attributes")?;
+            let kernels = KernelInfo { image, device_cc: major * 10 + minor, ptx_version: ptxv, binary_version: binv };
+            if std::env::var_os("SQUATCHSERVE_QUIET").is_none() {
+                eprintln!("cuda: {device_name}, {}", kernels.describe());
             }
             let mut stream = std::ptr::null_mut();
             check(cuStreamCreate(&mut stream, CU_STREAM_NON_BLOCKING), "create stream")?;
@@ -368,8 +453,14 @@ impl CudaBackend {
                 ring: Mutex::new(Ring { host: host as *mut u8, size: RING_BYTES, pos: 0 }),
                 consts: Mutex::new(HashMap::new()),
                 device_name,
+                kernels,
             })
         }
+    }
+
+    /// Which kernels this backend runs (see [`KernelInfo`]).
+    pub fn kernels(&self) -> KernelInfo {
+        self.kernels
     }
 
     /// Start or stop the CUDA profiler's capture range (nsys
@@ -1044,8 +1135,17 @@ impl Backend for CudaBackend {
                     LinearWeight::Fp8Block { w, scale, block } => {
                         cols[2 * i].push(self.ptr(w)?);
                         cols[2 * i + 1].push(self.ptr(scale)?);
-                        if i == 0 {
+                        if i == 0 && meta.is_none() {
                             meta = Some((w.shape[0], w.shape[1], *block));
+                        }
+                        // the packed kernels use one block for every
+                        // projection: anything else (e.g. MXFP8 [1, 32]
+                        // next to 128x128) runs unpacked, each weight with
+                        // its own block
+                        let (m, k) = (w.shape[0], w.shape[1]);
+                        let fits = |b: [usize; 2]| b[0] > 0 && b[1] > 0 && scale.numel() >= m.div_ceil(b[0]) * k.div_ceil(b[1]);
+                        if meta.is_some_and(|(_, _, b)| b != *block) || !fits(*block) {
+                            all_fp8 = false;
                         }
                     }
                     _ => all_fp8 = false,

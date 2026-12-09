@@ -25,6 +25,10 @@ Run (about 3 minutes per backend):
 Optional settings:
 - `SQUATCHSERVE_QUALITY_MODES=q4` limits the formats tested.
 - `SQUATCHSERVE_QUALITY_OUT=file.json` writes the scores (for new baselines).
+- `SQUATCHSERVE_QUALITY_CHECKPOINTS=name=folder[,name=folder...]` also scores
+  other checkpoints of the same model (community quantizations such as an
+  NVFP4 build), each loaded as stored, against the same exact model; they
+  report as `ckpt:<name>`.
 - `SQUATCHSERVE_QUALITY_LLAMA=<dir>` also scores llama.cpp's Q4_K_M from its
   own logits. Make them once (about 1.2 GB, not checked in):
 

@@ -147,6 +147,41 @@ pub fn dequant_fp8(b: u8, scale: f32) -> f32 {
     round_bf16(fp8_e4m3_to_f32(b) * scale)
 }
 
+/// Elements per scale in an MXFP8 weight (OCP microscaling: E4M3 values,
+/// one E8M0 scale per 32 consecutive elements of a row).
+pub const MXFP8_GROUP: usize = 32;
+
+/// The float32 scales of an MXFP8 weight `[rows, cols]` (`w`, E4M3 bytes)
+/// from its E8M0 scale bytes `[rows, cols / 32]`: code `e` means `2^(e-127)`,
+/// exact in float32, so the weight becomes a block-scaled FP8 weight with
+/// block `[1, 32]` and dequantizes to the same numbers.
+///
+/// Refused: the NaN code 255; a code above 246 (448 · 2^120 would overflow
+/// bfloat16); and a code below 10 in a group that holds a nonzero weight
+/// (the smallest E4M3 value, 2^-9, times 2^(e-127) would be subnormal, which
+/// GPU conversions flush to zero; a group of zeros may carry any scale).
+pub fn mxfp8_scales(scale: &[u8], w: &[u8], rows: usize, cols: usize) -> Result<Vec<f32>, String> {
+    if cols % MXFP8_GROUP != 0 || scale.len() != rows * (cols / MXFP8_GROUP) || w.len() != rows * cols {
+        return Err(format!("MXFP8 sizes don't fit [{rows}, {cols}]: {} weight bytes, {} scales", w.len(), scale.len()));
+    }
+    scale
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let nonzero = || w[i * MXFP8_GROUP..(i + 1) * MXFP8_GROUP].iter().any(|b| b & 0x7F != 0);
+            if e == 255 {
+                Err(format!("scale {i} is NaN (E8M0 code 255)"))
+            } else if e > 246 {
+                Err(format!("scale {i} is 2^{} (too large)", e as i32 - 127))
+            } else if e < 10 && nonzero() {
+                Err(format!("scale {i} is 2^{} on nonzero weights (too small)", e as i32 - 127))
+            } else {
+                Ok(f32::from_bits(if e == 0 { 1 << 22 } else { (e as u32) << 23 }))
+            }
+        })
+        .collect()
+}
+
 /// SiLU in float32 (x * sigmoid(x)), the way PyTorch computes it.
 #[inline(always)]
 pub fn silu(x: f32) -> f32 {
@@ -246,5 +281,38 @@ mod fp8_encode_tests {
             }
         }
         assert_eq!(f32_to_fp8_e4m3(1000.0), 0x7E);
+    }
+}
+
+#[cfg(test)]
+mod mxfp8_tests {
+    use super::*;
+    #[test]
+    fn e8m0_codes_decode_to_exact_powers_of_two() {
+        let w = vec![0x38u8; 32 * 4]; // 1.0 everywhere
+        let s = mxfp8_scales(&[127, 120, 10, 246], &w, 1, 128).unwrap();
+        assert_eq!(s, vec![1.0, 2f32.powi(-7), 2f32.powi(-117), 2f32.powi(119)]);
+        // the dequantized weight is exactly the E4M3 value times the scale
+        assert_eq!(dequant_fp8(0x38, s[1]), 2f32.powi(-7));
+        assert_eq!(dequant_fp8(0xB8 /* -1.0 */, s[0]), -1.0);
+    }
+    #[test]
+    fn zero_code_only_on_all_zero_groups() {
+        let mut w = vec![0u8; 64];
+        w[32] = 0x80; // -0.0 counts as zero
+        let s = mxfp8_scales(&[0, 0], &w, 1, 64).unwrap();
+        assert_eq!(s[0], 2f32.powi(-127));
+        w[40] = 0x01;
+        let e = mxfp8_scales(&[0, 0], &w, 1, 64).unwrap_err();
+        assert!(e.contains("scale 1") && e.contains("too small"), "{e}");
+    }
+    #[test]
+    fn bad_codes_and_sizes_refused() {
+        let w = vec![0x38u8; 32];
+        assert!(mxfp8_scales(&[255], &w, 1, 32).unwrap_err().contains("NaN"));
+        assert!(mxfp8_scales(&[247], &w, 1, 32).unwrap_err().contains("too large"));
+        assert!(mxfp8_scales(&[9], &w, 1, 32).unwrap_err().contains("too small"));
+        assert!(mxfp8_scales(&[127], &w, 1, 33).is_err());
+        assert!(mxfp8_scales(&[127, 127], &w, 1, 32).is_err());
     }
 }
