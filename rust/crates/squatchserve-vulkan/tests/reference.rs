@@ -157,3 +157,122 @@ fn mtp_sampled_drafting_matches_plain_sampling() {
     let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
 }
+
+/// silu and sigmoid (the shaders' own exp and division) bit for bit against
+/// the CPU, over the whole bf16 range: every finite bf16 value, ±inf and
+/// both zeros, except denormal inputs (the GPU flushes float32 denormals
+/// to zero; activations never get that small). Results that are
+/// themselves denormal (silu below about -87) are compared as zero
+/// for the same reason, and so is silu of the smallest normal inputs
+/// (|x| < 2^-124), whose float32 result x/2 is denormal before the bf16
+/// rounding. Everything else must match exactly: -0, the overflow edge
+/// (|x| > 88.7, where e^-x is inf and a careless division turns 0 · inf
+/// into NaN, as it once did) and silu near -88, where the divisor is so
+/// large that its reciprocal is denormal (div_rn scales it first).
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn silu_sigmoid_match_the_cpu_everywhere() {
+    use squatchserve_core::backend::{Backend, HostData, Unary};
+    let gpu = squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let bits: Vec<u16> = (0..=u16::MAX).filter(|&b| ((b & 0x7F80) != 0x7F80 || (b & 0x7F) == 0) && ((b & 0x7F80) != 0 || (b & 0x7F) == 0)).collect();
+    let flush = |v: f32| if v.is_subnormal() { 0.0f32.copysign(v) } else { v };
+    for op in [Unary::Silu, Unary::Sigmoid] {
+        let (xg, xc) = (gpu.upload(HostData::Bf16(&bits), &[1, bits.len()]).unwrap(), cpu.upload(HostData::Bf16(&bits), &[1, bits.len()]).unwrap());
+        let g = gpu.to_host_f32(&gpu.unary(&xg, op).unwrap()).unwrap();
+        let c = cpu.to_host_f32(&cpu.unary(&xc, op).unwrap()).unwrap();
+        let bad: Vec<(u16, f32, f32)> = bits.iter().zip(g.iter().zip(&c)).filter(|(_, (a, b))| flush(**a).to_bits() != flush(**b).to_bits()).map(|(&x, (&a, &b))| (x, a, b)).collect();
+        eprintln!("{op:?}: {} of {} inputs differ; first: {:?}", bad.len(), bits.len(), bad.iter().take(8).map(|&(x, a, b)| (squatchserve_core::numerics::bf16_to_f32(x), a, b)).collect::<Vec<_>>());
+        assert!(bad.iter().all(|&(_, a, b)| !a.is_nan() && !b.is_nan()), "{op:?}: NaN");
+        let tiny = |x: u16| squatchserve_core::numerics::bf16_to_f32(x).abs() < 2.0f32.powi(-124);
+        let real: Vec<_> = bad.iter().filter(|&&(x, a, _)| !(op == Unary::Silu && tiny(x) && a == 0.0)).collect();
+        assert!(real.is_empty(), "{op:?}: {} inputs round differently from the CPU: {real:?}", real.len());
+    }
+}
+
+/// `linear_unary` with the chain fused into the matrix-vector kernels
+/// (halo-speed-3) gives the same bits as `linear` followed by a separate
+/// `unary_chain`, for bf16, int8 and int4 weights, 1-8 rows, and the chains
+/// the model uses (hyper-connection reads, the shared expert's gate).
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn linear_unary_fused_matches_separate() {
+    use squatchserve_core::backend::{Backend, HostData, LinearWeight, Unary};
+    let gpu = squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU");
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let bf = |v: f32| squatchserve_core::numerics::f32_to_bf16_bits(v);
+    let chains: [&[Unary]; 4] = [
+        &[Unary::Scale(0.25), Unary::Sigmoid, Unary::Scale(2.0)],
+        &[Unary::Scale(0.25), Unary::Silu],
+        &[Unary::Sigmoid],
+        &[Unary::Silu, Unary::Scale(3.0)],
+    ];
+    let mut checked = 0;
+    for &(m, k) in &[(8usize, 8192usize), (256, 2048), (1, 2048), (2048, 512), (8192, 256)] {
+        let wv: Vec<u16> = (0..m * k).map(|_| bf(rnd() * 0.08)).collect();
+        let wbytes: Vec<u8> = wv.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut weights = vec![("bf16", LinearWeight::Bf16(gpu.upload(HostData::Bf16(&wv), &[m, k]).unwrap()))];
+        for bits in [8u32, 4] {
+            let (q, sc) = squatchserve_core::model::quantize_int(&wbytes, m, k, bits, 128);
+            let w = LinearWeight::Quant {
+                w: gpu.upload(HostData::U8(&q), &[m, q.len() / m]).unwrap(),
+                scale: gpu.upload(HostData::F32(&sc), &[m, k / 128]).unwrap(),
+                bits,
+                group: 128,
+                cols: k,
+            };
+            weights.push((if bits == 8 { "int8" } else { "int4" }, w));
+        }
+        for (name, w) in &weights {
+            for n in 1..=8usize {
+                let xv: Vec<u16> = (0..n * k).map(|_| bf(rnd() * 4.0)).collect();
+                let x = gpu.upload(HostData::Bf16(&xv), &[n, k]).unwrap();
+                for ops in chains {
+                    let fused = gpu.to_host_f32(&gpu.linear_unary(&x, w, ops).unwrap()).unwrap();
+                    let sep = gpu.to_host_f32(&gpu.unary_chain(&gpu.linear(&x, w).unwrap(), ops).unwrap()).unwrap();
+                    let diff = fused.iter().zip(&sep).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(diff, 0, "{name} {m}x{k}, {n} row(s), {ops:?}: {diff} of {} values differ", fused.len());
+                    checked += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{checked} cases, all bit for bit the same");
+}
+
+/// Up to `invariant_rows()` rows at once give, bit for bit, what each row
+/// gives alone (the fused ops, both expert kinds, DeltaNet and attention
+/// token by token): what MTP verification relies on.
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn small_batches_are_batch_invariant() {
+    use squatchserve_core::backend::Backend;
+    let gpu: Arc<dyn Backend> = Arc::new(squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU"));
+    for rows in 2..=gpu.invariant_rows() {
+        let results = squatchserve_core::conformance::batch_invariance(gpu.clone(), rows).unwrap();
+        eprintln!("{rows} rows:\n{}", squatchserve_core::conformance::report(&results));
+        assert!(results.iter().all(|r| r.ok), "{rows} rows at once give different bits than one at a time");
+    }
+    // an FP8 linear runs one "route" per row, all on one weight: 8 rows at
+    // once, each row summed exactly as alone
+    use squatchserve_core::backend::{HostData, LinearWeight};
+    let (m, k) = (512usize, 2048usize);
+    let w: Vec<u8> = (0..m * k).map(|i| ((i * 37 + i / 7) % 251) as u8 & 0x7E).collect();
+    let sc: Vec<f32> = (0..(m / 128) * (k / 128)).map(|i| 0.01 + 0.001 * i as f32).collect();
+    let lw = LinearWeight::Fp8Block { w: gpu.upload(HostData::U8(&w), &[m, k]).unwrap(), scale: gpu.upload(HostData::F32(&sc), &[m / 128, k / 128]).unwrap(), block: [128, 128] };
+    let xs: Vec<u16> = (0..8 * k).map(|i| squatchserve_core::numerics::f32_to_bf16_bits(((i * 7919) % 1000) as f32 / 250.0 - 2.0)).collect();
+    let x = gpu.upload(HostData::Bf16(&xs), &[8, k]).unwrap();
+    let all = gpu.to_host_f32(&gpu.linear(&x, &lw).unwrap()).unwrap();
+    for r in 0..8 {
+        let xr = gpu.upload(HostData::Bf16(&xs[r * k..(r + 1) * k]), &[1, k]).unwrap();
+        let one = gpu.to_host_f32(&gpu.linear(&xr, &lw).unwrap()).unwrap();
+        assert!(one.iter().zip(&all[r * m..(r + 1) * m]).all(|(a, b)| a.to_bits() == b.to_bits()), "fp8 linear, 8 rows: row {r} differs from the row alone");
+    }
+    eprintln!("fp8 linear, 8 rows at once: every row bit for bit as alone");
+}

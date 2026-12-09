@@ -87,8 +87,11 @@ B="cargo run --release -p squatchserve-metal --example bench --"
    after ... s". Before the fix it stopped while loading with the
    `shared_expert_gate` shape error.
 2. **Metal op test** (fix 2):
-   `cargo test --release -p squatchserve-metal ops_match -- --ignored --nocapture --test-threads=1`
-   Expected: `test result: ok`. One line `moe nvfp4 vs ref` says
+   `cargo test --release -p squatchserve-metal ops_match -- --nocapture --test-threads=1`
+   (no `--ignored`: on macOS the Metal op tests are ordinary tests, so
+   `--ignored` runs 0 of them and passes without checking anything.)
+   Expected: `test result: ok. 2 passed` (`ops_match_the_cpu_backend` and
+   `mlx_quantized_ops_match_the_cpu_backend`). One line `moe nvfp4 vs ref` says
    "skipped: the metal backend doesn't support NVFP4 experts (CUDA runs
    them)" (not ERROR). Every other line "ok", as before.
 3. **4-bit tolerance** (the Studio's quality check, 4-bit vs FP8):
@@ -128,9 +131,11 @@ export SQUATCHSERVE_MODEL_DIR=~/models/Qwen4-35B-A3B-FP8
    ```
    Expected: one `moe nvfp4 vs ref` line saying "skipped: the rocm (or
    vulkan) backend doesn't support NVFP4 experts (CUDA runs them)".
-   ROCm: `test result: ok`. Vulkan: the same three MoE lines above the
-   limit as on halo-speed (explained in its README) and nothing else; no
-   NVFP4 failure.
+   ROCm and Vulkan: `test result: ok`, every line "ok"; no NVFP4
+   failure. (Vulkan used to flag 4 MoE lines, not the 3 this file said:
+   `moe_experts 40 tokens`, `moe_routed 1 tokens`, `moe_routed 40 tokens`
+   and `moe 12 rows vs ref`. Fixed on halo-speed-3: they came from GLSL's
+   inexact `exp` and `/` in silu, see the Vulkan README.)
 2. **First word with 1 draft after 2,048 tokens** (fix 3), each backend
    on its own:
    ```
@@ -243,9 +248,10 @@ cargo test --release -p squatchserve-rocm ops_match -- --ignored --nocapture --t
 cargo test --release -p squatchserve-vulkan ops_match -- --ignored --nocapture --test-threads=1
 ```
 
-Expected: ROCm all `ok`. Vulkan as on halo-speed: three MoE lines above
-the limit (explained in its README), so `ops_match` is not green there;
-nothing else may be new. The merge added conformance checks for the
+Expected: ROCm and Vulkan all `ok` (`test result: ok`). Before
+halo-speed-3, Vulkan flagged 4 MoE lines (`moe_experts 40 tokens`,
+`moe_routed 1 tokens`, `moe_routed 40 tokens`, `moe 12 rows vs ref`);
+they came from inexact silu arithmetic, fixed there (Vulkan README). The merge added conformance checks for the
 `linear_unary` default and the Studio's affine weights (`run_affine`):
 look for any new failing line and compare with the halo-speed run.
 

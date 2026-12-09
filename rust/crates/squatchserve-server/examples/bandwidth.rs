@@ -1,0 +1,81 @@
+//! Memory bandwidth as decoding sees it: one-row linears over weights far
+//! larger than any cache, timed by the wall clock (work queued, then one
+//! read-back), on any backend this build has.
+//!
+//!   cargo run --release -p squatchserve-server --features rocm,vulkan --example bandwidth -- --backend vulkan
+//!
+//! Prints GB/s of weight bytes read, and microseconds per call, for bf16
+//! (2 bytes per value), FP8 and int8 (1 byte, the q4 mix's dense layers)
+//! weights, for the shapes decoding uses.
+
+use squatchserve_core::backend::{HostData, LinearWeight};
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let backend = args.iter().position(|a| a == "--backend").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "auto".into());
+    let be = squatchserve_server::backends::create(&backend).unwrap_or_else(|e| panic!("backend {backend}: {e}"));
+    println!("# {backend}: {}", be.name());
+    // (rows, cols): the experts' gate/up and down, DeltaNet's qkv, the output layer
+    let shapes = [
+        (32usize, 2048usize, "deltanet a/b 32x2048"),
+        (256, 2048, "router 256x2048"),
+        (512, 2048, "expert gate/up 512x2048"),
+        (2048, 512, "expert down 2048x512"),
+        (2048, 2048, "2048x2048"),
+        (4096, 2048, "deltanet z 4096x2048"),
+        (2048, 4096, "deltanet out 2048x4096"),
+        (8192, 2048, "qkv 8192x2048"),
+        (248320, 2048, "lm_head 248320x2048"),
+    ];
+    for &(m, k, what) in &shapes {
+        for kind in ["bf16", "fp8", "int8"] {
+            let (fp8, int8) = (kind == "fp8", kind == "int8");
+            let bytes_per = if fp8 || int8 { 1 } else { 2 };
+            let one = m * k * bytes_per;
+            let copies = (2usize << 30).div_ceil(one).max(2); // ~2 GB of weights
+            let ws: Vec<LinearWeight> = (0..copies)
+                .map(|i| {
+                    if int8 {
+                        let b: Vec<u8> = (0..m * k).map(|j| ((i * 31 + j * 7) % 200) as u8).collect();
+                        let sc = vec![0.01f32; m * k.div_ceil(128)];
+                        LinearWeight::Quant {
+                            w: be.upload(HostData::U8(&b), &[m, k]).unwrap(),
+                            scale: be.upload(HostData::F32(&sc), &[m, k.div_ceil(128)]).unwrap(),
+                            bits: 8,
+                            group: 128,
+                            cols: k,
+                        }
+                    } else if fp8 {
+                        let b: Vec<u8> = (0..m * k).map(|j| ((i * 31 + j * 7) % 120) as u8).collect();
+                        let sc = vec![0.01f32; m.div_ceil(128) * k.div_ceil(128)];
+                        LinearWeight::Fp8Block {
+                            w: be.upload(HostData::U8(&b), &[m, k]).unwrap(),
+                            scale: be.upload(HostData::F32(&sc), &[m.div_ceil(128), k.div_ceil(128)]).unwrap(),
+                            block: [128, 128],
+                        }
+                    } else {
+                        LinearWeight::Bf16(be.upload(HostData::Bf16(&vec![0x3c00u16; m * k]), &[m, k]).unwrap())
+                    }
+                })
+                .collect();
+            let x = be.upload(HostData::Bf16(&vec![0x3f80u16; k]), &[1, k]).unwrap();
+            let mut best = 0f64;
+            let mut best_us = f64::MAX;
+            for _ in 0..3 {
+                let mut last = None;
+                let t = Instant::now();
+                for _ in 0..3 {
+                    for w in &ws {
+                        last = Some(be.linear(&x, w).unwrap());
+                    }
+                }
+                be.to_host_f32(&last.unwrap()).unwrap();
+                let s = t.elapsed().as_secs_f64();
+                best = best.max((3 * copies * one) as f64 / s / 1e9);
+                best_us = best_us.min(1e6 * s / (3 * copies) as f64);
+            }
+            println!("{what:<26} {kind:<4} {copies:>5} copies: {best:>6.1} GB/s, {best_us:>8.1} us per call");
+        }
+    }
+}

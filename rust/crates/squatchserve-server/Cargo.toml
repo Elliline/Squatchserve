@@ -30,3 +30,8 @@ squatchserve-metal = { workspace = true, optional = true }
 tiny_http.workspace = true
 sha2.workspace = true
 sha1.workspace = true
+
+# Vulkan only (uses the Vulkan backend's own profiler)
+[[example]]
+name = "vkgaps"
+required-features = ["vulkan"]

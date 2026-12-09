@@ -198,8 +198,38 @@ impl VulkanBackend {
         self.gpu.dispatch(name, groups, args)
     }
 
-    /// y[n, m] = x[n, k] · w[m, k]ᵀ for bf16 weights.
-    fn linear_bf16(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
+    /// The push constants of an elementwise chain fused into a
+    /// matrix-vector kernel (`epi_chain` in kernels.comp): count, then
+    /// (op, constant) for 3 slots. None if the chain can't be fused.
+    fn epi_args(epi: &[Unary]) -> Option<[Arg; 7]> {
+        if epi.len() > 3 {
+            return None;
+        }
+        let mut a = [Arg::U(epi.len() as u32), Arg::U(0), Arg::F(0.0), Arg::U(0), Arg::F(0.0), Arg::U(0), Arg::F(0.0)];
+        for (i, op) in epi.iter().enumerate() {
+            let (code, c) = match op {
+                Unary::Silu => (0, 0.0),
+                Unary::Sigmoid => (1, 0.0),
+                Unary::Scale(c) => (2, *c),
+            };
+            a[1 + 2 * i] = Arg::U(code);
+            a[2 + 2 * i] = Arg::F(c);
+        }
+        Some(a)
+    }
+
+    /// `epi_args` of `epi`, or of no chain when it can't be fused; and
+    /// whether a non-empty chain was fused.
+    fn epi_or_none(epi: &[Unary]) -> ([Arg; 7], bool) {
+        match Self::epi_args(epi) {
+            Some(e) => (e, !epi.is_empty()),
+            None => (Self::epi_args(&[]).expect("an empty chain"), false),
+        }
+    }
+
+    /// y[n, m] = x[n, k] · w[m, k]ᵀ for bf16 weights, then the chain `epi`
+    /// if the matrix-vector kernel runs (returns whether it did).
+    fn linear_bf16(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64, epi: &[Unary]) -> Result<bool> {
         if n <= GEMV_MAX_ROWS && k.is_multiple_of(8) {
             let name = match n {
                 1 => "gemv_n1",
@@ -210,15 +240,23 @@ impl VulkanBackend {
             // One output row per workgroup, its k range split over all 8
             // subgroups: measured fastest for every weight shape of the model
             // (226-239 GB/s from memory on Halo).
-            return self.launch(name, grid2(m), &[Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(1)]);
+            let (e, fused) = Self::epi_or_none(epi);
+            let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(1)];
+            args.extend(e);
+            self.launch(name, grid2(m), &args)?;
+            return Ok(fused);
         }
-        self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false, (0, 0))
+        self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false, (0, 0))?;
+        Ok(false)
     }
 
     /// FP8 matrix-vector products, one per route: `out[r] = W_{experts[r]} · x[rows[r]]`.
     /// `rows`/`experts` are staged u32 arrays; `wtab`/`stab` per-expert pointer tables.
     #[allow(clippy::too_many_arguments)]
     fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2]) -> Result<()> {
+        if routes == 0 {
+            return Ok(());
+        }
         if k.is_multiple_of(16) && block[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
             let r = fp8_rows_per_group(m);
             return self.launch(
@@ -238,6 +276,9 @@ impl VulkanBackend {
     /// `which` 0 gate, 1 up, 2 down.
     #[allow(clippy::too_many_arguments)]
     fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize) -> Result<()> {
+        if routes == 0 {
+            return Ok(());
+        }
         let (wt, st, m, k) = match which {
             0 => (&pe.gate_w, &pe.gate_s, pe.inter, pe.hidden),
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
@@ -561,7 +602,10 @@ impl VulkanBackend {
         )
     }
 
-    fn linear_into(&self, x: u64, n: usize, w: &LinearWeight, y: u64) -> Result<()> {
+    /// `y = x · wᵀ`; with a non-empty `epi`, also the chain `epi` applied
+    /// in place when the kernel can (returns whether it did; if not, the
+    /// caller applies it).
+    fn linear_into(&self, x: u64, n: usize, w: &LinearWeight, y: u64, epi: &[Unary]) -> Result<bool> {
         let (m, k) = (w.out_features(), w.in_features());
         let cm = self.gpu.sh.coopmat && n >= CM_MIN_ROWS && k.is_multiple_of(32);
         match w {
@@ -574,17 +618,17 @@ impl VulkanBackend {
                         WeightExp::Row(b) => (0, 0, b),
                         WeightExp::Block(b) => (2, 128, b),
                     };
-                    return self.gemm_cm(false, y, x, xe.addr(), self.ptr(t)?, 0, n, m, k, kind, group, 1, wb.addr(), None, 0);
+                    return self.gemm_cm(false, y, x, xe.addr(), self.ptr(t)?, 0, n, m, k, kind, group, 1, wb.addr(), None, 0).map(|_| false);
                 }
-                self.linear_bf16(x, n, k, self.ptr(t)?, m, y)
+                self.linear_bf16(x, n, k, self.ptr(t)?, m, y, epi)
             }
             LinearWeight::Fp8Block { w, scale, block } if cm && block[1].is_multiple_of(32) && block[0] > 0 => {
                 let xe = self.row_scale(x, n, k)?;
-                self.gemm_cm(false, y, x, xe.addr(), self.ptr(w)?, self.ptr(scale)?, n, m, k, 1, block[1], block[0], 0, None, 0)
+                self.gemm_cm(false, y, x, xe.addr(), self.ptr(w)?, self.ptr(scale)?, n, m, k, 1, block[1], block[0], 0, None, 0).map(|_| false)
             }
             LinearWeight::Quant { w, scale, bits, group, cols } if cm && (*bits == 8 || *bits == 4) && *cols == k && group.is_multiple_of(32) && k.is_multiple_of(*group) => {
                 let xe = self.row_scale(x, n, k)?;
-                self.gemm_cm(false, y, x, xe.addr(), self.ptr(w)?, self.ptr(scale)?, n, m, k, *bits, *group, 1, 0, None, 0)
+                self.gemm_cm(false, y, x, xe.addr(), self.ptr(w)?, self.ptr(scale)?, n, m, k, *bits, *group, 1, 0, None, 0).map(|_| false)
             }
             LinearWeight::Fp8Block { w, scale, block } => {
                 if n <= ROUTE_GEMV_MAX && k % 4 == 0 && block[1] % 4 == 0 {
@@ -594,9 +638,9 @@ impl VulkanBackend {
                     let rows: Vec<u32> = (0..n as u32).collect();
                     let rowb = self.stage(&bytes_u32(&rows))?;
                     let expb = self.stage(&bytes_u32(&vec![0u32; n]))?;
-                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block);
+                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block).map(|_| false);
                 }
-                self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true, (0, 0))
+                self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true, (0, 0)).map(|_| false)
             }
             LinearWeight::Quant { w, scale, bits, group, cols } => {
                 let per = if *bits == 8 { 16 } else { 32 };
@@ -615,9 +659,13 @@ impl VulkanBackend {
                         _ => "qgemv4_n8",
                     };
                     let r = quant_rows_per_group(k / per);
-                    return self.launch(name, grid2(m.div_ceil(r)), &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(*group as u32), Arg::U(r as u32)]);
+                    let (e, fused) = Self::epi_or_none(epi);
+                    let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(*group as u32), Arg::U(r as u32)];
+                    args.extend(e);
+                    self.launch(name, grid2(m.div_ceil(r)), &args)?;
+                    return Ok(fused);
                 }
-                self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group))
+                self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group)).map(|_| false)
             }
         }
     }
@@ -631,7 +679,8 @@ impl Backend for VulkanBackend {
     /// on bf16), the rollback test was exact for 1-3 drafts, and the sampled
     /// drafting test passed for 1-3 drafts. For 3-4 rows the linears use the
     /// 4-row kernels (`gemv_n4` for bf16, `qgemv8_n4`/`qgemv4_n4` for q8/q4),
-    /// fp8 and the experts one route per row; q8 and fp8 match by reading
+    /// fp8 and the experts one route per row (checked bit for bit by
+    /// `small_batches_are_batch_invariant`); q8 and fp8 match by reading
     /// the kernels, not by a run. It relies on top_k * 4 <= ROUTE_GEMV_MAX
     /// and k % 8 == 0 (true for Qwen4-35B-A3B).
     fn invariant_rows(&self) -> usize {
@@ -800,8 +849,23 @@ impl Backend for VulkanBackend {
             return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
         }
         let out = self.act(&[n, w.out_features()])?;
-        self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?)?;
+        self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?, &[])?;
         Ok(out)
+    }
+
+    /// The chain runs in the matrix-vector kernels' store when they are
+    /// used (decoding shapes): one dispatch instead of two, the same bits
+    /// (see `epi_chain`). Otherwise a separate `unary_chain`.
+    fn linear_unary(&self, x: &Tensor, w: &LinearWeight, ops: &[Unary]) -> Result<Tensor> {
+        let (n, k) = shape2(x);
+        if k != w.in_features() {
+            return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
+        }
+        let out = self.act(&[n, w.out_features()])?;
+        if self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?, ops)? || ops.is_empty() {
+            return Ok(out);
+        }
+        self.unary_chain(&out, ops)
     }
 
     fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> {
@@ -838,8 +902,14 @@ impl Backend for VulkanBackend {
     }
 
     fn unary_chain(&self, x: &Tensor, ops: &[Unary]) -> Result<Tensor> {
-        if ops.is_empty() || ops.len() > 3 {
-            return Err(Error::backend("unary_chain: 1 to 3 ops"));
+        if ops.len() > 3 {
+            // the kernel takes 3 ops; a chain rounds between ops exactly as
+            // separate calls do, so longer ones run in pieces
+            let first = self.unary_chain(x, &ops[..3])?;
+            return self.unary_chain(&first, &ops[3..]);
+        }
+        if ops.is_empty() {
+            return Err(Error::backend("unary_chain: at least 1 op"));
         }
         let n = x.numel();
         let out = self.act(&x.shape)?;

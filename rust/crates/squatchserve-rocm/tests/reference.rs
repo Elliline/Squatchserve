@@ -98,3 +98,90 @@ fn mtp_sampled_drafting_matches_plain_sampling() {
     let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
 }
+
+/// `linear_unary` with the chain fused into the matrix-vector kernels
+/// (halo-speed-3) gives the same bits as `linear` followed by a separate
+/// `unary_chain`, for bf16, int8 and int4 weights, 1-8 rows, and the chains
+/// the model uses (hyper-connection reads, the shared expert's gate).
+#[test]
+#[ignore = "needs the ROCm device"]
+fn linear_unary_fused_matches_separate() {
+    use squatchserve_core::backend::{Backend, HostData, LinearWeight, Unary};
+    let gpu = squatchserve_rocm::RocmBackend::new().expect("open the ROCm device");
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let bf = |v: f32| squatchserve_core::numerics::f32_to_bf16_bits(v);
+    let chains: [&[Unary]; 4] = [
+        &[Unary::Scale(0.25), Unary::Sigmoid, Unary::Scale(2.0)],
+        &[Unary::Scale(0.25), Unary::Silu],
+        &[Unary::Sigmoid],
+        &[Unary::Silu, Unary::Scale(3.0)],
+    ];
+    let mut checked = 0;
+    for &(m, k) in &[(8usize, 8192usize), (256, 2048), (1, 2048), (2048, 512), (8192, 256)] {
+        let wv: Vec<u16> = (0..m * k).map(|_| bf(rnd() * 0.08)).collect();
+        let wbytes: Vec<u8> = wv.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut weights = vec![("bf16", LinearWeight::Bf16(gpu.upload(HostData::Bf16(&wv), &[m, k]).unwrap()))];
+        for bits in [8u32, 4] {
+            let (q, sc) = squatchserve_core::model::quantize_int(&wbytes, m, k, bits, 128);
+            let w = LinearWeight::Quant {
+                w: gpu.upload(HostData::U8(&q), &[m, q.len() / m]).unwrap(),
+                scale: gpu.upload(HostData::F32(&sc), &[m, k / 128]).unwrap(),
+                bits,
+                group: 128,
+                cols: k,
+            };
+            weights.push((if bits == 8 { "int8" } else { "int4" }, w));
+        }
+        for (name, w) in &weights {
+            for n in 1..=8usize {
+                let xv: Vec<u16> = (0..n * k).map(|_| bf(rnd() * 4.0)).collect();
+                let x = gpu.upload(HostData::Bf16(&xv), &[n, k]).unwrap();
+                for ops in chains {
+                    let fused = gpu.to_host_f32(&gpu.linear_unary(&x, w, ops).unwrap()).unwrap();
+                    let sep = gpu.to_host_f32(&gpu.unary_chain(&gpu.linear(&x, w).unwrap(), ops).unwrap()).unwrap();
+                    let diff = fused.iter().zip(&sep).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(diff, 0, "{name} {m}x{k}, {n} row(s), {ops:?}: {diff} of {} values differ", fused.len());
+                    checked += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{checked} cases, all bit for bit the same");
+}
+
+/// Up to `invariant_rows()` rows at once give, bit for bit, what each row
+/// gives alone (the fused ops, both expert kinds, DeltaNet and attention
+/// token by token): what MTP verification relies on.
+#[test]
+#[ignore = "needs the ROCm device"]
+fn small_batches_are_batch_invariant() {
+    use squatchserve_core::backend::Backend;
+    let gpu: Arc<dyn Backend> = Arc::new(squatchserve_rocm::RocmBackend::new().expect("open the ROCm device"));
+    for rows in 2..=gpu.invariant_rows() {
+        let results = squatchserve_core::conformance::batch_invariance(gpu.clone(), rows).unwrap();
+        eprintln!("{rows} rows:\n{}", squatchserve_core::conformance::report(&results));
+        assert!(results.iter().all(|r| r.ok), "{rows} rows at once give different bits than one at a time");
+    }
+    // an FP8 linear runs one "route" per row, all on one weight: 8 rows at
+    // once, each row summed exactly as alone
+    use squatchserve_core::backend::{HostData, LinearWeight};
+    let (m, k) = (512usize, 2048usize);
+    let w: Vec<u8> = (0..m * k).map(|i| ((i * 37 + i / 7) % 251) as u8 & 0x7E).collect();
+    let sc: Vec<f32> = (0..(m / 128) * (k / 128)).map(|i| 0.01 + 0.001 * i as f32).collect();
+    let lw = LinearWeight::Fp8Block { w: gpu.upload(HostData::U8(&w), &[m, k]).unwrap(), scale: gpu.upload(HostData::F32(&sc), &[m / 128, k / 128]).unwrap(), block: [128, 128] };
+    let xs: Vec<u16> = (0..8 * k).map(|i| squatchserve_core::numerics::f32_to_bf16_bits(((i * 7919) % 1000) as f32 / 250.0 - 2.0)).collect();
+    let x = gpu.upload(HostData::Bf16(&xs), &[8, k]).unwrap();
+    let all = gpu.to_host_f32(&gpu.linear(&x, &lw).unwrap()).unwrap();
+    for r in 0..8 {
+        let xr = gpu.upload(HostData::Bf16(&xs[r * k..(r + 1) * k]), &[1, k]).unwrap();
+        let one = gpu.to_host_f32(&gpu.linear(&xr, &lw).unwrap()).unwrap();
+        assert!(one.iter().zip(&all[r * m..(r + 1) * m]).all(|(a, b)| a.to_bits() == b.to_bits()), "fp8 linear, 8 rows: row {r} differs from the row alone");
+    }
+    eprintln!("fp8 linear, 8 rows at once: every row bit for bit as alone");
+}

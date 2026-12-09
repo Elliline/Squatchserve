@@ -17,6 +17,31 @@ __device__ __forceinline__ float rb(float x) { return __bfloat162float(__float2b
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// An elementwise chain after a linear (Backend::linear_unary), fused into the
+// matrix-vector kernels' store (their last 7 arguments): nops (0 = none)
+// and up to 3 (op, constant) pairs (op: 0 silu, 1 sigmoid, 2 scale). The linear's result is rounded to
+// bf16 first and every op but the last too, exactly as a separate `unary`
+// launch on its output does.
+struct Epi {
+    int nops, op0;
+    float c0;
+    int op1;
+    float c1;
+    int op2;
+    float c2;
+};
+__device__ __forceinline__ float epi_chain(float sum, const Epi& e) {
+    if (e.nops == 0) return sum;
+    int ops[3] = {e.op0, e.op1, e.op2};
+    float cs[3] = {e.c0, e.c1, e.c2};
+    float v = rb(sum);
+    for (int i = 0; i < e.nops; i++) {
+        float r = ops[i] == 0 ? silu_f(v) : (ops[i] == 1 ? sigmoid_f(v) : v * cs[i]);
+        v = i + 1 < e.nops ? rb(r) : r;
+    }
+    return v;
+}
+
 // FP8 E4M3 (fn) -> float, exact.
 __device__ __forceinline__ float fp8_e4m3(uint8_t b) {
     uint32_t sign = b >> 7, exp = (b >> 3) & 0xF, man = b & 0x7;
@@ -433,7 +458,7 @@ __device__ __forceinline__ float rbw(float x) {
 // block of 256 (its k range split over all 8 warps; measured fastest on Halo),
 // 16-byte loads. Rows numbered blockIdx.y * gridDim.x + blockIdx.x. k % 8 == 0.
 template <int NR>
-__device__ void gemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const bf16* __restrict__ w, int n, int m, int k) {
+__device__ void gemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const bf16* __restrict__ w, int n, int m, int k, Epi e) {
     int row = blockIdx.y * gridDim.x + blockIdx.x;
     if (row >= m) return;
     const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * k);
@@ -465,7 +490,7 @@ __device__ void gemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, cons
     if ((int)threadIdx.x < NR && (int)threadIdx.x < n) {
         float s = 0.0f;
         for (int i = 0; i < nw; i++) s += part[threadIdx.x][i];
-        y[(size_t)threadIdx.x * m + row] = f2b(s);
+        y[(size_t)threadIdx.x * m + row] = f2b(epi_chain(s, e));
     }
 }
 
@@ -593,10 +618,18 @@ __device__ void moe_route_impl(const bf16* logits, uint32_t* out, int n, int E, 
 }
 
 extern "C" {
-__global__ void __launch_bounds__(256) gemv_n1(bf16* y, const bf16* x, const bf16* w, int n, int m, int k) { gemv_impl<1>(y, x, w, n, m, k); }
-__global__ void __launch_bounds__(256) gemv_n2(bf16* y, const bf16* x, const bf16* w, int n, int m, int k) { gemv_impl<2>(y, x, w, n, m, k); }
-__global__ void __launch_bounds__(256) gemv_n4(bf16* y, const bf16* x, const bf16* w, int n, int m, int k) { gemv_impl<4>(y, x, w, n, m, k); }
-__global__ void __launch_bounds__(256) gemv_n8(bf16* y, const bf16* x, const bf16* w, int n, int m, int k) { gemv_impl<8>(y, x, w, n, m, k); }
+__global__ void __launch_bounds__(256) gemv_n1(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
+    gemv_impl<1>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+}
+__global__ void __launch_bounds__(256) gemv_n2(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
+    gemv_impl<2>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+}
+__global__ void __launch_bounds__(256) gemv_n4(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
+    gemv_impl<4>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+}
+__global__ void __launch_bounds__(256) gemv_n8(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
+    gemv_impl<8>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+}
 __global__ void __launch_bounds__(256) fp8_gemv(bf16* out, const bf16* x, const uint32_t* rows, const uint32_t* experts, const uint64_t* w_ptrs,
                                                 const uint64_t* s_ptrs, int m, int k, int b0, int b1, int x_cols, int R) {
     fp8_gemv_impl(out, x, rows, experts, w_ptrs, s_ptrs, m, k, b0, b1, x_cols, R);
@@ -620,10 +653,10 @@ __global__ void moe_combine_fixed(bf16* out, const bf16* y, const float* w, int 
 // keep all threads busy), the 8/R waves of a row splitting its k range;
 // 16-byte loads (16 int8 or 32 int4 weights), each chunk's dot product times
 // its group scale. k % PER == 0, group % PER == 0. Blocks numbered
-// blockIdx.y * gridDim.x + blockIdx.x.
+// blockIdx.y * gridDim.x + blockIdx.x. Then the epilogue chain (epi_chain).
 template <int NR, int QB>
 __device__ void qgemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ scale,
-                           int n, int m, int k, int group, int R) {
+                           int n, int m, int k, int group, int R, Epi e) {
     constexpr int PER = QB == 8 ? 16 : 32;
     int S = 8 / R;
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -679,14 +712,15 @@ __device__ void qgemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, con
     if (orl < R && r < n && orow < m) {
         float sum = 0.0f;
         for (int p = 0; p < S; p++) sum += part_s[r][orl * S + p];
-        y[(size_t)r * m + orow] = f2b(sum);
+        y[(size_t)r * m + orow] = f2b(epi_chain(sum, e));
     }
 }
 
 extern "C" {
 #define QGEMV(NAME, NR, QB) \
-    __global__ void __launch_bounds__(256) NAME(bf16* y, const bf16* x, const uint8_t* w, const float* scale, int n, int m, int k, int group, int R) { \
-        qgemv_impl<NR, QB>(y, x, w, scale, n, m, k, group, R); \
+    __global__ void __launch_bounds__(256) NAME(bf16* y, const bf16* x, const uint8_t* w, const float* scale, int n, int m, int k, int group, int R, \
+                                            int nops, int op0, float c0, int op1, float c1, int op2, float c2) { \
+        qgemv_impl<NR, QB>(y, x, w, scale, n, m, k, group, R, Epi{nops, op0, c0, op1, c1, op2, c2}); \
     }
 QGEMV(qgemv8_n1, 1, 8)
 QGEMV(qgemv8_n2, 2, 8)

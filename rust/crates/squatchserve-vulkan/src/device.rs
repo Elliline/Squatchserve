@@ -752,7 +752,9 @@ impl Gpu {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, i);
             }
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
-            d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc[..(args.len() * 8).max(8)]);
+            // all of it (zeros past the arguments), so no kernel can read a
+            // stale value left by an earlier dispatch
+            d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc[..]);
             d.cmd_dispatch(cmd, groups.0.max(1), groups.1.max(1), groups.2.max(1));
             if let Some((pool, i)) = q {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, i + 1);
