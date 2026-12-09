@@ -41,7 +41,205 @@ fn mlx_quantized_ops_match_the_cpu_backend() {
     assert!(results.iter().all(|r| r.ok), "some Metal affine ops differ from the CPU backend");
 }
 
+/// Prompt GEMMs (dense and MoE) with and without the matrix units, against
+/// the CPU: tiles cut short in rows and outputs, and 3- to 8-bit weights.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn prompt_gemms_with_and_without_the_matrix_units() {
+    use squatchserve_core::backend::*;
+    let gpu = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let had = gpu.nax();
+    let mut seed = 23u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    for (n, k, m, bits) in [(70usize, 256usize, 100usize, 3usize), (70, 512, 100, 4), (130, 1024, 200, 8), (65, 256, 64, 6), (64, 2048, 72, 5)] {
+        let group = 64usize;
+        let bytes: Vec<u8> = (0..m * k * bits / 8).map(|_| (next() & 0xFF) as u8).collect();
+        let levels = ((1u32 << bits) - 1) as f32;
+        let sc: Vec<f32> = (0..m * k / group).map(|_| (0.1 + 0.1 * (next() % 1000) as f32 / 1000.0) / levels).collect();
+        let bi: Vec<f32> = sc.iter().map(|&s| -s * levels / 2.0).collect();
+        let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+        let (sb, bb) = (bf(&sc), bf(&bi));
+        let x: Vec<u16> = (0..n * k).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 2001) as f32 / 1000.0 - 1.0)).collect();
+        let run = |be: &dyn Backend| -> Vec<f32> {
+            let w = LinearWeight::Affine {
+                w: be.upload(HostData::U8(&bytes), &[m, k * bits / 8]).unwrap(),
+                scales: be.upload(HostData::Bf16(&sb), &[m, k / group]).unwrap(),
+                biases: be.upload(HostData::Bf16(&bb), &[m, k / group]).unwrap(),
+                bits,
+                group,
+                out: m,
+                inp: k,
+            };
+            let xt = be.upload(HostData::Bf16(&x), &[n, k]).unwrap();
+            be.to_host_f32(&be.linear(&xt, &w).unwrap()).unwrap()
+        };
+        let b = run(&cpu);
+        for nax in [true, false] {
+            gpu.set_nax(nax);
+            let a = run(gpu.as_ref());
+            let off = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > (x.abs().max(y.abs()) * (1.0 / 128.0)).max(1e-3)).count();
+            println!("linear affine{bits} {n}x{k}->{m} (matrix units {}): {off} of {} values off by more than a bf16 step", gpu.nax(), a.len());
+            assert!(a.iter().all(|v| v.is_finite()));
+            assert!(off * 200 <= a.len(), "{off} of {} values differ", a.len());
+        }
+    }
+    // the rest of the affine ops with the matrix units off (on:
+    // mlx_quantized_ops_match_the_cpu_backend; these shapes don't reach the
+    // matrix-unit kernels, see prompt_moe_with_and_without_the_matrix_units)
+    gpu.set_nax(false);
+    let results = squatchserve_core::conformance::run_affine(gpu.clone(), Arc::new(squatchserve_cpu::CpuBackend::new())).unwrap();
+    gpu.set_nax(had);
+    eprintln!("{}", squatchserve_core::conformance::report(&results));
+    assert!(results.iter().all(|r| r.ok), "some Metal affine ops differ from the CPU backend without the matrix units");
+}
+
+/// Random MLX-style affine weights (the same bytes for every backend).
+fn affine_host(next: &mut impl FnMut() -> u64, m: usize, k: usize, bits: usize, group: usize) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
+    let bytes: Vec<u8> = (0..m * k * bits / 8).map(|_| (next() & 0xFF) as u8).collect();
+    let levels = ((1u32 << bits) - 1) as f32;
+    let sc: Vec<f32> = (0..m * k / group).map(|_| (0.1 + 0.1 * (next() % 1000) as f32 / 1000.0) / levels).collect();
+    let bi: Vec<f32> = sc.iter().map(|&s| -s * levels / 2.0).collect();
+    let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+    (bytes, bf(&sc), bf(&bi))
+}
+
+fn affine_upload(be: &dyn squatchserve_core::backend::Backend, h: &(Vec<u8>, Vec<u16>, Vec<u16>), m: usize, k: usize, bits: usize, group: usize) -> squatchserve_core::backend::LinearWeight {
+    use squatchserve_core::backend::HostData;
+    squatchserve_core::backend::LinearWeight::Affine {
+        w: be.upload(HostData::U8(&h.0), &[m, k * bits / 8]).unwrap(),
+        scales: be.upload(HostData::Bf16(&h.1), &[m, k / group]).unwrap(),
+        biases: be.upload(HostData::Bf16(&h.2), &[m, k / group]).unwrap(),
+        bits,
+        group,
+        out: m,
+        inp: k,
+    }
+}
+
+/// The prompt-time MoE grouped GEMM (more routes than the decode kernels
+/// take): 120 tokens x 3 routes, uneven so two experts get more than 64
+/// routes (two tiles) and others few; gate/up 4-bit, down 5-bit; sizes that
+/// fill the 64-wide tiles and sizes that don't (160 x 288, group 32). With and
+/// without the matrix units, against the CPU (error measured against the
+/// larger of the value and the RMS, as the op suite does for experts).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn prompt_moe_with_and_without_the_matrix_units() {
+    use squatchserve_core::backend::*;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let had = gpu.nax();
+    let mut seed = 31u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    for (inter, hid, group) in [(256usize, 512usize, 64usize), (160, 288, 32)] {
+        let (ne, tokens) = (6usize, 120usize);
+        let host: Vec<_> = (0..ne).map(|_| (affine_host(&mut next, inter, hid, 4, group), affine_host(&mut next, inter, hid, 4, group), affine_host(&mut next, hid, inter, 5, group))).collect();
+        let x: Vec<u16> = (0..tokens * hid).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 2001) as f32 / 1000.0 - 1.0)).collect();
+        let mut routes = Vec::new();
+        for t in 0..tokens as u32 {
+            // slot 0: expert 0 for 100 of the tokens; slots 1, 2 spread unevenly
+            let picks = [if t % 6 == 5 { 1 } else { 0 }, 1 + (t % 3), 4 + (t % 7 == 0) as u32];
+            for (s, &e) in picks.iter().enumerate() {
+                routes.push(Route { token: t, slot: s as u32, expert: e, weight: squatchserve_core::numerics::round_bf16(0.2 + 0.1 * s as f32) });
+            }
+        }
+        let run = |be: &dyn Backend| -> Vec<f32> {
+            let experts = host
+                .iter()
+                .map(|(g, u, d)| Expert { gate: affine_upload(be, g, inter, hid, 4, group), up: affine_upload(be, u, inter, hid, 4, group), down: affine_upload(be, d, hid, inter, 5, group) })
+                .collect();
+            let set = be.prepare_experts(experts).unwrap();
+            let xt = be.upload(HostData::Bf16(&x), &[tokens, hid]).unwrap();
+            be.to_host_f32(&be.moe_experts(&xt, &routes, &set).unwrap()).unwrap()
+        };
+        let b = run(&cpu);
+        let rms = (b.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / b.len() as f64).sqrt() as f32;
+        for nax in [true, false] {
+            gpu.set_nax(nax);
+            let a = run(&gpu);
+            let err = |x: f32, y: f32| (x - y).abs() / y.abs().max(rms);
+            let off = a.iter().zip(&b).filter(|(x, y)| err(**x, **y) > 1.0 / 128.0).count();
+            let worst = a.iter().zip(&b).map(|(x, y)| err(*x, *y)).fold(0f32, f32::max);
+            if nax && !gpu.nax() {
+                println!("matrix units not built here: that pass ran the older kernel");
+            }
+            println!("moe_experts {inter}x{hid} group {group} {tokens} tokens x 3 routes (matrix units {}): {off} of {} values off by more than a bf16 step of the RMS, largest {worst:.2e}", gpu.nax(), a.len());
+            assert!(a.iter().all(|v| v.is_finite()));
+            assert!(off * 200 <= a.len() && worst < 0.05, "{off} of {} values differ (largest {worst})", a.len());
+        }
+    }
+    gpu.set_nax(had);
+}
+
+/// The matrix units must build on M5 and later (a Metal 4 library that
+/// stops compiling would otherwise only turn the fast path off quietly).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn matrix_units_build_on_m5_and_later() {
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let name = squatchserve_core::backend::Backend::info(&gpu).device;
+    let had = gpu.nax();
+    let on = gpu.set_nax(true);
+    gpu.set_nax(had);
+    println!("{name}: matrix-unit kernels {}", if on { "built" } else { "not built" });
+    if ["M5", "M6", "M7", "M8", "M9"].iter().any(|g| name.contains(&format!("Apple {g}"))) {
+        assert!(on, "the matrix-unit kernels didn't build on {name} (SQUATCHSERVE_NAX_DEBUG=1 shows why)");
+    }
+}
+
 /// Long key lists take the split (flash-decoding) path; compare with the CPU.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn prompt_attention_on_the_matrix_units() {
+    // a causal prompt after a cached prefix (each query's keys one run of
+    // cache rows): the matrix-unit kernel where the GPU has them, compared
+    // with the CPU backend, and the older prompt kernel the same way
+    use squatchserve_core::backend::*;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    let (h, hkv, hd, cap) = (16usize, 2usize, 256usize, 700usize);
+    let mut seed = 11u64;
+    let mut rnd = |n: usize| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                squatchserve_core::numerics::f32_to_bf16_bits(((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 4.0)
+            })
+            .collect()
+    };
+    let (k, v) = (rnd(cap * hkv * hd), rnd(cap * hkv * hd));
+    // 70 queries: blocks of 32 with a short last one; key counts not multiples of 32
+    let nq = 70usize;
+    let q = rnd(nq * h * hd);
+    let queries: Vec<AttnQuery> = (0..nq).map(|j| AttnQuery { pos: 590 + j, keys: KeySelection::Causal }).collect();
+    let run = |be: &dyn Backend| -> Vec<f32> {
+        let kt = be.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
+        let vt = be.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
+        let qt = be.upload(HostData::Bf16(&q), &[nq, h * hd]).unwrap();
+        let o = be.attention(&qt, &kt, &vt, &queries, h, hkv, hd, 4, 0.0625).unwrap();
+        be.to_host_f32(&o).unwrap()
+    };
+    let b = run(&cpu);
+    let had = gpu.nax();
+    for nax in [true, false] {
+        gpu.set_nax(nax);
+        let a = run(&gpu);
+        let off = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > (x.abs().max(y.abs()) * (1.0 / 128.0)).max(1e-3)).count();
+        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        println!("prompt attention (matrix units {}): {off} of {} values off by more than a bf16 step (largest difference {worst})", gpu.nax(), a.len());
+        assert!(a.iter().all(|x| x.is_finite()));
+        assert!(off * 200 <= a.len(), "{off} of {} values differ", a.len());
+    }
+    gpu.set_nax(had);
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
 fn long_attention_matches_the_cpu_backend() {
@@ -247,4 +445,49 @@ fn concurrent_dispatch_matches_serial() {
     backend.set_concurrent(true).unwrap();
     assert_eq!(ids_c, ids_s, "tokens differ between overlapping and serial dispatch");
     assert!(last_c == last_s, "logits differ between overlapping and serial dispatch");
+}
+
+/// The GPU argmax picks exactly what the host's `sampling::argmax` picks:
+/// the first index of the strict maximum, NaN never, 0 when nothing is
+/// above -inf. Rows of several widths (not multiples of the thread count),
+/// with ties, NaNs, infinities and maxima at either end.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn argmax_rows_matches_the_host() {
+    use squatchserve_core::backend::{Backend, HostData};
+    use squatchserve_core::numerics::f32_to_bf16_bits;
+    let gpu = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let mut seed = 7u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for &cols in &[1usize, 3, 31, 1000, 1025, 4097, 248_320] {
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        // random values from a small set (many ties)
+        rows.push((0..cols).map(|_| (next() % 7) as f32 - 3.0).collect());
+        // the maximum at the last index only
+        let mut v: Vec<f32> = (0..cols).map(|_| -1.0).collect();
+        v[cols - 1] = 2.0;
+        rows.push(v);
+        // NaNs everywhere but a few values; a NaN where the maximum would be
+        let mut v: Vec<f32> = (0..cols).map(|i| if i % 3 == 0 { f32::NAN } else { (next() % 5) as f32 }).collect();
+        v[0] = f32::NAN;
+        rows.push(v);
+        // all NaN; all -inf; -inf with one +inf
+        rows.push(vec![f32::NAN; cols]);
+        rows.push(vec![f32::NEG_INFINITY; cols]);
+        let mut v = vec![f32::NEG_INFINITY; cols];
+        v[cols / 2] = f32::INFINITY;
+        rows.push(v);
+        let n = rows.len();
+        let flat: Vec<u16> = rows.iter().flatten().map(|&x| f32_to_bf16_bits(x)).collect();
+        let x = gpu.upload(HostData::Bf16(&flat), &[n, cols]).unwrap();
+        let got = gpu.argmax_rows(&x).unwrap();
+        for (r, row) in rows.iter().enumerate() {
+            // the host compares the bf16 values (as the logits are bf16)
+            let back: Vec<f32> = row.iter().map(|&x| squatchserve_core::numerics::bf16_to_f32(f32_to_bf16_bits(x))).collect();
+            assert_eq!(got[r], squatchserve_core::sampling::argmax(&back), "cols {cols}, row {r}");
+        }
+    }
 }

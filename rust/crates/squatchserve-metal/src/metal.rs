@@ -12,14 +12,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 static SOURCE: &str = include_str!("kernels.metal");
+/// Kernels for the GPU's matrix units (Metal 4 tensor ops), compiled as a
+/// second library after the shared helpers of `kernels.metal`.
+static NAX_SOURCE: &str = include_str!("kernels_nax.metal");
+const NAX_KERNELS: [&str; 3] = ["gemm_affine_nax", "moe_gemm_aff_nax", "attention_nax"];
+/// The matrix-unit library starts with `kernels.metal` up to this line.
+/// Queries per threadgroup of `attention_nax` (AQ in kernels_nax.metal):
+/// `key_runs` checks that each such block shares its first key row.
+const ATTN_NAX_BLOCK: usize = 32;
+const NAX_PRELUDE_END: &str = "// ---------------------------------------------------------------- GEMM";
+/// MTLLanguageVersion4_0 (the tensor types need it).
+const METAL_LANGUAGE_4_0: usize = 4 << 16;
 
 const KERNELS: [&str; 30] = [
     "gemm_bf16", "gemm_fp8", "gemm_affine", "gemv_bf16", "gemv_fp8", "gemv_affine", "moe_gate_up", "moe_down", "moe_gemm", "moe_combine",
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 20] = [
+const EXTRA_KERNELS: [&str; 21] = [
     "ple_gate",
+    "argmax_rows",
     "attention_part",
     "attention_merge",
     "moe_route",
@@ -44,8 +56,12 @@ const EXTRA_KERNELS: [&str; 20] = [
 /// Weight windows: the mapped file is wrapped in buffers of this size.
 const CHUNK: usize = 256 << 20;
 /// Commit the open command buffer after this many dispatches (the GPU
-/// starts on it while the host keeps recording).
-const COMMIT_EVERY: usize = 512;
+/// starts on it while the host keeps recording): the first buffer after a
+/// wait early, so the GPU isn't idle while a whole decode step (~600
+/// dispatches) is recorded, then in steps (Studio: 90.9 -> 93.6 tokens/s
+/// plain decode against one buffer of 512; studio-speed-4).
+const COMMIT_FIRST: usize = 32;
+const COMMIT_EVERY: usize = 128;
 /// Freed activation buffers kept for reuse, at most.
 const POOL_LIMIT: usize = 4 << 30;
 /// Largest host array passed inline with `setBytes` (Metal's limit is 4 KB).
@@ -252,6 +268,12 @@ pub struct MetalBackend {
     /// `SQUATCHSERVE_METAL_SERIAL=1` runs them one after another). Taken
     /// by each new encoder; `set_concurrent` changes it (tests).
     concurrent: std::sync::atomic::AtomicBool,
+    /// Prompt GEMMs on the matrix units (`kernels_nax.metal`): on when that
+    /// library compiled on an M5 or later GPU; `SQUATCHSERVE_NAX=0` turns
+    /// it off, `=1` on wherever it compiled.
+    nax: std::sync::atomic::AtomicBool,
+    /// The matrix-unit kernels built (so `set_nax(true)` can take effect).
+    nax_built: bool,
 }
 
 /// A buffer argument for a dispatch.
@@ -320,6 +342,63 @@ impl MetalBackend {
                     let max = msg!(p, s.max_threads; usize);
                     pipes.insert(*name, (Obj(p), max));
                 }
+                // the matrix-unit kernels: a separate Metal 4 library, so the
+                // main one compiles exactly as before; any failure leaves
+                // them off
+                let mut nax_ok = false;
+                {
+                    let prelude = &SOURCE[..SOURCE.find(NAX_PRELUDE_END).unwrap_or(0)];
+                    let src = format!("{prelude}{NAX_SOURCE}");
+                    let o4 = Obj(msg!(class("MTLCompileOptions"), s.new; Id));
+                    msg!(o4.0, s.set_fast_math, false => bool; ());
+                    msg!(o4.0, s.set_language_version, METAL_LANGUAGE_4_0 => usize; ());
+                    let mut err: Id = NIL;
+                    let lib4 = msg!(device.0, s.new_library_with_source, nsstring(&s, &src) => Id, o4.0 => Id, &mut err => *mut Id; Id);
+                    if !lib4.is_null() {
+                        let lib4 = Obj(lib4);
+                        let w4 = kernel_writes(&src);
+                        // all or nothing: registered only when every kernel
+                        // built and takes the 128 threads it is dispatched with
+                        let mut built = Vec::new();
+                        for name in NAX_KERNELS {
+                            let f = msg!(lib4.0, s.new_function_with_name, nsstring(&s, name) => Id; Id);
+                            let wm = w4.get(name).copied().unwrap_or(0);
+                            if f.is_null() || wm == 0 {
+                                break;
+                            }
+                            let f = Obj(f);
+                            let mut err: Id = NIL;
+                            let p = msg!(device.0, s.new_pipeline_with_function, f.0 => Id, &mut err => *mut Id; Id);
+                            if p.is_null() {
+                                break;
+                            }
+                            let p = Obj(p);
+                            let max = msg!(p.0, s.max_threads; usize);
+                            if max < 128 {
+                                break;
+                            }
+                            built.push((name, p, max, wm));
+                        }
+                        if built.len() == NAX_KERNELS.len() {
+                            nax_ok = true;
+                            for (name, p, max, wm) in built {
+                                pipes.insert(name, (p, max));
+                                writes.insert(name, wm);
+                            }
+                        } else if std::env::var_os("SQUATCHSERVE_NAX_DEBUG").is_some() {
+                            eprintln!("matrix-unit kernels: only {} of {} built", built.len(), NAX_KERNELS.len());
+                        }
+                    } else if std::env::var_os("SQUATCHSERVE_NAX_DEBUG").is_some() {
+                        eprintln!("matrix-unit kernels didn't compile: {}", error_text(&s, err));
+                    }
+                }
+                let newer_than_m4 = ["M5", "M6", "M7", "M8", "M9"].iter().any(|g| device_name.contains(&format!("Apple {g}")));
+                let nax = nax_ok
+                    && match std::env::var("SQUATCHSERVE_NAX").as_deref() {
+                        Ok("0") => false,
+                        Ok("1") => true,
+                        _ => newer_than_m4,
+                    };
                 let pool = Arc::new(Pool { inner: Mutex::new(PoolInner::default()), open_seq: AtomicU64::new(1), done_seq: AtomicU64::new(0) });
                 Ok(MetalBackend {
                     s,
@@ -341,9 +420,24 @@ impl MetalBackend {
                     gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
                     writes,
                     concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
+                    nax: std::sync::atomic::AtomicBool::new(nax),
+                    nax_built: nax_ok,
                 })
             }
         })
+    }
+
+    /// Whether prompt GEMMs and attention use the matrix-unit kernels.
+    pub fn nax(&self) -> bool {
+        self.nax.load(Ordering::Relaxed)
+    }
+
+    /// Turn the matrix-unit kernels on or off (tests, benchmarks). Turning
+    /// them on does nothing where they didn't build. Returns the new state.
+    pub fn set_nax(&self, on: bool) -> bool {
+        let on = on && self.nax_built;
+        self.nax.store(on, Ordering::Relaxed);
+        on
     }
 
     /// Let dispatches overlap (true) or run them one after another (tests:
@@ -667,7 +761,8 @@ impl MetalBackend {
         }
         r.dispatches += 1;
         self.dispatch_count.fetch_add(1, Ordering::Relaxed);
-        if r.dispatches >= COMMIT_EVERY {
+        let limit = if r.inflight.is_empty() { COMMIT_FIRST } else { COMMIT_EVERY };
+        if r.dispatches >= limit {
             self.commit(r);
         }
         Ok(())
@@ -785,6 +880,11 @@ impl MetalBackend {
                     let ints = [ni, mi, ki, bi, gi, sk as i32, g as i32, 0, 0, 0, e0, e1, e2, e3, e4, v8];
                     self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &fl, (tgs, n.div_ceil(nt)), 32 * sk * g, &[])?;
                     return Ok(fused);
+                }
+                if !small && vec_ok && k % 32 == 0 && self.nax.load(Ordering::Relaxed) {
+                    let ints = [ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                    self.dispatch(r, "gemm_affine_nax", &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &[], (m.div_ceil(64), n.div_ceil(64)), 128, &[])?;
+                    return Ok(false);
                 }
                 let name = if small { "gemv_affine" } else { "gemm_affine" };
                 self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &[ni, mi, ki, bi, gi, 0, 0, 0, 0, 0, e0, e1, e2, e3, e4, v8], &fl, grid, threads, &[])?
@@ -1611,6 +1711,24 @@ impl Backend for MetalBackend {
             self.dispatch(&mut r, "attention_merge", &[B::T(&out), B::M(&part)], &iv, &[], (n * heads, 1), 32, &[])?;
             return Ok(out);
         }
+        // prompts on the matrix units: each query's keys one run of cache
+        // rows, the same start for each block of ATTN_NAX_BLOCK queries
+        if head_dim == 256 && self.nax.load(Ordering::Relaxed) && !self.attn_simple.load(Ordering::Relaxed) {
+            if let Some((ks, kl)) = key_runs(&keys, &off, ATTN_NAX_BLOCK) {
+                let iv = [i32_of(n, "rows")?, ints[0], ints[1]];
+                self.dispatch(
+                    &mut r,
+                    "attention_nax",
+                    &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&ks)), B::H(bytes_of(&kl))],
+                    &iv,
+                    &[scale],
+                    (n.div_ceil(ATTN_NAX_BLOCK), heads),
+                    128,
+                    &[],
+                )?;
+                return Ok(out);
+            }
+        }
         // many queries (prompts): read each key once for the 8 heads that share it
         if head_dim == 256 && heads == 8 * kv_heads && !self.attn_simple.load(Ordering::Relaxed) {
             self.dispatch(
@@ -1773,30 +1891,26 @@ impl Backend for MetalBackend {
             let a = self.alloc(rn * inter * 2, false)?;
             let rtok_b = self.host_buffer(bytes_of(&rtok), true)?;
             let tiles_b = self.host_buffer(bytes_of(&tiles), true)?;
+            // MLX affine experts on the matrix units (same tiles and outputs)
+            let nax = self.nax.load(Ordering::Relaxed)
+                && pe.kind == 1
+                && pe.q[0] != 7
+                && pe.q[1] != 7
+                && pe.q[2] % 8 == 0
+                && inter % 32 == 0
+                && d % 32 == 0;
+            // the matrix-unit kernel takes the affine table at buffer(4);
+            // moe_gemm takes the fp8 table at 4 and the affine one at 5
+            let gemm = if nax { "moe_gemm_aff_nax" } else { "moe_gemm" };
+            let tables: &[B] = if nax { &[B::M(&pe.table)] } else { &[B::M(&pe.table), B::M(&pe.table)] };
             for (which, outb) in [(0, &g), (1, &u)] {
-                self.dispatch(
-                    &mut r,
-                    "moe_gemm",
-                    &[B::M(outb), B::T(x), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table), B::M(&pe.table)],
-                    &ints(which),
-                    &[],
-                    (ntiles, inter.div_ceil(64)),
-                    128,
-                    &pe.resources,
-                )?;
+                let bufs = [&[B::M(outb), B::T(x), B::M(&rtok_b), B::M(&tiles_b)][..], tables].concat();
+                self.dispatch(&mut r, gemm, &bufs, &ints(which), &[], (ntiles, inter.div_ceil(64)), 128, &pe.resources)?;
             }
             let total = rn * inter;
             self.elementwise(&mut r, "swiglu", &[B::M(&a), B::M(&g), B::M(&u)], &[i32_of(total, "size")?], &[], total)?;
-            self.dispatch(
-                &mut r,
-                "moe_gemm",
-                &[B::M(&y), B::M(&a), B::M(&rtok_b), B::M(&tiles_b), B::M(&pe.table), B::M(&pe.table)],
-                &ints(2),
-                &[],
-                (ntiles, d.div_ceil(64)),
-                128,
-                &pe.resources,
-            )?;
+            let bufs = [&[B::M(&y), B::M(&a), B::M(&rtok_b), B::M(&tiles_b)][..], tables].concat();
+            self.dispatch(&mut r, gemm, &bufs, &ints(2), &[], (ntiles, d.div_ceil(64)), 128, &pe.resources)?;
         }
         // combine per token, in slot order
         let mut per_tok: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
@@ -1910,6 +2024,22 @@ impl Backend for MetalBackend {
         }
     }
 
+    /// The argmax on the GPU: only the row indices come back to the host,
+    /// not the whole logits (a drafting step needs two of these).
+    fn argmax_rows(&self, x: &Tensor) -> Result<Vec<u32>> {
+        let (n, c) = shape2(x);
+        if x.dtype != DType::BF16 || n == 0 || c == 0 {
+            let v = self.to_host_f32(x)?;
+            return Ok((0..n).map(|r| squatchserve_core::sampling::argmax(&v[r * c..(r + 1) * c])).collect());
+        }
+        let out = self.alloc(n * 4, true)?;
+        let mut r = self.lock()?;
+        self.dispatch(&mut r, "argmax_rows", &[B::M(&out), B::T(x)], &[i32_of(c, "cols")?], &[], (n, 1), 1024, &[])?;
+        self.sync(&mut r)?;
+        // SAFETY: the GPU is idle and `out` holds n u32 written by the kernel.
+        Ok(unsafe { std::slice::from_raw_parts(out.ptr() as *const u32, n).to_vec() })
+    }
+
     /// Rows up to 4: the matrix-vector kernels give each row exactly what it
     /// gets alone (so drafting can check up to 3 drafts per step).
     fn invariant_rows(&self) -> usize {
@@ -1942,6 +2072,13 @@ impl Backend for MetalBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn matrix_unit_prelude_marker_is_there() {
+        // the matrix-unit library is kernels.metal up to this line, then kernels_nax.metal
+        assert!(super::SOURCE.contains(super::NAX_PRELUDE_END));
+        assert!(super::NAX_SOURCE.contains(&format!("#define AQ {}  //", super::ATTN_NAX_BLOCK)));
+    }
+
     use super::*;
 
     #[test]
@@ -1955,4 +2092,29 @@ mod tests {
         assert_eq!(w["moe_route"], 0b11, "moe_route writes experts and weights");
         assert_eq!(w["binary"], 1);
     }
+}
+
+/// For the matrix-unit prompt attention: each query's key list as (first
+/// cache row, count) when it is one run of consecutive rows and every block
+/// of `block` queries starts at the same row; else None.
+fn key_runs(keys: &[u32], off: &[u32], block: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    let n = off.len().saturating_sub(1);
+    let mut ks = Vec::with_capacity(n);
+    let mut kl = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, b) = (off[i] as usize, off[i + 1] as usize);
+        if b <= a {
+            return None;
+        }
+        let run = &keys[a..b];
+        if run.windows(2).any(|w| w[1] != w[0].wrapping_add(1)) {
+            return None;
+        }
+        if i % block != 0 && run[0] != ks[i - i % block] {
+            return None;
+        }
+        ks.push(run[0]);
+        kl.push((b - a) as u32);
+    }
+    Some((ks, kl))
 }

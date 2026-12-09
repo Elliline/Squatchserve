@@ -453,6 +453,36 @@ inline void aff_load8(device const uint* w, device const ushort* s, device const
     }
 }
 
+// aff_load8 in two halves: the raw words, scale and bias (aff_raw), then
+// the same dequantization (aff_deq), so loads can be issued ahead.
+struct AffRaw { uint a, b; ushort s, z; };
+template <int BITS>
+inline AffRaw aff_raw(device const uint* w, device const ushort* s, device const ushort* bz, uint wpr, uint gpr, uint gsh, int row, int c) {
+    uint g = uint(row) * gpr + (uint(c) >> gsh);
+    AffRaw r;
+    r.s = s[g];
+    r.z = bz[g];
+    if (BITS == 4) {
+        r.a = w[uint(row) * wpr + (uint(c) >> 3)];
+        r.b = 0u;
+    } else {
+        uint o = uint(row) * wpr + (uint(c) >> 2);
+        r.a = w[o];
+        r.b = w[o + 1];
+    }
+    return r;
+}
+template <int BITS>
+inline void aff_deq(AffRaw r, thread float* v) {
+    float sv = b2f(r.s), bv = b2f(r.z);
+    if (BITS == 4) {
+        for (int i = 0; i < 8; i++) v[i] = rb_normal(fma(sv, float((r.a >> (4 * i)) & 15u), bv));
+    } else {
+        for (int i = 0; i < 4; i++) v[i] = rb_normal(fma(sv, float((r.a >> (8 * i)) & 255u), bv));
+        for (int i = 0; i < 4; i++) v[4 + i] = rb_normal(fma(sv, float((r.b >> (8 * i)) & 255u), bv));
+    }
+}
+
 template <int BITS, int NT>
 kernel void gemv_aff(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* w [[buffer(2)]],
                      device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP, FP,
@@ -469,7 +499,14 @@ kernel void gemv_aff(device ushort* y [[buffer(0)]], device const ushort* x [[bu
     for (int r = 0; r < AF_R; r++)
         for (int t = 0; t < NT; t++) acc[r][t] = 0.0f;
     const int nb = k / 256;
-    // two blocks per pass: both blocks' weight words are in flight together
+    // Blocks b = ks, ks+SK, ... in that order, two per pass, in both
+    // branches, and each lane's sums run in the same order: a row gets the
+    // same bits from every variant. Several rows (drafting checks): the raw
+    // weight words, scales and biases of the next pass are fetched before
+    // this pass's products, so memory stays busy while the ALUs work on all
+    // rows (plain decoding is faster without the prefetch).
+    if (NT == 1) {
+    // one row (plain decoding): both blocks' weight words in flight together
     for (int b = ks; b < nb; b += 2 * SK) {
         const bool two = b + SK < nb;
         float wv[2][AF_R][8];
@@ -479,18 +516,54 @@ kernel void gemv_aff(device ushort* y [[buffer(0)]], device const ushort* x [[bu
         for (int j = 0; j < 2; j++) {
             if (j == 1 && !two) break;
             const int c = (b + j * SK) * 256 + int(lane) * 8;
+            float xv[8];
+            device const ushort* xr = xs + c;
+            for (int i = 0; i < 8; i++) xv[i] = b2f(xr[i]);
+            for (int r = 0; r < AF_R; r++) {
+                float a = 0.0f;
+                // x and w are bf16 values, so x·w is exact in float32 and
+                // fma gives a + x·w's bits, unless |x·w| < 2^-126 (then the
+                // two can differ in the last bit). Every NT variant uses the
+                // same fma in the same order, so rows stay bit-identical.
+                for (int i = 0; i < 8; i++) a = fma(xv[i], wv[j][r][i], a);
+                acc[r][0] += a;
+            }
+        }
+    }
+    } else {
+    AffRaw raw[2][2][AF_R];
+    auto fetch = [&](int slot, int b0) {
+        for (int j = 0; j < 2; j++) {
+            const int b = min(b0 + j * SK, nb - 1);
+            for (int r = 0; r < AF_R; r++) raw[slot][j][r] = aff_raw<BITS>(w, s, bz, wpr, gpr, gsh, rows[r], b * 256 + int(lane) * 8);
+        }
+    };
+    if (ks < nb) fetch(0, ks);
+    int cur = 0;
+    for (int b = ks; b < nb; b += 2 * SK) {
+        const bool two = b + SK < nb;
+        if (b + 2 * SK < nb) fetch(cur ^ 1, b + 2 * SK);
+        for (int j = 0; j < 2; j++) {
+            if (j == 1 && !two) break;
+            float wv[AF_R][8];
+            for (int r = 0; r < AF_R; r++) aff_deq<BITS>(raw[cur][j][r], wv[r]);
+            const int c = (b + j * SK) * 256 + int(lane) * 8;
             for (int t = 0; t < NT; t++) {
-                if (t >= nn) break;
+                // constant trip count (fully unrolled, accumulators in
+                // registers): rows past the end re-read the last row and
+                // are never stored
                 float xv[8];
-                device const ushort* xr = xs + (ulong)t * k + c;
+                device const ushort* xr = xs + (ulong)min(t, nn - 1) * k + c;
                 for (int i = 0; i < 8; i++) xv[i] = b2f(xr[i]);
                 for (int r = 0; r < AF_R; r++) {
                     float a = 0.0f;
-                    for (int i = 0; i < 8; i++) a += xv[i] * wv[j][r][i];
+                    for (int i = 0; i < 8; i++) a = fma(xv[i], wv[r][i], a);
                     acc[r][t] += a;
                 }
             }
         }
+        cur ^= 1;
+    }
     }
     for (int r = 0; r < AF_R; r++)
         for (int t = 0; t < NT; t++) {
@@ -866,6 +939,48 @@ kernel void moe_route(device uint* oe [[buffer(0)]], device float* ow [[buffer(1
 }
 
 // ---------------------------------------------------------------- copies
+
+// Index of the largest value in each bf16 row, exactly as the host's
+// sampling::argmax picks it: the first index holding the strict maximum,
+// NaN never chosen, and 0 when nothing is above -inf. One threadgroup per
+// row; each thread scans indices tid, tid + T, ... (its first maximum), then
+// the larger value wins and ties go to the lower index.
+// I: cols. Grid (rows, 1), 1024 threads.
+inline void am_pick(thread float& v, thread uint& i, float v2, uint i2) {
+    if (v2 > v || (v2 == v && i2 < i)) {
+        v = v2;
+        i = i2;
+    }
+}
+kernel void argmax_rows(device uint* out [[buffer(0)]], device const ushort* x [[buffer(1)]], IP,
+                        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tv[32];
+    threadgroup uint ti[32];
+    const uint c = uint(I[0]);
+    device const ushort* xr = x + (ulong)row * c;
+    float bv = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    for (uint j = tid; j < c; j += nt) {
+        float v = b2f(xr[j]);
+        if (v > bv) {  // NaN never compares greater; -inf never beats -inf
+            bv = v;
+            bi = j;
+        }
+    }
+    for (uint o = 16; o > 0; o >>= 1) am_pick(bv, bi, simd_shuffle_down(bv, o), simd_shuffle_down(bi, o));
+    if (lane == 0) {
+        tv[sg] = bv;
+        ti[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    const uint nsg = (nt + 31) / 32;
+    bv = lane < nsg ? tv[lane] : -INFINITY;
+    bi = lane < nsg ? ti[lane] : 0xFFFFFFFFu;
+    for (uint o = 16; o > 0; o >>= 1) am_pick(bv, bi, simd_shuffle_down(bv, o), simd_shuffle_down(bi, o));
+    if (lane == 0) out[row] = bi == 0xFFFFFFFFu ? 0u : bi;
+}
 
 kernel void fill_zero(device uint* out [[buffer(0)]], IP, uint gid [[thread_position_in_grid]]) {
     if (gid < uint(I[0])) out[gid] = 0;

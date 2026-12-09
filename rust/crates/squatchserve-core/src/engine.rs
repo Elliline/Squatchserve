@@ -37,7 +37,10 @@ pub struct Engine {
     /// A request drafts only while it runs alone (see `Scheduler`), and at
     /// most `Backend::invariant_rows() - 1` tokens per step.
     pub mtp_drafts: usize,
-    /// Start at one draft and adapt up to `mtp_drafts` (see `MtpOptions`).
+    /// Greedy requests: choose 0 to `mtp_drafts` drafts step by step (see
+    /// `MtpOptions::adaptive`; sampled ones: `mtp_adaptive_sampled`);
+    /// default per backend (`spec::default_adaptive`), SQUATCHSERVE_MTP
+    /// overrides.
     pub mtp_adaptive: bool,
     /// Drafts per step for sampled requests (temperature, top-p/k, min-p,
     /// penalties; 0: off), checked by speculative sampling
@@ -48,6 +51,9 @@ pub struct Engine {
     /// different (equally likely) reply with drafting on than off. Defaults
     /// per backend; SQUATCHSERVE_MTP_SAMPLED overrides.
     pub mtp_drafts_sampled: usize,
+    /// Adaptive drafting for sampled requests (as `mtp_adaptive` for greedy
+    /// ones); default per backend, SQUATCHSERVE_MTP_SAMPLED=aN overrides.
+    pub mtp_adaptive_sampled: bool,
     stop_ids: Vec<u32>,
 }
 
@@ -126,13 +132,14 @@ impl Engine {
             }
         }
         let (greedy, sampled) = spec::default_drafts(model.backend.name());
-        let (mut mtp_drafts, mut mtp_adaptive, mut mtp_drafts_sampled) = (greedy, false, sampled);
+        let adaptive = spec::default_adaptive(model.backend.name());
+        let (mut mtp_drafts, mut mtp_adaptive, mut mtp_drafts_sampled, mut mtp_adaptive_sampled) = (greedy, adaptive, sampled, adaptive);
         if let Some(o) = MtpOptions::from_env() {
             mtp_drafts = o.as_ref().map_or(0, |o| o.max_drafts);
             mtp_adaptive = o.is_some_and(|o| o.adaptive);
         }
-        if let Some(n) = spec::sampled_drafts_from_env() {
-            mtp_drafts_sampled = n;
+        if let Some((n, a)) = spec::sampled_drafts_from_env() {
+            (mtp_drafts_sampled, mtp_adaptive_sampled) = (n, a);
         }
         Ok(Engine {
             max_context: 262_144,
@@ -140,6 +147,7 @@ impl Engine {
             mtp_drafts,
             mtp_adaptive,
             mtp_drafts_sampled,
+            mtp_adaptive_sampled,
             model,
             tokenizer,
             model_dir: dir.to_path_buf(),
@@ -168,7 +176,8 @@ impl Engine {
             0
         };
         let n = n.min(cap);
-        (n > 0).then(|| MtpOptions { max_drafts: n, adaptive: greedy && self.mtp_adaptive, sampled: !greedy })
+        let adaptive = if greedy { self.mtp_adaptive } else { self.mtp_adaptive_sampled };
+        (n > 0).then(|| MtpOptions { max_drafts: n, adaptive, sampled: !greedy })
     }
 
     /// Prompt token ids for a request (also used by the tests).

@@ -35,6 +35,8 @@ pub struct EngineLoader {
     /// Drafts per step for sampled requests (speculative sampling; Some(0) =
     /// off); None: the backend's default.
     pub mtp_sampled_drafts: Option<usize>,
+    /// Adapt the sampled drafts per step up to `mtp_sampled_drafts`.
+    pub mtp_sampled_adaptive: bool,
     /// MTP head from another checkpoint of the same model (MLX files have none).
     pub mtp_dir: Option<std::path::PathBuf>,
     pub weights: squatchserve_core::model::WeightFormat,
@@ -64,6 +66,8 @@ impl LoadedModel for LoadedEngine {
             ("max_context", Value::int(self.engine.max_context as i64)),
             ("mtp_drafts", Value::int(self.engine.mtp_drafts as i64)),
             ("mtp_drafts_sampled", Value::int(self.engine.mtp_drafts_sampled as i64)),
+            ("mtp_adaptive", Value::Bool(self.engine.mtp_adaptive)),
+            ("mtp_adaptive_sampled", Value::Bool(self.engine.mtp_adaptive_sampled)),
             ("weights", Value::str(self.engine.model.weights.name())),
             ("waiting", Value::int(self.scheduler.waiting() as i64)),
             ("load_seconds", Value::float((self.engine.model.load_seconds * 10.0).round() / 10.0)),
@@ -91,6 +95,7 @@ impl Loader for EngineLoader {
         }
         if let Some(n) = self.mtp_sampled_drafts {
             engine.mtp_drafts_sampled = n;
+            engine.mtp_adaptive_sampled = self.mtp_sampled_adaptive;
         }
         if engine.model.mtp.is_none() {
             if (self.mtp_drafts.is_some_and(|n| n > 0) || self.mtp_sampled_drafts.is_some_and(|n| n > 0))
