@@ -1,64 +1,124 @@
 //! Sampled MTP drafting speed through `Engine::generate` (the server's
-//! path), the same measurement as the Studio's `bench gen`:
+//! path) on CUDA, the same measurement as
+//! crates/squatchserve-server/examples/sampled.rs (the Studio's `bench gen`
+//! still counts the first token in its writing speed, so it reads a little
+//! higher):
 //!   sampled <model_dir> <code|chat> <temperature> <top_p> <drafts> [tokens] [seeds]
+//! CUDA only: if the CUDA device doesn't start, it stops with an error (it
+//! never measures anything else).
+//!
 //! Writes whole replies (top-k 20, thinking off) for seeds 1..=seeds (seed 0
-//! is a warm-up) and prints the writing speed, time to first token and the
-//! share of drafts kept. Plain and drafted runs use the same seeds; their
-//! replies differ (drafting uses the random numbers differently), so
-//! compare averages over several seeds.
+//! is a warm-up and is not counted) and prints the writing speed, time to
+//! first token and the share of drafts kept. Writing speed is the tokens after
+//! the first divided by the time after the first token (`decode_seconds`
+//! starts when the first token is out; the first token's time is the
+//! time-to-first-token figure). The draft count printed is the one the
+//! engine uses (`Engine::drafts_for`); a count the backend can't run is
+//! refused. Plain and drafted runs use the same seeds; their replies differ
+//! (drafting uses the random numbers differently), so compare averages over
+//! several seeds.
 
+use squatchserve_core::backend::Backend;
 use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
 use squatchserve_core::engine::{Engine, GenRequest};
 use squatchserve_core::json::Value;
 use squatchserve_core::model::LoadOptions;
 use squatchserve_core::sampling::SamplingParams;
+use squatchserve_core::spec;
 use std::sync::Arc;
+
+const USAGE: &str = "usage: sampled <model_dir> <code|chat> <temperature> <top_p> <drafts> [tokens] [seeds]";
+
+fn fail(msg: &str) -> ! {
+    eprintln!("sampled: {msg}");
+    std::process::exit(2);
+}
+
+fn num<T: std::str::FromStr>(s: &str, what: &str) -> T {
+    s.parse().unwrap_or_else(|_| fail(&format!("{what} must be a number, got {s:?}\n{USAGE}")))
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 6 {
-        eprintln!("usage: sampled <model_dir> <code|chat> <temperature> <top_p> <drafts> [tokens] [seeds]");
-        std::process::exit(2);
+    if !(6..=8).contains(&args.len()) {
+        fail(USAGE);
     }
     let dir = std::path::PathBuf::from(&args[1]);
     let kind = args[2].as_str();
     let msg = match kind {
         "code" => "Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.",
-        _ => "A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.",
+        "chat" => "A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.",
+        _ => fail(&format!("the kind must be code or chat, got {kind:?}")),
     };
-    let temp: f32 = args[3].parse().expect("temperature");
-    let top_p: f32 = args[4].parse().expect("top_p");
-    let drafts: usize = args[5].parse().expect("drafts");
-    let max_tokens: usize = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(256);
-    let seeds: u64 = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(3);
-    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap());
-    let mut engine = Engine::load(&dir, be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let temp: f32 = num(&args[3], "temperature");
+    let top_p: f32 = num(&args[4], "top_p");
+    let drafts: usize = num(&args[5], "drafts");
+    let max_tokens: usize = args.get(6).map_or(256, |s| num(s, "tokens"));
+    let seeds: u64 = args.get(7).map_or(3, |s| num(s, "seeds"));
+    if seeds == 0 || max_tokens < 2 {
+        fail("seeds must be at least 1 and tokens at least 2");
+    }
+    let params = |seed: u64| SamplingParams { temperature: temp, top_p, top_k: 20, seed: Some(seed), ..SamplingParams::qwen_thinking() };
+    if let Err(e) = params(0).validate() {
+        fail(&format!("{e}\n{USAGE}"));
+    }
+    if spec::plain_greedy(&params(0)) || !spec::sampled_drafting_ok(&params(0)) {
+        fail(&format!("temperature {temp}, top-p {top_p} is not a sampled request this test can draft for (it measures sampled drafting: use a temperature above 0)"));
+    }
+
+    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap_or_else(|e| fail(&format!("CUDA device 0 did not start: {e}"))));
+    let info = be.info();
+    println!("backend: {} ({})", info.name, info.device);
+
+    let mut engine = Engine::load(&dir, be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap_or_else(|e| fail(&format!("loading {}: {e}", dir.display())));
     engine.mtp_drafts_sampled = drafts;
+    let used = engine.drafts_for(&params(0));
+    let drafting = match (&used, drafts) {
+        (None, 0) => "drafts 0 (plain decoding)".to_string(),
+        (Some(o), d) if o.max_drafts == d => {
+            if o.adaptive {
+                format!("drafts up to {d} per step (adaptive)")
+            } else {
+                format!("drafts {d} per step")
+            }
+        }
+        (Some(o), d) => fail(&format!("asked for {d} drafts, but the engine would run {} on {}; refusing", o.max_drafts, info.name)),
+        (None, d) => fail(&format!(
+            "asked for {d} drafts, but the engine would not draft (model has an MTP head: {}; dumping: {}; {} allows at most {})",
+            engine.model.mtp.is_some(),
+            engine.model.dumping(),
+            info.name,
+            engine.model.backend.invariant_rows().saturating_sub(1).min(spec::MAX_DRAFTS)
+        )),
+    };
+
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let (mut toks, mut secs, mut ttft, mut kept, mut drafted) = (0usize, 0.0f64, 0.0f64, 0usize, 0usize);
+    let (mut toks, mut after_first, mut secs, mut ttft, mut kept, mut drafted) = (0usize, 0usize, 0.0f64, 0.0f64, 0usize, 0usize);
     for seed in 0..=seeds {
         let req = GenRequest {
             messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str(msg))])],
             tools: None,
             chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
-            sampling: Some(SamplingParams { temperature: temp, top_p, top_k: 20, seed: Some(seed), ..SamplingParams::qwen_thinking() }),
+            sampling: Some(params(seed)),
             max_tokens,
             stop: vec![],
         };
-        let r = engine.generate(&req, &cancel, &mut |_| {}).expect("generate");
+        let r = engine.generate(&req, &cancel, &mut |_| {}).unwrap_or_else(|e| fail(&format!("generate: {e}")));
         if seed == 0 {
-            continue; // warm-up
+            continue; // warm-up, not counted
         }
         toks += r.output_ids.len();
+        // decode_seconds is the time after the first token, so count the tokens after it
+        after_first += r.output_ids.len().saturating_sub(1);
         secs += r.decode_seconds;
         ttft += r.ttft;
         kept += r.accepted;
         drafted += r.drafted;
     }
+    let speed = if secs > 0.0 { format!("{:.1} tokens/s", after_first as f64 / secs) } else { "no writing time to measure".to_string() };
     println!(
-        "{kind}, temperature {temp}, top-p {top_p}, top-k 20, drafts {drafts}: {toks} tokens over {seeds} replies, {:.1} tokens/s, first token after {:.2} s; {kept}/{drafted} drafts kept ({:.0}%)",
-        toks as f64 / secs,
+        "{kind}, temperature {temp}, top-p {top_p}, top-k 20, {drafting}: {toks} tokens over {seeds} replies, {speed} (over the {after_first} tokens after each reply's first), first token after {:.2} s{}",
         ttft / seeds as f64,
-        100.0 * kept as f64 / drafted.max(1) as f64
+        if drafts > 0 { format!("; {kept}/{drafted} drafts kept ({:.0}%)", 100.0 * kept as f64 / drafted.max(1) as f64) } else { String::new() }
     );
 }
