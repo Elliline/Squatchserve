@@ -29,7 +29,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 21] = [
+const EXTRA_KERNELS: [&str; 23] = [
     "ple_gate",
     "argmax_rows",
     "attention_part",
@@ -51,6 +51,8 @@ const EXTRA_KERNELS: [&str; 21] = [
     "moe_down_comb5",
     "moe_down_comb6",
     "moe_down_comb8",
+    "place_cols",
+    "block_conv2",
 ];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
@@ -1504,6 +1506,62 @@ impl Backend for MetalBackend {
         let out = self.act(&[n, d * times])?;
         let mut r = self.lock()?;
         self.elementwise(&mut r, "tile_cols", &[B::T(&out), B::T(x)], &[i32_of(n, "rows")?, i32_of(d, "cols")?, i32_of(times, "times")?], &[], n * d * times)?;
+        Ok(out)
+    }
+
+    /// The DFlash2 drafter's column join, on the GPU (one copy per part).
+    fn concat_cols(&self, parts: &[&Tensor]) -> Result<Tensor> {
+        let first = parts.first().ok_or_else(|| Error::backend("concat_cols: nothing to join"))?;
+        let n = first.rows();
+        if parts.iter().any(|t| t.rows() != n || t.dtype != DType::BF16) {
+            return Err(Error::backend("concat_cols: parts need the same rows, bf16"));
+        }
+        self.check_bf16(parts, "concat_cols")?;
+        let total: usize = parts.iter().map(|t| t.cols()).sum();
+        let out = self.act(&[n, total])?;
+        let mut r = self.lock()?;
+        let mut off = 0usize;
+        for t in parts {
+            let cp = t.cols();
+            // the kernel counts elements in 32 bits
+            i32_of(n * cp, "elements")?;
+            if n * cp > 0 {
+                self.elementwise(
+                    &mut r,
+                    "place_cols",
+                    &[B::T(&out), B::T(t)],
+                    &[i32_of(n, "rows")?, i32_of(cp, "part cols")?, i32_of(total, "total cols")?, i32_of(off, "col offset")?],
+                    &[],
+                    n * cp,
+                )?;
+            }
+            off += cp;
+        }
+        Ok(out)
+    }
+
+    /// The DFlash2 block convolution on the GPU, rounded as the host does.
+    fn block_conv2(&self, x: &Tensor, base: &Tensor, dk: &Tensor, col: usize, group: usize) -> Result<Tensor> {
+        self.check_bf16(&[x, base, dk], "block_conv2")?;
+        let (n, c) = shape2(x);
+        if group == 0 || c % group != 0 || base.numel() != 2 * c || dk.rows() != n || dk.cols() < col + 2 * (c / group) {
+            return Err(Error::backend("block_conv2: shapes don't fit"));
+        }
+        // the kernel counts elements in 32 bits
+        i32_of(n * c, "elements")?;
+        let out = self.act(&[n, c])?;
+        if n == 0 || c == 0 {
+            return Ok(out);
+        }
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "block_conv2",
+            &[B::T(&out), B::T(x), B::T(base), B::T(dk)],
+            &[i32_of(n, "rows")?, i32_of(c, "cols")?, i32_of(dk.cols(), "dk cols")?, i32_of(col, "dk col")?, i32_of(group, "group")?],
+            &[],
+            n * c,
+        )?;
         Ok(out)
     }
 

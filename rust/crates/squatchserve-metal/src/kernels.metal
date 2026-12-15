@@ -991,6 +991,34 @@ kernel void copy_u16(device ushort* dst [[buffer(0)]], device const ushort* src 
     if (gid < uint(I[0])) dst[(ulong)I[1] + gid] = src[(ulong)I[2] + gid];
 }
 
+// concat_cols, one part at a time: out[r, off + j] = part[r, j] for a part
+// of cp columns, in an output of total columns. I: n, cp, total, off
+kernel void place_cols(device ushort* out [[buffer(0)]], device const ushort* part [[buffer(1)]], IP, uint gid [[thread_position_in_grid]]) {
+    const uint n = uint(I[0]), cp = uint(I[1]);
+    if (gid >= n * cp) return;
+    const uint r = gid / cp, j = gid % cp;
+    out[(ulong)r * uint(I[2]) + uint(I[3]) + j] = part[gid];
+}
+
+// The DFlash2 block convolution (Backend::block_conv2), as the host does it:
+// y[t,c] = rb(k0·x[t,c] + k1·x[t-1,c]) with k_o = base[o,c] + dk[t, col + o·G + c/group]
+// in float32, each product and sum rounded on its own (fp contract is off
+// for this file), x[-1] = 0. I: n, c, ldk, col, group
+kernel void block_conv2(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* base [[buffer(2)]],
+                        device const ushort* dk [[buffer(3)]], IP, uint gid [[thread_position_in_grid]]) {
+    const uint n = uint(I[0]), c = uint(I[1]), group = uint(I[4]);
+    if (gid >= n * c) return;
+    const uint t = gid / c, ch = gid % c, g = c / group;
+    device const ushort* d = dk + (ulong)t * uint(I[2]) + uint(I[3]);
+    const float k0 = b2f(base[ch]) + b2f(d[ch / group]);
+    float s = k0 * b2f(x[gid]);
+    if (t > 0) {
+        const float k1 = b2f(base[c + ch]) + b2f(d[g + ch / group]);
+        s = s + k1 * b2f(x[gid - c]);
+    }
+    out[gid] = f2b(s);
+}
+
 // I: n, d
 kernel void embedding(device ushort* out [[buffer(0)]], device const ushort* table [[buffer(1)]], device const uint* ids [[buffer(2)]], IP,
                       uint gid [[thread_position_in_grid]]) {

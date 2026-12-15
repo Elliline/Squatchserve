@@ -138,6 +138,9 @@ side, and `block_conv2`, the block convolution.
   the host.
 - **CUDA** has native kernels for both. The conformance suite checks them
   against the CPU (`ops_match_the_cpu_backend`).
+- **Metal** has native kernels for both too (`place_cols`, one copy per
+  part, and `block_conv2`), checked the same way; before them every
+  drafting pass waited on about 20 trips through the host.
 - **Everything else in the drafter** uses operations every backend already
   has: linear, RMS norm, rope, attention, SwiGLU, add and embedding.
 
