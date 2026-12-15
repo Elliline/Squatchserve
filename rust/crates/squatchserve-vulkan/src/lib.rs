@@ -1458,11 +1458,15 @@ impl Backend for VulkanBackend {
         let identb = self.stage(&bytes_u32(&ident))?;
         let xp = self.ptr(x)?;
         self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r, true)?;
-        // up reads what gate reads (x, the route table: written before
-        // gate's barrier; the weights) and writes u, allocated before gate
-        // and touched by nothing recorded since that barrier: it may run
-        // alongside gate (one barrier fewer a layer)
-        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, true)?;
+        // No barrier before up: it reads what gate reads (x and the route
+        // table, both written before gate's barrier; the weights) and writes
+        // only u, allocated before gate's barrier; gate writes only g. Its
+        // safety rests on gate's barrier and on nothing between these two
+        // lines writing u, x or rt (keep it so: no fill of u, no route
+        // fix-up here, and gate and up on the same kernel path).
+        // (Another thread's work recorded in between is ordered by its own
+        // barrier and touches none of these.)
+        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, false)?;
         self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
         self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r, true)?;
         let out = self.act(&[n, d])?;
