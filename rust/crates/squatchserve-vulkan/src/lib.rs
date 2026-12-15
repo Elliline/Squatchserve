@@ -672,6 +672,17 @@ impl VulkanBackend {
 }
 
 impl Backend for VulkanBackend {
+    /// GPU time inside kernels since the last call (and since the last
+    /// `take_profile`), only while dispatches are timed
+    /// (SQUATCHSERVE_VK_PROFILE=1): for the per-part breakdown. Clears the
+    /// kernel table.
+    fn take_gpu_time(&self) -> Option<f64> {
+        if !self.gpu.profiling() {
+            return None;
+        }
+        Some(self.gpu.take_profile().iter().map(|p| p.2).sum::<f64>() / 1e3)
+    }
+
     /// 1-8 rows give each row exactly what it gets alone (8 since
     /// 2026-12-15, for DFlash2 blocks of 6 and 8; before that 4).
     /// 5-8 rows, checked on the Halo on 2026-12-15: the linears use the

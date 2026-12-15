@@ -194,7 +194,33 @@ pub struct RocmBackend {
     device_name: String,
     /// Per-kernel times (SQUATCHSERVE_ROCM_PROFILE=1), see `take_profile`.
     profile: Option<Mutex<HashMap<&'static str, (u64, f64)>>>,
+    /// GPU-side kernel times from HIP events (SQUATCHSERVE_ROCM_PROFILE=gpu),
+    /// see `take_profile`. For speed work only.
+    events: Option<Mutex<EventProf>>,
 }
+
+/// Start and stop events stamped by every launch (hipExtModuleLaunchKernel), read
+/// back in `take_profile`: nothing waits between launches, so the times are
+/// the kernels' own and the gaps between them.
+#[derive(Default)]
+struct EventProf {
+    /// Created events, reused across `take_profile` calls (two per launch).
+    pool: Vec<hipEvent_t>,
+    /// Kernels launched since the last `take_profile`, in order.
+    names: Vec<&'static str>,
+    /// The event calls (always Some once created).
+    api: Option<&'static ProfApi>,
+    /// Launches past `EVENT_LAUNCHES_MAX` since the last `take_profile` (untimed).
+    skipped: u64,
+}
+
+/// Launches timed between two `take_profile` calls at most (two events
+/// each); later ones run untimed, so a long run can't grow the pool forever.
+const EVENT_LAUNCHES_MAX: usize = 1 << 18;
+
+// SAFETY: HIP events are process-wide handles, usable from any thread; the
+// pool is only touched under its Mutex.
+unsafe impl Send for EventProf {}
 
 #[derive(Clone, Copy)]
 enum Arg {
@@ -307,7 +333,15 @@ impl RocmBackend {
             let mut ring: *mut c_void = std::ptr::null_mut();
             check(hipHostMalloc(&mut ring, STAGING_BYTES, 0), "pinned staging memory")?;
             let staging = Mutex::new(Staging { base: ring as usize, cap: STAGING_BYTES, off: 0 });
-            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())) })
+            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())), events: (std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "gpu"))
+                .then(|| match profile_api() {
+                    Some(api) => Some(Mutex::new(EventProf { api: Some(api), ..Default::default() })),
+                    None => {
+                        eprintln!("SQUATCHSERVE_ROCM_PROFILE=gpu: this HIP runtime has no event timing calls; not timing");
+                        None
+                    }
+                })
+                .flatten() })
         }
     }
 
@@ -421,6 +455,31 @@ impl RocmBackend {
             unsafe { hipDeviceSynchronize() };
             std::time::Instant::now()
         });
+        if let Some(mut ep) = self.events.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).filter(|ep| {
+            ep.names.len() < EVENT_LAUNCHES_MAX
+        }) {
+            let api = ep.api.ok_or_else(|| Error::backend("profile events without the HIP event calls"))?;
+            let i = 2 * ep.names.len();
+            while ep.pool.len() < i + 2 {
+                let mut e = std::ptr::null_mut();
+                // SAFETY: creates an event into a local out-pointer.
+                check(unsafe { (api.hipEventCreate)(&mut e) }, "profile event")?;
+                ep.pool.push(e);
+            }
+            let gx = grid.0.max(1).checked_mul(block).ok_or_else(|| Error::backend(format!("{name}: grid too large to time")))?;
+            // SAFETY: as for hipModuleLaunchKernel below (same function and
+            // arguments; the work size is in threads); the two events are
+            // live pool events, stamped by the dispatch itself.
+            check(
+                unsafe { (api.hipExtModuleLaunchKernel)(f, gx, grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut(), ep.pool[i], ep.pool[i + 1], 0) },
+                name,
+            )?;
+            ep.names.push(name);
+            return Ok(());
+        }
+        if let Some(m) = &self.events {
+            m.lock().unwrap_or_else(|e| e.into_inner()).skipped += 1;
+        }
         check(
             unsafe { hipModuleLaunchKernel(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
             name,
@@ -439,7 +498,55 @@ impl RocmBackend {
     /// GPU time per kernel since the last call (needs
     /// `SQUATCHSERVE_ROCM_PROFILE=1`, which waits after every launch):
     /// (kernel, launches, seconds), largest first.
+    ///
+    /// With `SQUATCHSERVE_ROCM_PROFILE=gpu` the times come from HIP events
+    /// instead (nothing waits between launches), and one extra line is
+    /// added: `(gap between kernels)`, the GPU-side time from one kernel's
+    /// end to the next one's start. That includes any copy, fill or rocBLAS
+    /// call queued in between (those are not launches, so not timed apart).
     pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
+        if let Some(m) = &self.events {
+            let mut ep = m.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tab: HashMap<&'static str, (u64, f64)> = HashMap::new();
+            let n = ep.names.len();
+            let Some(api) = ep.api else { return Vec::new() };
+            if n > 0 {
+                // SAFETY: the last recorded event; waits for every launch before it.
+                unsafe { (api.hipEventSynchronize)(ep.pool[2 * n - 1]) };
+            }
+            let mut failed = 0u64;
+            let mut secs = |a: hipEvent_t, b: hipEvent_t| {
+                let mut t = 0f32;
+                // SAFETY: two recorded, completed events from the pool.
+                if unsafe { (api.hipEventElapsedTime)(&mut t, a, b) } != 0 {
+                    failed += 1;
+                }
+                t as f64 / 1e3
+            };
+            for i in 0..n {
+                let k = secs(ep.pool[2 * i], ep.pool[2 * i + 1]);
+                let e = tab.entry(ep.names[i]).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += k;
+                if i > 0 {
+                    let g = secs(ep.pool[2 * i - 1], ep.pool[2 * i]);
+                    let e = tab.entry("(gap between kernels)").or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += g;
+                }
+            }
+            if ep.skipped > 0 {
+                tab.insert("(launches not timed: over the cap)", (ep.skipped, 0.0));
+            }
+            if failed > 0 {
+                tab.insert("(event reads failed, counted as 0)", (failed, 0.0));
+            }
+            ep.names.clear();
+            ep.skipped = 0;
+            let mut v: Vec<_> = tab.into_iter().map(|(k, (c, s))| (k, c, s)).collect();
+            v.sort_by(|a, b| b.2.total_cmp(&a.2));
+            return v;
+        }
         let Some(p) = &self.profile else { return Vec::new() };
         let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<_> = p.drain().map(|(k, (n, s))| (k, n, s)).collect();
@@ -873,6 +980,14 @@ impl Drop for RocmBackend {
         unsafe {
             hipSetDevice(self.h.ordinal);
             hipDeviceSynchronize();
+            if let Some(m) = &self.events {
+                let ep = m.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(api) = ep.api {
+                    for &e in &ep.pool {
+                        (api.hipEventDestroy)(e);
+                    }
+                }
+            }
             rocblas_destroy_handle(self.h.blas);
             if let Ok(st) = self.staging.lock() {
                 hipHostFree(st.base as *mut c_void);
@@ -886,6 +1001,14 @@ fn shape2(t: &Tensor) -> (usize, usize) {
 }
 
 impl Backend for RocmBackend {
+    /// GPU time inside kernels since the last call (and since the last
+    /// `take_profile`), only with SQUATCHSERVE_ROCM_PROFILE=gpu: for the
+    /// per-part breakdown. Clears the kernel table.
+    fn take_gpu_time(&self) -> Option<f64> {
+        self.events.as_ref()?;
+        Some(self.take_profile().iter().filter(|e| !e.0.starts_with('(')).map(|e| e.2).sum())
+    }
+
     /// 1-8 rows give each row exactly what it gets alone (8 since
     /// 2026-12-15, for DFlash2 blocks of 6 and 8; before that 4).
     /// 5-8 rows, checked on the Halo on 2026-12-15: the linears use the

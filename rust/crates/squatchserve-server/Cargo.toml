@@ -33,5 +33,9 @@ sha1.workspace = true
 
 # Vulkan only (uses the Vulkan backend's own profiler)
 [[example]]
+name = "decodeparts"
+required-features = ["rocm", "vulkan"]
+
+[[example]]
 name = "vkgaps"
 required-features = ["vulkan"]

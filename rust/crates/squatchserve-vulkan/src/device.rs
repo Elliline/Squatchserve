@@ -710,6 +710,12 @@ impl Gpu {
         v
     }
 
+    /// Whether dispatches are being timed (SQUATCHSERVE_VK_PROFILE=1 on a
+    /// queue with timestamps).
+    pub fn profiling(&self) -> bool {
+        self.stream.lock().map(|s| s.prof.is_some()).unwrap_or(false)
+    }
+
     pub fn launches(&self) -> u64 {
         self.stream.lock().map(|s| s.launches).unwrap_or(0)
     }
