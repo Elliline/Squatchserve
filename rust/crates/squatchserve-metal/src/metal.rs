@@ -29,12 +29,13 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 24] = [
+const EXTRA_KERNELS: [&str; 25] = [
     "ple_gate",
     "argmax_rows",
     "attention_part",
     "attention_merge",
     "moe_route",
+    "moe_route_scan",
     "attention_gqa8",
     "index_select",
     "gemv_aff4_1",
@@ -270,6 +271,8 @@ pub struct MetalBackend {
     /// The wider delta-rule kernel for prompts (`delta_rule_128_wide`); off
     /// with SQUATCHSERVE_METAL_WIDE_DELTA=0.
     pub wide_delta: std::sync::atomic::AtomicBool,
+    /// SQUATCHSERVE_METAL_PROFILE=shapes: profile entries per kernel and grid.
+    profile_shapes: bool,
     gemv_rows: usize,
     /// Which buffer arguments each kernel writes (bit i = buffer(i)), read
     /// from the kernel source: the concurrent encoder's dependency tracking.
@@ -427,6 +430,7 @@ impl MetalBackend {
                     mapped_bytes: AtomicU64::new(0),
                     attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
                     gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
+                    profile_shapes: std::env::var("SQUATCHSERVE_METAL_PROFILE").is_ok_and(|v| v == "shapes"),
                     wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
                     gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
                     writes,
@@ -764,8 +768,11 @@ impl MetalBackend {
             let before = r.gpu_seconds;
             self.sync(r)?;
             let dt = r.gpu_seconds - before;
+            let by_shape = self.profile_shapes;
             if let Some(p) = r.profile.as_mut() {
-                let e = p.entry(name.to_string()).or_insert((0.0, 0));
+                // (SQUATCHSERVE_METAL_PROFILE=shapes: one entry per kernel and grid)
+                let key = if by_shape { format!("{name} {}x{}", grid.0, grid.1) } else { name.to_string() };
+                let e = p.entry(key).or_insert((0.0, 0));
                 e.0 += dt;
                 e.1 += 1;
             }
@@ -1011,6 +1018,24 @@ fn check_affine(w: &Tensor, scales: &Tensor, biases: &Tensor, bits: usize, group
 }
 
 impl MetalBackend {
+    /// Device routing alone, for the op test: (experts, weights) per token
+    /// and slot from `moe_route` or (`scan`) the earlier `moe_route_scan`.
+    pub fn route_for_test(&self, logits: &Tensor, k: usize, normalize: bool, scan: bool) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.check_bf16(&[logits], "route")?;
+        let (n, ne) = shape2(logits);
+        if n == 0 || k == 0 || k > 16 || k > ne || ne > 1024 {
+            return Err(Error::backend("route_for_test: unsupported sizes"));
+        }
+        let exps = self.zeros(DType::F32, &[n, k])?;
+        let wts = self.zeros(DType::F32, &[n, k])?;
+        {
+            let mut r = self.lock()?;
+            self.dispatch(&mut r, if scan { "moe_route_scan" } else { "moe_route" }, &[B::T(&exps), B::T(&wts), B::T(logits)], &[i32_of(ne, "experts")?, k as i32, normalize as i32], &[], (n, 1), 32, &[])?;
+        }
+        let e = self.to_host_f32(&exps)?.into_iter().map(f32::to_bits).collect();
+        Ok((e, self.to_host_f32(&wts)?))
+    }
+
     /// Decoding: route on the GPU and read the experts route by route, with no
     /// round trip to the host. Prompts (many routes) keep the host routing,
     /// which sorts routes by expert for the grouped GEMM.

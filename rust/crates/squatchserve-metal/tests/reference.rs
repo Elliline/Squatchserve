@@ -767,15 +767,18 @@ fn wide_delta_rule_agrees_with_the_exact_kernel() {
             let ot = gpu.delta_rule(&qkv, &g, &beta, &st, hk, hv, dk, dv).unwrap();
             let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
             assert_eq!(kernels.iter().any(|k| k == "delta_rule_128_wide"), wide && n > 8, "{n} rows, wide {wide}: kernels {kernels:?}");
+            // the state straight after the main call, then (handed on) after 5 exact rows
             let mut o = gpu.to_host_f32(&ot).unwrap();
+            let s_main = gpu.to_host_f32(&st).unwrap();
             let o5 = gpu.delta_rule(&qkv5, &g5, &beta5, &st, hk, hv, dk, dv).unwrap();
             o.extend(gpu.to_host_f32(&o5).unwrap());
-            res.push((o, gpu.to_host_f32(&st).unwrap()));
+            res.push((o, s_main, gpu.to_host_f32(&st).unwrap()));
         }
         metal.wide_delta.store(true, std::sync::atomic::Ordering::Relaxed);
         let (e, w) = (&res[0], &res[1]);
         if n <= 8 {
-            assert!(e.0.iter().zip(&w.0).all(|(x, y)| x.to_bits() == y.to_bits()), "{n} rows must take the exact kernel");
+            let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same(&e.0, &w.0) && same(&e.1, &w.1) && same(&e.2, &w.2), "{n} rows must take the exact kernel");
             continue;
         }
         let rel = |x: &[f32], y: &[f32]| -> f64 {
@@ -789,5 +792,69 @@ fn wide_delta_rule_agrees_with_the_exact_kernel() {
         // bf16 output: about 2^-9 relative per value at most
         assert!(ro < 4e-3, "{n} tokens: wide delta-rule output differs by {ro:.2e}");
         assert!(rs < 1e-4, "{n} tokens: wide delta-rule state differs by {rs:.2e}");
+        let rh = rel(&e.2, &w.2);
+        assert!(rh < 1e-4, "{n} tokens: state after the hand-off differs by {rh:.2e}");
+    }
+}
+
+/// MoE routing on the GPU: the register version (`moe_route`) picks the same
+/// experts with the same weight bits as the earlier one (`moe_route_scan`),
+/// for random logits, heavy ties, all-equal rows, NaN, -inf and +inf, with
+/// expert counts that do and don't fill the 32 lanes evenly.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn moe_route_matches_the_earlier_kernel() {
+    use squatchserve_core::backend::*;
+    let metal = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let gpu: &dyn Backend = &metal;
+    let mut seed = 4242u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    for (ne, k, norm) in [(256usize, 8usize, true), (256, 8, false), (60, 8, true), (1024, 16, true), (8, 8, true), (33, 1, false)] {
+        let mut l: Vec<f32> = Vec::new();
+        let rows = 8;
+        for row in 0..rows {
+            for e in 0..ne {
+                let r = (next() % 2001) as f32 / 1000.0 - 1.0;
+                l.push(match row {
+                    0 | 1 => r * 4.0,
+                    2 => ((next() % 4) as f32) * 0.5,  // heavy ties
+                    3 => 0.25,                          // all equal
+                    4 => if e % 7 == 3 { f32::NAN } else { r },
+                    5 => f32::NEG_INFINITY,
+                    6 => if e == ne / 2 { f32::INFINITY } else { r },
+                    _ => if e % 3 == 0 { f32::NEG_INFINITY } else { r * 8.0 },
+                });
+            }
+        }
+        let bits: Vec<u16> = l.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect();
+        let t = gpu.upload(HostData::Bf16(&bits), &[rows, ne]).unwrap();
+        let (e1, w1) = metal.route_for_test(&t, k, norm, false).unwrap();
+        let (e0, w0) = metal.route_for_test(&t, k, norm, true).unwrap();
+        assert_eq!(e1, e0, "{ne} experts, top {k}: experts differ");
+        for (i, (a, b)) in w1.iter().zip(&w0).enumerate() {
+            assert!(a.to_bits() == b.to_bits(), "{ne} experts, top {k}: weight {i} differs: {a} vs {b}");
+        }
+        // the host's routing (prompts, big verify passes) gives the same bits on
+        // the rows without NaN or +inf
+        let lf: Vec<f32> = bits.iter().map(|&b| squatchserve_core::numerics::bf16_to_f32(b)).collect();
+        for row in [0usize, 1, 2, 3, 7] {
+            let host = squatchserve_core::fused::route(&lf[row * ne..(row + 1) * ne], 1, ne, k, norm);
+            for (slot, r) in host.iter().enumerate() {
+                let i = row * k + slot;
+                assert_eq!(r.expert, e1[i], "{ne} experts, top {k}, row {row} slot {slot}: host picks another expert");
+                assert!(r.weight.to_bits() == w1[i].to_bits(), "{ne} experts, top {k}, row {row} slot {slot}: host weight {} vs {}", r.weight, w1[i]);
+            }
+        }
+        // sane on the ordinary rows: distinct experts, all in range
+        for row in [0usize, 1, 2] {
+            let mut seen = e1[row * k..(row + 1) * k].to_vec();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), k, "{ne} experts, row {row}: repeated expert {:?}", &e1[row * k..(row + 1) * k]);
+            assert!(seen.iter().all(|&e| (e as usize) < ne));
+        }
     }
 }

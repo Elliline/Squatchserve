@@ -889,7 +889,74 @@ inline float exp_exact(float x) {
 // p = exp(l - max) / Σ exp (sum in expert order), top-k by p with ties to the
 // lower expert, w = p / Σ_topk p (slot order) if normalizing, rounded to bf16.
 // One simdgroup per token. I: experts (<= 1024), k (<= 16), normalize.
+// (NaN and -inf are never chosen.) After the sum each lane only
+// touches its own experts (lane, lane + 32, ...): it divides them, and the
+// lane owning a chosen expert marks it, so the k rounds need no barriers.
+// Every round scans in the same order and reduces with the same shuffles as
+// `moe_route_scan` (the earlier version, kept for the op test), so it picks
+// the same experts with the same weights.
 kernel void moe_route(device uint* oe [[buffer(0)]], device float* ow [[buffer(1)]], device const ushort* logits [[buffer(2)]], IP,
+                      uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    int ne = I[0], k = I[1];
+    threadgroup float p[1024] __attribute__((aligned(16)));
+    device const ushort* row = logits + (ulong)t * ne;
+    float m = -INFINITY;
+    for (int e = lane; e < ne; e += 32) m = max(m, b2f(row[e]));
+    m = simd_max(m);
+    for (int e = lane; e < ne; e += 32) p[e] = exp_exact(b2f(row[e]) - m);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    if (lane == 0) {
+        // in expert order, as the host does; 4 at a time from threadgroup
+        // memory so the adds don't wait on each load (p is 16-byte aligned)
+        threadgroup const float4* p4 = (threadgroup const float4*)p;
+        int e = 0;
+        for (; e + 4 <= ne; e += 4) {
+            float4 q = p4[e / 4];
+            sum += q.x;
+            sum += q.y;
+            sum += q.z;
+            sum += q.w;
+        }
+        for (; e < ne; e++) sum += p[e];
+    }
+    sum = simd_broadcast(sum, 0);
+    // (lane 0's reads above are done before any lane writes: every write
+    // below needs `sum`, and the barrier orders the rest; this relies on the
+    // threadgroup being one simdgroup of 32, as both dispatches send)
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = lane; e < ne; e += 32) p[e] = p[e] / sum;
+    float cp[16];
+    uint ci[16];
+    for (int s = 0; s < k; s++) {
+        float best = -INFINITY;
+        int bi = ne;
+        for (int e = lane; e < ne; e += 32) {
+            float v = p[e];
+            if (v > best) { best = v; bi = e; }
+        }
+        // (NaN or all -inf logits leave bi = ne: fall back below)
+        for (ushort off = 16; off > 0; off /= 2) {
+            float ob = simd_shuffle_xor(best, off);
+            int oi = simd_shuffle_xor(bi, off);
+            if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+        }
+        if (bi >= ne) bi = s;  // only with NaN/inf logits: any valid expert (k <= ne)
+        cp[s] = best;
+        ci[s] = uint(bi);
+        if (bi % 32 == int(lane)) p[bi] = -INFINITY;
+    }
+    if (lane == 0) {
+        float total = 0.0f;
+        for (int s = 0; s < k; s++) total += cp[s];
+        for (int s = 0; s < k; s++) {
+            oe[t * k + s] = ci[s];
+            ow[t * k + s] = rb(I[2] != 0 ? cp[s] / total : cp[s]);
+        }
+    }
+}
+
+kernel void moe_route_scan(device uint* oe [[buffer(0)]], device float* ow [[buffer(1)]], device const ushort* logits [[buffer(2)]], IP,
                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     int ne = I[0], k = I[1];
     threadgroup float p[1024];
