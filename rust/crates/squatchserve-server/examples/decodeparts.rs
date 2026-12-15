@@ -59,7 +59,8 @@ impl Be {
     }
 }
 
-/// CPU time of this process so far (user + system), from /proc (Linux).
+/// CPU time of this process so far (user + system), from /proc (Linux;
+/// assumes the usual 100 clock ticks a second).
 fn cpu_seconds() -> f64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let tail = stat.rsplit(')').next().unwrap_or("");
@@ -162,6 +163,10 @@ fn main() {
     println!("wall: {wall:.2} ms per token ({:.1} tokens/s); rounds {:?}", 1e3 / wall, walls.iter().map(|w| format!("{w:.2}")).collect::<Vec<_>>());
     println!("CPU time: {cpu:.2} ms per token ({:.0}% of wall; above ~90% the host can't queue work fast enough)", 100.0 * cpu / wall);
 
+    // whether a GPU timer is on (only the GPU timers report it;
+    // SQUATCHSERVE_ROCM_PROFILE=1 does not)
+    let gpu_clock = dbe.take_gpu_time().is_some();
+
     // 3. kernels (only with the backend's GPU timer on)
     if !kern.is_empty() {
         kern.sort_by(|a, b| b.2.total_cmp(&a.2));
@@ -172,7 +177,11 @@ fn main() {
             _ => kern.iter().filter(|e| !is_gap(e.0)).map(|e| e.1).sum::<u64>() as f64 / per,
         };
         println!("kernels: {inside:.2} ms inside kernels per token ({:.0}% of wall), {launches:.0} launches per token", 100.0 * inside / wall);
-        println!("between kernels (wall - inside): {:.2} ms ({:.2} us per launch)", wall - inside, 1e3 * (wall - inside) / launches);
+        if !gpu_clock {
+            println!("note: this timer waits after every launch, so the times below include that wait");
+        }
+        let mean = walls.iter().sum::<f64>() / walls.len() as f64;
+        println!("between kernels (mean wall - inside): {:.2} ms ({:.2} us per launch)", mean - inside, 1e3 * (mean - inside) / launches);
         println!("| kernel | ms per token | % of wall | launches per token | us each |");
         for (k, n, s) in &kern {
             let ms = s * 1e3 / per;
@@ -182,7 +191,6 @@ fn main() {
 
     // 2. the model's per-part clock (a wait after each part): wall time per
     // part, or with the GPU timer on, GPU time inside kernels per part
-    let gpu_clock = !kern.is_empty();
     let mut tm = Timings { gpu_clock, ..Default::default() };
     let t = Instant::now();
     for _ in 0..steps {

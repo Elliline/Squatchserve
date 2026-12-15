@@ -208,7 +208,13 @@ struct EventProf {
     pool: Vec<hipEvent_t>,
     /// Kernels launched since the last `take_profile`, in order.
     names: Vec<&'static str>,
+    /// The event calls (always Some once created).
+    api: Option<&'static ProfApi>,
 }
+
+/// Launches timed between two `take_profile` calls at most (two events
+/// each); later ones run untimed, so a long run can't grow the pool forever.
+const EVENT_LAUNCHES_MAX: usize = 1 << 18;
 
 // SAFETY: HIP events are process-wide handles, usable from any thread; the
 // pool is only touched under its Mutex.
@@ -325,7 +331,15 @@ impl RocmBackend {
             let mut ring: *mut c_void = std::ptr::null_mut();
             check(hipHostMalloc(&mut ring, STAGING_BYTES, 0), "pinned staging memory")?;
             let staging = Mutex::new(Staging { base: ring as usize, cap: STAGING_BYTES, off: 0 });
-            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())), events: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "gpu").then(|| Mutex::new(EventProf::default())) })
+            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())), events: (std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "gpu"))
+                .then(|| match profile_api() {
+                    Some(api) => Some(Mutex::new(EventProf { api: Some(api), ..Default::default() })),
+                    None => {
+                        eprintln!("SQUATCHSERVE_ROCM_PROFILE=gpu: this HIP runtime has no event timing calls; not timing");
+                        None
+                    }
+                })
+                .flatten() })
         }
     }
 
@@ -439,21 +453,22 @@ impl RocmBackend {
             unsafe { hipDeviceSynchronize() };
             std::time::Instant::now()
         });
-        if let Some(m) = &self.events {
+        if let Some(m) = self.events.as_ref().filter(|m| m.lock().map_or(true, |ep| ep.names.len() < EVENT_LAUNCHES_MAX)) {
             let mut ep = m.lock().unwrap_or_else(|e| e.into_inner());
+            let api = ep.api.ok_or_else(|| Error::backend("profile events without the HIP event calls"))?;
             let i = 2 * ep.names.len();
             while ep.pool.len() < i + 2 {
                 let mut e = std::ptr::null_mut();
                 // SAFETY: creates an event into a local out-pointer.
-                check(unsafe { hipEventCreate(&mut e) }, "profile event")?;
+                check(unsafe { (api.hipEventCreate)(&mut e) }, "profile event")?;
                 ep.pool.push(e);
             }
-            let (gx, gy, b) = (grid.0.max(1), grid.1.max(1), block.max(1));
+            let gx = grid.0.max(1).checked_mul(block).ok_or_else(|| Error::backend(format!("{name}: grid too large to time")))?;
             // SAFETY: as for hipModuleLaunchKernel below (same function and
             // arguments; the work size is in threads); the two events are
             // live pool events, stamped by the dispatch itself.
             check(
-                unsafe { hipExtModuleLaunchKernel(f, gx * b, gy, 1, b, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut(), ep.pool[i], ep.pool[i + 1], 0) },
+                unsafe { (api.hipExtModuleLaunchKernel)(f, gx, grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut(), ep.pool[i], ep.pool[i + 1], 0) },
                 name,
             )?;
             ep.names.push(name);
@@ -488,25 +503,34 @@ impl RocmBackend {
             let mut ep = m.lock().unwrap_or_else(|e| e.into_inner());
             let mut tab: HashMap<&'static str, (u64, f64)> = HashMap::new();
             let n = ep.names.len();
+            let Some(api) = ep.api else { return Vec::new() };
             if n > 0 {
                 // SAFETY: the last recorded event; waits for every launch before it.
-                unsafe { hipEventSynchronize(ep.pool[2 * n - 1]) };
+                unsafe { (api.hipEventSynchronize)(ep.pool[2 * n - 1]) };
             }
-            let ms = |a: hipEvent_t, b: hipEvent_t| {
+            let mut failed = 0u64;
+            let mut secs = |a: hipEvent_t, b: hipEvent_t| {
                 let mut t = 0f32;
                 // SAFETY: two recorded, completed events from the pool.
-                unsafe { hipEventElapsedTime(&mut t, a, b) };
+                if unsafe { (api.hipEventElapsedTime)(&mut t, a, b) } != 0 {
+                    failed += 1;
+                }
                 t as f64 / 1e3
             };
             for i in 0..n {
+                let k = secs(ep.pool[2 * i], ep.pool[2 * i + 1]);
                 let e = tab.entry(ep.names[i]).or_insert((0, 0.0));
                 e.0 += 1;
-                e.1 += ms(ep.pool[2 * i], ep.pool[2 * i + 1]);
+                e.1 += k;
                 if i > 0 {
-                    let g = tab.entry("(gap between kernels)").or_insert((0, 0.0));
-                    g.0 += 1;
-                    g.1 += ms(ep.pool[2 * i - 1], ep.pool[2 * i]);
+                    let g = secs(ep.pool[2 * i - 1], ep.pool[2 * i]);
+                    let e = tab.entry("(gap between kernels)").or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += g;
                 }
+            }
+            if failed > 0 {
+                tab.insert("(event reads failed, counted as 0)", (failed, 0.0));
             }
             ep.names.clear();
             let mut v: Vec<_> = tab.into_iter().map(|(k, (c, s))| (k, c, s)).collect();
@@ -947,9 +971,10 @@ impl Drop for RocmBackend {
             hipSetDevice(self.h.ordinal);
             hipDeviceSynchronize();
             if let Some(m) = &self.events {
-                if let Ok(ep) = m.lock() {
+                let ep = m.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(api) = ep.api {
                     for &e in &ep.pool {
-                        hipEventDestroy(e);
+                        (api.hipEventDestroy)(e);
                     }
                 }
             }

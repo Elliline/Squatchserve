@@ -7,7 +7,9 @@
 //! Prints GB/s of weight bytes read, and microseconds per call, for bf16
 //! (2 bytes per value), FP8 and int8 (1 byte, the q4 mix's dense layers)
 //! weights, for the shapes decoding uses. `--only <text>` keeps the shapes
-//! whose name contains the text.
+//! whose name contains the text. For the smallest shapes (32 or 4 rows)
+//! the time is mostly launch cost: read "us per call", not GB/s. int8 GB/s
+//! leaves out the scales (about 3% more).
 
 use squatchserve_core::backend::{HostData, LinearWeight};
 use std::time::Instant;
