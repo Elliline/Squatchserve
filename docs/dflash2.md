@@ -214,7 +214,9 @@ GPU was at 42-48 °C. "Tokens a step" counts the target's own token.
 
 Drafted text was the same as plain in every run.
 
-For 8 users at once, the total was 37.5-37.6 tok/s in every mode. Drafting
+For 8 users at once (256 tokens each), the total is 99.5-99.6 tok/s in
+every mode (remeasured 2026-12-15; the 37.5 first written here came from a
+bug in the 8-user test, which read the users one at a time). Drafting
 only runs while a request is alone, so a batch decodes plainly whatever the
 setting.
 

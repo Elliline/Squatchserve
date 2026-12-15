@@ -11,12 +11,15 @@
 //! Drafted text is checked against plain greedy text token for token.
 //! `--taps mix,mean` compares the two ways of reading the target layers
 //! first (drafts kept per step at block 8) and continues with the better.
-//! `--users N` runs N requests at once through the scheduler (4 chat, 4
-//! code) and reports their total tokens per second.
+//! `--users N` runs N requests at once through the scheduler (the essay
+//! prompts of `serve.rs`, which don't stop early), each read on its own
+//! thread as a real client would, and reports their total tokens per
+//! second. It fails, naming the user, if any reply is cut off, comes back
+//! short of `--users-tokens`, or differs from the same request run alone.
 
 use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
 use squatchserve_core::dflash::DFlash2;
-use squatchserve_core::engine::{DrafterKind, Engine, Event, GenRequest, Scheduler, SchedulerConfig};
+use squatchserve_core::engine::{DrafterKind, Engine, Event, FinishReason, GenRequest, Scheduler, SchedulerConfig};
 use squatchserve_core::json::Value;
 use squatchserve_core::model::{LoadOptions, TapKind};
 use squatchserve_core::sampling::SamplingParams;
@@ -119,25 +122,73 @@ fn cell(engine: &mut Engine, mode: &str, msg: &str, tokens: usize, runs: usize, 
     Some(c)
 }
 
-fn users(engine: &Arc<Engine>, n: usize, tokens: usize) -> (f64, usize) {
-    let sched = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: 32, max_batch: n.min(8) });
+/// The 8-user prompts: distinct long answers (as `serve.rs` "essays":
+/// different experts per user, no early stops).
+fn user_reqs(n: usize, tokens: usize) -> Vec<GenRequest> {
+    const TOPICS: [&str; 8] = ["the history of lighthouses", "how bees make honey", "the water cycle", "building a stone bridge", "the life of a glacier", "how a violin is made", "the first railways", "coral reefs"];
+    (0..n).map(|i| req(&format!("Write a long, detailed essay about {}. Use at least 800 words.", TOPICS[i % TOPICS.len()]), tokens)).collect()
+}
+
+/// One run of `reqs` at once through the scheduler, each reply read on its
+/// own thread. Total tokens per second, or what went wrong for which user.
+/// `one_by_one` reads the replies one after another on this thread instead
+/// (the 2026-12-14 bug, kept to show the checks catch it; it only shows
+/// when a reply is longer than its 256-message channel: 256 tokens showed
+/// it on Sparky, well over 256 (e.g. 300) is sure to).
+fn users(engine: &Arc<Engine>, reqs: &[GenRequest], alone: &[Vec<u32>], one_by_one: bool) -> Result<(f64, usize), String> {
+    let sched = Scheduler::start(engine.clone(), SchedulerConfig { max_queue: 32, max_batch: reqs.len().min(8) });
     let t = Instant::now();
-    let subs: Vec<_> = (0..n).map(|i| sched.submit(req(if i % 2 == 0 { CHAT } else { CODE }, tokens)).unwrap()).collect();
-    let mut total = 0;
-    for s in subs {
+    let subs: Vec<_> = reqs.iter().map(|r| sched.submit(r.clone()).map_err(|e| format!("submit: {e:?}"))).collect::<Result<_, _>>()?;
+    let read = |s: squatchserve_core::engine::Submission| -> Result<squatchserve_core::engine::GenResult, String> {
+        let mut pieces = 0;
         for e in s.events.iter() {
-            if let Event::Done(r) = e {
-                total += r.output_ids.len();
-                break;
+            match e {
+                // the engine marks a reply whose text it had to drop
+                Event::Done(_) if s.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                    return Err(format!("some of its text was dropped (the engine gave up waiting for this reader), after {pieces} pieces of text"))
+                }
+                Event::Done(r) => return Ok(r),
+                Event::Error(e) => return Err(format!("error after {pieces} pieces of text: {}", e.message)),
+                Event::Text { .. } => pieces += 1,
+                _ => {}
             }
-            if let Event::Error(e) = e {
-                panic!("request failed: {e:?}");
+        }
+        Err(format!("cut off: no result arrived, after {pieces} pieces of text (about one a token)"))
+    };
+    let results: Vec<_> = if one_by_one {
+        subs.into_iter().map(read).collect()
+    } else {
+        // one reader per user, all reading at once
+        let readers: Vec<_> = subs.into_iter().map(|s| std::thread::spawn(move || read(s))).collect();
+        readers.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reader thread panicked".into()))).collect()
+    };
+    let secs = t.elapsed().as_secs_f64();
+    sched.shutdown();
+    let mut total = 0;
+    let mut bad = Vec::new();
+    for (i, r) in results.iter().enumerate() {
+        let want = reqs[i].max_tokens;
+        match r {
+            Err(e) => bad.push(format!("user {}: {e}; asked for {want} tokens", i + 1)),
+            Ok(r) => {
+                let got = r.output_ids.len();
+                total += got;
+                if r.finish == FinishReason::Cancelled {
+                    bad.push(format!("user {}: cancelled after {got} of {want} tokens", i + 1));
+                } else if got != want {
+                    bad.push(format!("user {}: {got} tokens instead of {want} ({:?})", i + 1, r.finish));
+                } else if r.output_ids != alone[i] {
+                    let same = r.output_ids.iter().zip(&alone[i]).take_while(|(a, b)| a == b).count();
+                    bad.push(format!("user {}: differs from the same request run alone at token {same}", i + 1));
+                }
             }
         }
     }
-    let secs = t.elapsed().as_secs_f64();
-    drop(sched);
-    (total as f64 / secs, total)
+    if bad.is_empty() {
+        Ok((total as f64 / secs, total))
+    } else {
+        Err(bad.join("; "))
+    }
 }
 
 /// Where a drafting step's time goes: per block size, the drafter and the
@@ -213,6 +264,7 @@ fn main() {
     let configs = list(&flag("--configs").unwrap_or("v0:c0".into()));
     let n_users: usize = flag("--users").and_then(|s| s.parse().ok()).unwrap_or(0);
     let users_modes = list(&flag("--users-modes").unwrap_or("plain".into()));
+    let one_by_one = args.iter().any(|a| a == "--users-read-one-by-one");
     let users_tokens: usize = flag("--users-tokens").and_then(|s| s.parse().ok()).unwrap_or(256);
 
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
@@ -292,20 +344,51 @@ fn main() {
     }
 
     if n_users > 0 {
+        // a batch is at most 8, and every user gets a different essay
+        if n_users > 8 || users_tokens == 0 {
+            eprintln!("--users must be 1-8 and --users-tokens at least 1");
+            std::process::exit(2);
+        }
         let mut engine = engine;
+        let reqs = user_reqs(n_users, users_tokens);
+        // each request alone, plain greedy: what every reply must match
+        set_mode(&mut engine, "plain");
+        let never = AtomicBool::new(false);
+        let alone: Vec<Vec<u32>> = reqs.iter().map(|r| engine.generate(r, &never, &mut |_| {}).expect("request alone").output_ids).collect();
+        for (i, a) in alone.iter().enumerate() {
+            if a.len() < users_tokens {
+                eprintln!("FAIL: user {}'s prompt stops by itself after {} of {users_tokens} tokens, so it can't test full-length replies", i + 1, a.len());
+                std::process::exit(1);
+            }
+        }
         for m in &users_modes {
             set_mode(&mut engine, m);
             let e = Arc::new(engine);
-            std::thread::sleep(std::time::Duration::from_secs(cool));
-            let temp = gpu_temp();
             let mut v = Vec::new();
+            let mut temps = Vec::new();
             let mut tot = 0;
             for _ in 0..runs {
-                let (s, n) = users(&e, n_users, users_tokens);
-                v.push(s);
-                tot = n;
+                std::thread::sleep(std::time::Duration::from_secs(cool));
+                temps.push(gpu_temp());
+                match users(&e, &reqs, &alone, one_by_one) {
+                    Ok((s, n)) => {
+                        v.push(s);
+                        tot = n;
+                    }
+                    Err(why) => {
+                        println!("FAIL: {n_users} users, {m}: {why}");
+                        std::process::exit(1);
+                    }
+                }
             }
-            println!("{n_users} users, {m}: {:.1} tokens/s in total ({tot} tokens per run; GPU {temp} C)", median(v));
+            let each: Vec<String> = v.iter().map(|s| format!("{s:.1}")).collect();
+            println!(
+                "{n_users} users, {m}: {:.1} tokens/s in total (runs {}; {tot} of {} tokens; every reply full and identical to it alone; GPU C before runs {})",
+                median(v.clone()),
+                each.join(", "),
+                n_users.saturating_mul(users_tokens),
+                temps.join(", ")
+            );
             engine = Arc::try_unwrap(e).ok().expect("scheduler still holds the engine");
         }
     }
