@@ -104,6 +104,17 @@ fn dflash_block_env(name: &str, default: usize) -> Result<usize> {
 /// docs/dflash2.md); sampled drafting off until measured to pay.
 pub const DFLASH2_DEFAULT_BLOCK: usize = 8;
 
+/// The default DFlash2 block size for a backend: `DFLASH2_DEFAULT_BLOCK`,
+/// except Metal, where checking 5-8 rows costs about as much as 8 and
+/// block 4 was measured fastest for chat and code (docs/dflash2.md, "Mac
+/// Studio results").
+pub fn dflash2_default_block(backend: &str) -> usize {
+    match backend {
+        "metal" => 4,
+        _ => DFLASH2_DEFAULT_BLOCK,
+    }
+}
+
 /// What to generate.
 #[derive(Clone, Debug)]
 pub struct GenRequest {
@@ -200,7 +211,7 @@ impl Engine {
             None if model.backend.name() == "cuda" && std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty()) => DrafterKind::DFlash2,
             None => DrafterKind::Mtp,
         };
-        let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", DFLASH2_DEFAULT_BLOCK)?;
+        let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", dflash2_default_block(model.backend.name()))?;
         let dflash_drafts_sampled = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", 0)?;
         let dflash = match std::env::var("SQUATCHSERVE_DFLASH2").ok().filter(|v| !v.trim().is_empty()) {
             // a drafter that doesn't fit this model: run without it (another

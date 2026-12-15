@@ -2098,10 +2098,12 @@ impl Backend for MetalBackend {
         Ok(unsafe { std::slice::from_raw_parts(out.ptr() as *const u32, n).to_vec() })
     }
 
-    /// Rows up to 4: the matrix-vector kernels give each row exactly what it
-    /// gets alone (so drafting can check up to 3 drafts per step).
+    /// Rows up to 8: every decode kernel gives each row exactly what it
+    /// gets alone (tests/reference.rs `rows_up_to_8_match_one_at_a_time`;
+    /// drafted greedy output matches plain at DFlash2 blocks of 6 and 8), so
+    /// drafting can check up to 7 drafts per step. Was 4 until 2026-12-15.
     fn invariant_rows(&self) -> usize {
-        4
+        8
     }
 
     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {

@@ -370,7 +370,79 @@ fn mtp_drafting_matches_plain_greedy() {
     squatchserve_core::spec_check::greedy_drafting_matches_plain(&engine, &[("short", short), ("3,500 tokens", long)], 96).unwrap();
 }
 
-/// MTP rollback: forced rejections at every position, 1-3 drafts, short and
+/// MTP with 4-7 drafts a step (possible on Metal since `invariant_rows` is
+/// 8, through SQUATCHSERVE_MTP) gives exactly the plain greedy tokens, on
+/// the short and 3,500-token prompts of `mtp_drafting_matches_plain_greedy`
+/// (which checks 1-3) and a code prompt. On the Studio MTP's own guesses
+/// never chain past about 4 tokens (5-7 drafts keep exactly what 4 do), so
+/// rows 6-8 deciding a step is shown by `dflash2_drafting_matches_plain_greedy`
+/// at blocks 6 and 8 and by `mtp_rollback_restores_state`, not here; this
+/// test says which it saw.
+#[test]
+#[ignore = "needs the metal device and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_4_to_7_drafts_match_plain_greedy() {
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    use squatchserve_core::sampling::SamplingParams;
+    use squatchserve_core::spec::MtpOptions;
+    let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
+    let mtp_dir = std::env::var_os("SQUATCHSERVE_MTP_DIR").map(std::path::PathBuf::from);
+    let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let engine = Engine::load(&dir, backend, &LoadOptions { load_mtp: true, mtp_dir, ..Default::default() }).expect("load");
+    assert!(engine.model.mtp.is_some(), "no MTP head (set SQUATCHSERVE_MTP_DIR for MLX files)");
+    assert_eq!(engine.drafter, squatchserve_core::engine::DrafterKind::Mtp, "unset SQUATCHSERVE_DRAFTER / SQUATCHSERVE_DFLASH2: this tests MTP");
+    let top = engine.model.backend.invariant_rows().saturating_sub(1).min(squatchserve_core::spec::MAX_DRAFTS);
+    assert!(top >= 7, "this backend checks at most {top} drafts a step");
+    let r = Reference::load(&reference_dir()).expect("reference");
+    let short = r.prompts.iter().find(|p| p.id == "prose").expect("prose prompt").prompt_ids.clone();
+    let mut long = Vec::new();
+    while long.len() < 3500 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(3500);
+    let code = {
+        use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
+        use squatchserve_core::json::Value;
+        let req = squatchserve_core::engine::GenRequest {
+            messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str("Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests."))])],
+            tools: None,
+            chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        };
+        engine.prompt_ids(&req).unwrap().0
+    };
+    let greedy = SamplingParams::greedy();
+    let mut longest_runs = false;
+    for (name, ids) in [("short", &short), ("3,500 tokens", &long), ("code", &code)] {
+        let (plain, _) = squatchserve_core::spec_check::reply(&engine, ids, 96, &greedy, 0, None).unwrap();
+        let mut kept_at_4 = 0;
+        for n in 4..=7usize {
+            let o = MtpOptions { max_drafts: n, adaptive: false, sampled: false };
+            let (out, (acc, prop)) = squatchserve_core::spec_check::reply(&engine, ids, 96, &greedy, 0, Some(o)).unwrap();
+            let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+            eprintln!("{name}, {n} drafts: {acc} of {prop} drafts accepted; same as plain for {same} of 96 tokens");
+            assert_eq!(out, plain, "{name}, {n} drafts: differs from plain greedy at token {same}");
+            assert!(acc < prop, "{name}, {n} drafts: no draft was ever rejected, so rollback went untested");
+            // more kept with 7 drafts than with 4: some step kept a 5th or later draft
+            if n == 4 {
+                kept_at_4 = acc;
+            } else if n == 7 && acc > kept_at_4 {
+                longest_runs = true;
+            }
+        }
+    }
+    eprintln!(
+        "{}",
+        if longest_runs { "some step kept more than 4 drafts" } else { "no step kept more than 4 drafts: MTP's guesses don't chain that far here (rows 6-8: see the DFlash2 and rollback tests)" }
+    );
+}
+
+/// MTP rollback: forced rejections at every position, 1 to `invariant_rows - 1` drafts, short and
 /// long prompts; the state after the rollback must equal, bit for bit, that
 /// of a sequence that only saw the kept tokens (see squatchserve_core::rollback).
 /// Metal undoes rejected drafts by replaying the kept rows (DnCkpt::Replay).
@@ -381,7 +453,9 @@ fn mtp_rollback_restores_state() {
     let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
     let backend: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
     let model = Model::load(&dir, backend, &LoadOptions { load_mtp: false, ..Default::default() }).expect("load");
-    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], 3, 4).unwrap();
+    // as many drafts as a step may check (invariant_rows - 1: 7 since 2026-12-15)
+    let top = model.backend.invariant_rows().saturating_sub(1).min(squatchserve_core::spec::MAX_DRAFTS);
+    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], top, 4).unwrap();
     let (table, ok) = squatchserve_core::rollback::report(&cases);
     println!("{table}");
     assert!(ok, "a rollback left a different state");

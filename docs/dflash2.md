@@ -115,7 +115,7 @@ so those slots come out the same as in a full block.
 |---|---|
 | `SQUATCHSERVE_DRAFTER` | `off`, `mtp` or `dflash2`; unset: `dflash2` on CUDA when the drafter's folder is given, else `mtp` |
 | `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start (a drafter that doesn't fit the model is skipped with a warning unless `dflash2` was asked for) |
-| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8, the most a step can check on CUDA) |
+| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8 on CUDA, the most a step can check there; 4 on Metal, measured fastest on the Mac Studio) |
 | `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head. Cut from BF16, FP8 and (since 2026-12-15) MLX affine heads |
 | `SQUATCHSERVE_DFLASH2_CUTOFF` | greedy steps check drafts only while the drafter's confidence that all of them are right stays at or above this; 0-1, default 0.1; 0 = always the whole block |
 | `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` | block size for sampled requests (default off) |
@@ -124,8 +124,8 @@ so those slots come out the same as in a full block.
 The engine checks at most `invariant_rows()` tokens a step, so blocks are
 capped there:
 
-- CUDA: 8.
-- ROCm, Vulkan and Metal: 4.
+- CUDA and Metal: 8 (Metal since 2026-12-15).
+- ROCm and Vulkan: 4.
 
 Drafting runs only while a request is alone, as it does with MTP.
 
@@ -222,6 +222,46 @@ every mode (remeasured 2026-12-15; the 37.5 first written here came from a
 bug in the 8-user test, which read the users one at a time). Drafting
 only runs while a request is alone, so a batch decodes plainly whatever the
 setting.
+
+## Mac Studio results (2026-12-15)
+
+Measured on the Mac Studio (M5, 64 GB, Metal) with the MLX 4-bit
+Qwen4-35B-A3B and the FP8 folder's MTP head. Each figure is greedy, single
+user, the middle of 3 runs, with 40 s of cooling before each run.
+macOS thermal pressure was nominal before every run. The `chat` prompt
+stops by itself after 37 tokens; `prose` is a long essay reply (512
+tokens) standing in for long chat answers. "mtp" is the Studio's default
+MTP (up to 3 drafts, adaptive).
+
+| | chat | code | prose |
+|---|---|---|---|
+| plain | 93.1 | 92.2 | 92.2 |
+| MTP (default) | 91.5 | 115.7 | 89.7 |
+| MTP, 1 draft | 81.9 | 115.6 | 99.9 |
+| DFlash2 block 3 | 93.0 | 130.5 | 88.6 |
+| DFlash2 block 4 | 98.0 | 146.0 | 89.5 |
+| DFlash2 block 6 | 91.0 | 139.6 | 84.6 |
+| DFlash2 block 8 | 89.0 | 144.2 | 83.0 |
+
+Drafted text was the same as plain in every run. Before the Metal work
+below, DFlash2 block 3 managed 75.5 tok/s on chat and 110.2 on code.
+
+- **Metal kernels for `concat_cols` and `block_conv2`.** Before them, every
+  drafting pass made about 20 trips through the host. With them, block 3
+  went from 75.5 to 88.3 tok/s on chat and from 110.2 to 123.3 on code.
+  Block 4 then ran at 92.4 and 137.0 (its earlier figures, about 74 and
+  125, were measured with the cutoff off by a slip in the speed program,
+  so they don't isolate the kernels).
+- **The smaller head on MLX affine heads.** Before, the 4-bit head couldn't
+  be cut, so the drafter scored all 248,320 tokens. Cutting it took chat
+  from 92 to 98.5 and code from 137 to 145.
+- **Checking more rows a step.** Metal now checks up to 8 rows (it was 4).
+  But checking 5 to 8 rows costs about what 8 rows do (22-25 ms, against
+  16.9 ms for 4 and 10.6 ms for 1), so blocks 6 and 8 keep more drafts and
+  still run slower. Block 4 is Metal's default.
+- **Where the time goes.** On the Studio, the check is most of a step. A
+  drafter pass was about 3.3 ms (measured with the whole head, before
+  the cut); the check of 4 rows is about 17 ms.
 
 ## Speed-up (Sparky, 2026-12-14)
 
