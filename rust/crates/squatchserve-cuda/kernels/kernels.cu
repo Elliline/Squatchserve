@@ -370,10 +370,11 @@ __global__ void block_conv2(bf16* out, const bf16* x, const bf16* base, const bf
         int ch = k % c;
         const bf16* d = dk + (size_t)t * ldk + col;
         float k0 = b2f(base[ch]) + b2f(d[ch / group]);
-        float s = k0 * b2f(x[k]);
+        // separate roundings, no fused multiply-add (as the host fallback)
+        float s = __fmul_rn(k0, b2f(x[k]));
         if (t > 0) {
             float k1 = b2f(base[c + ch]) + b2f(d[g + ch / group]);
-            s += k1 * b2f(x[k - c]);
+            s = __fadd_rn(s, __fmul_rn(k1, b2f(x[k - c])));
         }
         out[k] = f2b(s);
     }

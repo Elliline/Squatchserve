@@ -169,7 +169,7 @@ impl DFlashConfig {
             windows,
             block_size: num(d, "block_size")?,
             target_layers,
-            mask_id: num(d, "mask_token_id")? as u32,
+            mask_id: u32::try_from(num(d, "mask_token_id")?).map_err(|_| bad("mask_token_id is too large".into()))?,
             conv_group: num(d, "conv_group_size")?,
             selector_rank: num(d, "selector_rank")?,
             selector_top_k: num(d, "selector_top_k")?,
@@ -178,6 +178,9 @@ impl DFlashConfig {
         };
         if cfg.heads % cfg.kv_heads != 0 || cfg.head_dim % 2 != 0 || cfg.hidden % cfg.conv_group != 0 {
             return Err(bad("head or group sizes don't divide".into()));
+        }
+        if cfg.selector_top_k > cfg.vocab.min(1024) || cfg.selector_rank > 4096 {
+            return Err(bad(format!("selector_top_k {} / selector_rank {} out of range", cfg.selector_top_k, cfg.selector_rank)));
         }
         if !(2..=MAX_DRAFTS + 1).contains(&cfg.block_size) {
             return Err(bad(format!("block_size {} (this engine checks at most {} tokens a step)", cfg.block_size, MAX_DRAFTS + 1)));
@@ -471,9 +474,10 @@ impl DFlash2 {
         }
         // each slot's top-k over the vocabulary, one thread per slot
         let (v, k) = (c.vocab, c.selector_top_k);
+        // (a slot whose thread can't be started is done on this thread)
         let cands = std::thread::scope(|sc| {
-            let hs: Vec<_> = u.chunks_exact(v).map(|row| sc.spawn(move || top_k(row, k))).collect();
-            hs.into_iter().map(|h| h.join().expect("top-k thread")).collect::<Vec<_>>()
+            let hs: Vec<_> = u.chunks_exact(v).map(|row| (row, std::thread::Builder::new().spawn_scoped(sc, move || top_k(row, k)).ok())).collect();
+            hs.into_iter().map(|(row, h)| h.and_then(|h| h.join().ok()).unwrap_or_else(|| top_k(row, k))).collect::<Vec<_>>()
         });
         Ok(BlockScores { u, h, slots: n, cands })
     }
@@ -561,7 +565,11 @@ pub fn proposal(cands: &[u32], scores: &[f32], temperature: f32) -> Dist {
     let t = temperature as f64;
     let top = scores.iter().map(|&s| s as f64 / t).filter(|s| !s.is_nan()).fold(f64::NEG_INFINITY, f64::max);
     let probs: Vec<f64> = scores.iter().map(|&s| if (s as f64).is_nan() { 0.0 } else { ((s as f64 / t) - top).exp() }).collect();
-    let mass = probs.iter().sum();
+    let mass: f64 = probs.iter().sum();
+    if !mass.is_finite() || mass <= 0.0 || probs.iter().any(|p| !p.is_finite()) {
+        // non-finite scores: propose the best one alone (still checked exactly)
+        return Dist { ids: vec![cands[best(scores)]], probs: vec![1.0], mass: 1.0, fixed: true };
+    }
     Dist { ids: cands.to_vec(), probs, mass, fixed: false }
 }
 
@@ -645,6 +653,11 @@ pub struct DFlashDecoder<'a> {
 impl<'a> DFlashDecoder<'a> {
     pub fn new(model: &'a Model, dr: &'a DFlash2, capacity: usize, drafts: usize, sampled: bool) -> Result<Self> {
         let k = drafts.clamp(1, dr.cfg.block_size - 1);
+        // a check of k+1 rows must compute what one row at a time would
+        let cap = model.backend.invariant_rows().saturating_sub(1);
+        if k > cap {
+            return Err(Error::invalid(format!("{k} drafts a step: this backend checks at most {cap} (invariant_rows)")));
+        }
         let mut st = model.new_state(capacity)?;
         st.taps = Some(dr.taps());
         let ds = DraftState::new(dr, model.backend.as_ref(), capacity)?;
@@ -654,6 +667,17 @@ impl<'a> DFlashDecoder<'a> {
     /// Drafts per step.
     pub fn drafts(&self) -> usize {
         self.k
+    }
+
+    /// The drafter's context and the target must hold the same tokens.
+    fn in_step(&self) -> Result<()> {
+        if !self.started {
+            return Err(Error::invalid("DFlashDecoder: step before start"));
+        }
+        if self.ds.len() != self.st.pos() || self.m != self.st.pos() {
+            return Err(Error::backend(format!("DFlash2: drafter context {} and target {} out of step", self.ds.len(), self.st.pos())));
+        }
+        Ok(())
     }
 
     fn keep(&mut self, rows: usize) -> Result<()> {
@@ -686,7 +710,7 @@ impl Drafting for DFlashDecoder<'_> {
     }
 
     fn start(&mut self, x: u32) -> Result<()> {
-        if self.ds.is_empty() {
+        if self.ds.is_empty() || self.ds.len() != self.st.pos() {
             return Err(Error::invalid("DFlashDecoder::start before reading a prompt"));
         }
         self.m = self.st.pos();
@@ -699,9 +723,7 @@ impl Drafting for DFlashDecoder<'_> {
         if self.sampled {
             return Err(Error::invalid("a sampled DFlash2 decoder steps with its sampler (step_sampled)"));
         }
-        if !self.started {
-            return Err(Error::invalid("DFlashDecoder::step before start"));
-        }
+        self.in_step()?;
         let (model, k) = (self.model, self.k);
         let t = Instant::now();
         let scores = self.dr.draft_block(model, &mut self.ds, self.x, k + 1)?;
@@ -724,9 +746,7 @@ impl Drafting for DFlashDecoder<'_> {
         if !self.sampled {
             return Err(Error::invalid("step_sampled on a greedy DFlash2 decoder"));
         }
-        if !self.started {
-            return Err(Error::invalid("DFlashDecoder::step_sampled before start"));
-        }
+        self.in_step()?;
         let (model, k) = (self.model, self.k);
         let t = Instant::now();
         let scores = self.dr.draft_block(model, &mut self.ds, self.x, k + 1)?;
@@ -909,6 +929,8 @@ mod tests {
     fn proposal_is_the_softmax_of_the_scores() {
         let q = proposal(&[7, 9], &[0.0, 2.0f32.ln()], 1.0);
         assert!((q.prob(9) - 2.0 / 3.0).abs() < 1e-9 && (q.prob(7) - 1.0 / 3.0).abs() < 1e-9);
+        let q = proposal(&[7, 9], &[f32::INFINITY, 1.0], 1.0);
+        assert!(q.fixed && q.ids == vec![7]);
         let q = proposal(&[7, 9], &[0.0, 1.0], 0.0);
         assert!(q.fixed && q.ids == vec![9]);
         // cooler: sharper

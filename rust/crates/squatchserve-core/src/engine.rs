@@ -195,7 +195,16 @@ impl Engine {
         let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", DFLASH2_DEFAULT_BLOCK)?;
         let dflash_drafts_sampled = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", 0)?;
         let dflash = match std::env::var("SQUATCHSERVE_DFLASH2").ok().filter(|v| !v.trim().is_empty()) {
-            Some(d) => Some(DFlash2::load(Path::new(d.trim()), &model, crate::dflash::tap_from_env().map_err(Error::invalid)?)?),
+            // a drafter that doesn't fit this model: run without it (another
+            // model family loaded through the API must still load)
+            Some(d) => match DFlash2::load(Path::new(d.trim()), &model, crate::dflash::tap_from_env().map_err(Error::invalid)?) {
+                Ok(dr) => Some(dr),
+                Err(e) if drafter == DrafterKind::DFlash2 => return Err(e),
+                Err(e) => {
+                    eprintln!("squatchserve: DFlash2 drafter not loaded ({}): {}", d.trim(), e.message);
+                    None
+                }
+            },
             None if drafter == DrafterKind::DFlash2 => return Err(Error::invalid("SQUATCHSERVE_DRAFTER=dflash2 needs SQUATCHSERVE_DFLASH2 (the drafter's folder)")),
             None => None,
         };

@@ -374,6 +374,9 @@ fn dflash2_drafting_matches_plain_greedy() {
     let _gpu = one_at_a_time();
     let (mut engine, prompts) = dflash2_engine();
     let n: usize = std::env::var("SQUATCHSERVE_DFLASH2_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+    // read prompts in pieces (the drafter's context grows chunk by chunk),
+    // and the 2,000-token prompt runs past the 2,048-token window
+    engine.prefill_chunk = 768;
     squatchserve_core::spec_check::dflash_greedy_matches_plain(&mut engine, &prompts, n, &[3, 4, 6, 8]).unwrap();
 }
 

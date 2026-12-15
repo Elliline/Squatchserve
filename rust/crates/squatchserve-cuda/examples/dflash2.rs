@@ -207,7 +207,7 @@ fn main() {
             let Some(c) = cell(&mut engine, mode, msg, tokens, runs, cool, &mut plain) else { continue };
             let per = if c.steps > 0 { format!("{:.2}", 1.0 + c.kept as f64 / c.steps as f64) } else { "-".into() };
             let kept = if c.drafted > 0 { format!("{}/{} ({:.0}%)", c.kept, c.drafted, 100.0 * c.kept as f64 / c.drafted as f64) } else { "-".into() };
-            let same = if mode == "plain" { "-" } else if c.same { "yes" } else { "NO" };
+            let same = if mode == "plain" || plain.is_none() { "-" } else if c.same { "yes" } else { "NO" };
             println!("| {kind} | {mode} | {:.1} | {per} | {kept} | {} | {same} |  ({} tokens)", c.speed, c.temps.join(", "), c.tokens);
         }
     }
