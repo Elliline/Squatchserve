@@ -210,6 +210,8 @@ struct EventProf {
     names: Vec<&'static str>,
     /// The event calls (always Some once created).
     api: Option<&'static ProfApi>,
+    /// Launches past `EVENT_LAUNCHES_MAX` since the last `take_profile` (untimed).
+    skipped: u64,
 }
 
 /// Launches timed between two `take_profile` calls at most (two events
@@ -453,8 +455,9 @@ impl RocmBackend {
             unsafe { hipDeviceSynchronize() };
             std::time::Instant::now()
         });
-        if let Some(m) = self.events.as_ref().filter(|m| m.lock().map_or(true, |ep| ep.names.len() < EVENT_LAUNCHES_MAX)) {
-            let mut ep = m.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut ep) = self.events.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).filter(|ep| {
+            ep.names.len() < EVENT_LAUNCHES_MAX
+        }) {
             let api = ep.api.ok_or_else(|| Error::backend("profile events without the HIP event calls"))?;
             let i = 2 * ep.names.len();
             while ep.pool.len() < i + 2 {
@@ -473,6 +476,9 @@ impl RocmBackend {
             )?;
             ep.names.push(name);
             return Ok(());
+        }
+        if let Some(m) = &self.events {
+            m.lock().unwrap_or_else(|e| e.into_inner()).skipped += 1;
         }
         check(
             unsafe { hipModuleLaunchKernel(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
@@ -529,10 +535,14 @@ impl RocmBackend {
                     e.1 += g;
                 }
             }
+            if ep.skipped > 0 {
+                tab.insert("(launches not timed: over the cap)", (ep.skipped, 0.0));
+            }
             if failed > 0 {
                 tab.insert("(event reads failed, counted as 0)", (failed, 0.0));
             }
             ep.names.clear();
+            ep.skipped = 0;
             let mut v: Vec<_> = tab.into_iter().map(|(k, (c, s))| (k, c, s)).collect();
             v.sort_by(|a, b| b.2.total_cmp(&a.2));
             return v;
