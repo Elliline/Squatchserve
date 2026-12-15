@@ -685,9 +685,10 @@ impl Backend for VulkanBackend {
     ///
     /// The 8-row promise assumes top_k <= 8 (8 rows x 8 routes =
     /// ROUTE_GEMV_MAX; more routes take the grouped prompt path, which is
-    /// not row-invariant) and k % 8 == 0 for bf16 weights (else rocBLAS /
-    /// GEMM). Qwen4-35B-A3B has top_k 8 (checked bit for bit by
-    /// `batch_invariance_moe` in small_batches_are_batch_invariant); a model
+    /// not row-invariant) and k % 8 == 0 for bf16 weights (else the tiled
+    /// GEMM). Qwen4-35B-A3B has top_k 8 (checked bit for bit with FP8
+    /// experts by `batch_invariance_moe` in small_batches_are_batch_invariant;
+    /// q8/q4 experts at 64 routes by the DFlash2 text test only); a model
     /// with more experts per token needs this lowered to 64 / top_k.
     ///
     /// Earlier, 1-4 rows: Checked on the

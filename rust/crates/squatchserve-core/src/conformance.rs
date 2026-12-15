@@ -962,12 +962,7 @@ fn split2(r: Result<(Tensor, Option<Tensor>)>) -> (Result<Tensor>, Result<Tensor
     }
 }
 
-/// Batch invariance on one backend: each fused op run on `rows` rows at
-/// once must give exactly the bits it gives row by row (and for DeltaNet
-/// and attention, token by token, with the same states and caches after).
-/// MTP verification relies on this to give output identical to greedy
-/// decoding. Only meaningful for small batches (decoding sizes).
-/// The MoE block with `top_k` experts per token (1-8; the fixture has 8):
+/// The MoE block (FP8 experts) with `top_k` experts per token (1-8; the fixture has 8):
 /// `rows` rows at once against one row at a time, bit for bit. With 8 rows
 /// and top_k 8 this reaches 64 routes, where the ROCm and Vulkan backends
 /// still take their one-route-per-row path (ROUTE_GEMV_MAX); the main
@@ -983,17 +978,21 @@ pub fn batch_invariance_moe(be: Arc<dyn Backend>, rows: usize, top_k: usize) -> 
     let (x, _) = c.bf(&[rows, FD_D], 1.0)?;
     let mp = crate::fused::MoeParams { top_k, ..fx.moe_params(0) };
     let all = b.to_host_f32(&b.moe(&x, &mp)?)?;
-    let mut off = 0usize;
     let mut one = Vec::with_capacity(all.len());
     for i in 0..rows {
         let r = b.zeros(DType::BF16, &[1, FD_D])?;
         b.copy_rows(&r, 0, &x, i, 1)?;
         one.extend(b.to_host_f32(&b.moe(&r, &mp)?)?);
     }
-    off += all.iter().zip(&one).filter(|(p, q)| p.to_bits() != q.to_bits()).count() + all.len().abs_diff(one.len());
+    let off = all.iter().zip(&one).filter(|(p, q)| p.to_bits() != q.to_bits()).count() + all.len().abs_diff(one.len());
     Ok(OpResult { op: format!("moe top_k {top_k}, {rows} rows"), elements: all.len(), off, max_rel: 0.0, ok: off == 0, error: None })
 }
 
+/// Batch invariance on one backend: each fused op run on `rows` rows at
+/// once must give exactly the bits it gives row by row (and for DeltaNet
+/// and attention, token by token, with the same states and caches after).
+/// MTP verification relies on this to give output identical to greedy
+/// decoding. Only meaningful for small batches (decoding sizes).
 pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResult>> {
     let b = be.as_ref();
     // run the same backend twice: "a" all rows at once, "b" one row at a time
