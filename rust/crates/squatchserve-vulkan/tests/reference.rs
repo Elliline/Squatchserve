@@ -276,3 +276,75 @@ fn small_batches_are_batch_invariant() {
     }
     eprintln!("fp8 linear, 8 rows at once: every row bit for bit as alone");
 }
+
+/// The engine with the DFlash2 drafter (SQUATCHSERVE_DFLASH2_DIR) loaded
+/// next to the model, and the drafter's three test prompts (as on CUDA): a
+/// short chat prompt, a code prompt and a ~2,000-token one.
+fn dflash2_engine() -> (squatchserve_core::engine::Engine, Vec<(&'static str, Vec<u32>)>) {
+    use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
+    use squatchserve_core::engine::{Engine, GenRequest};
+    use squatchserve_core::json::Value;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let ddir = std::env::var_os("SQUATCHSERVE_DFLASH2_DIR").expect("set SQUATCHSERVE_DFLASH2_DIR to the DFlash2 drafter's folder");
+    let be = Arc::new(squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU"));
+    let mut engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let tap = squatchserve_core::dflash::tap_from_env().unwrap();
+    engine.dflash = Some(squatchserve_core::dflash::DFlash2::load(std::path::Path::new(&ddir), &engine.model, tap).unwrap());
+    let chat = |msg: &str| {
+        let req = GenRequest {
+            messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str(msg))])],
+            tools: None,
+            chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        };
+        engine.prompt_ids(&req).unwrap().0
+    };
+    let short = chat("A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.");
+    let code = chat("Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.");
+    let r = Reference::load(&reference_dir()).expect("reference");
+    let mut long = Vec::new();
+    while long.len() < 2000 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(2000);
+    (engine, vec![("chat", short), ("code", code), ("2,000 tokens", long)])
+}
+
+/// DFlash2 drafting gives exactly the plain greedy tokens on a chat, a code
+/// and a ~2,000-token prompt, for block sizes 3, 4, 6 and 8
+/// (SQUATCHSERVE_DFLASH2_BLOCKS, comma-separated, to check fewer), with the
+/// drafter as loaded and with whole blocks and the whole head. A block the
+/// backend can't check row-invariantly is an error, not a skip.
+#[test]
+#[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_drafting_matches_plain_greedy() {
+    let (mut engine, prompts) = dflash2_engine();
+    let n: usize = std::env::var("SQUATCHSERVE_DFLASH2_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+    let blocks: Vec<usize> = std::env::var("SQUATCHSERVE_DFLASH2_BLOCKS")
+        .unwrap_or_else(|_| "3,4,6,8".into())
+        .split(',')
+        .map(|b| b.trim().parse().expect("SQUATCHSERVE_DFLASH2_BLOCKS: block sizes, e.g. 3,4,6,8"))
+        .collect();
+    // read prompts in pieces (the drafter's context grows chunk by chunk),
+    // and the 2,000-token prompt runs past the 2,048-token window
+    engine.prefill_chunk = 768;
+    squatchserve_core::spec_check::dflash_greedy_matches_plain(&mut engine, &prompts, n, &blocks).unwrap();
+}
+
+/// Sampled DFlash2 drafting has exactly the plain sampling distribution:
+/// the same chi-square test as MTP's. SQUATCHSERVE_SPEC_RUNS replies per
+/// setting (default 600).
+#[test]
+#[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_sampled_drafting_matches_plain_sampling() {
+    let (mut engine, _) = dflash2_engine();
+    engine.drafter = squatchserve_core::engine::DrafterKind::DFlash2;
+    let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
+}
