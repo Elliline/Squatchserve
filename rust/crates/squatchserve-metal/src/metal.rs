@@ -29,7 +29,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 23] = [
+const EXTRA_KERNELS: [&str; 24] = [
     "ple_gate",
     "argmax_rows",
     "attention_part",
@@ -53,6 +53,7 @@ const EXTRA_KERNELS: [&str; 23] = [
     "moe_down_comb8",
     "place_cols",
     "block_conv2",
+    "delta_rule_128_wide",
 ];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
@@ -266,6 +267,9 @@ pub struct MetalBackend {
     /// Testing: use the one-row-per-simdgroup affine decode kernel
     /// (`SQUATCHSERVE_GEMV_SIMPLE`, read once at start).
     pub gemv_simple: std::sync::atomic::AtomicBool,
+    /// The wider delta-rule kernel for prompts (`delta_rule_128_wide`); off
+    /// with SQUATCHSERVE_METAL_WIDE_DELTA=0.
+    pub wide_delta: std::sync::atomic::AtomicBool,
     gemv_rows: usize,
     /// Which buffer arguments each kernel writes (bit i = buffer(i)), read
     /// from the kernel source: the concurrent encoder's dependency tracking.
@@ -423,6 +427,7 @@ impl MetalBackend {
                     mapped_bytes: AtomicU64::new(0),
                     attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
                     gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
+                    wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
                     gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
                     writes,
                     concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
@@ -1661,13 +1666,16 @@ impl Backend for MetalBackend {
         self.buf(state)?;
         let out = self.act(&[n, hv * dv])?;
         let mut r = self.lock()?;
+        // prompts (more rows than a drafting check, whose rows must match
+        // decoding's bit for bit): the wider kernel, if not turned off
+        let wide = n > INVARIANT_ROWS && dv % 8 == 0 && self.wide_delta.load(Ordering::Relaxed);
         self.dispatch(
             &mut r,
-            "delta_rule_128",
+            if wide { "delta_rule_128_wide" } else { "delta_rule_128" },
             &[B::T(&out), B::T(qkv), B::T(g), B::T(beta), B::T(state)],
             &[i32_of(n, "rows")?, i32_of(hk, "heads")?, i32_of(hv, "heads")?, i32_of(dv, "dim")?],
             &[],
-            (hv * dv / 32, 1),
+            (hv * dv / if wide { 8 } else { 32 }, 1),
             32,
             &[],
         )?;

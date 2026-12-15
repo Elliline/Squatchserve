@@ -1195,6 +1195,65 @@ kernel void deltanet_gates(device float* g [[buffer(0)]], device ushort* beta [[
     beta[gid] = f2b(sigmoid_f(b2f(b[gid])));
 }
 
+// The delta rule for prompts (more rows than a drafting check): as
+// delta_rule_128, but each value column's 128-long sums are split over 4
+// lanes (32 keys each, combined with two shuffles), so 4 times as many
+// threads share the recurrence and each token's chain is a quarter as long.
+// Its sums run in a different order from delta_rule_128, so prompts round
+// slightly differently; decoding and drafting checks keep delta_rule_128.
+kernel void delta_rule_128_wide(device ushort* out [[buffer(0)]], device const ushort* qkv [[buffer(1)]], device const float* g [[buffer(2)]],
+                                device const ushort* beta [[buffer(3)]], device float* state [[buffer(4)]], IP,
+                                uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const int DK = 128, P = 4, KP = DK / P;
+    int n = I[0], hk = I[1], hv = I[2], dv = I[3];
+    // a simdgroup: 8 value columns x 4 key parts
+    int slices = dv / 8;
+    int h = tg / slices, j = (tg % slices) * 8 + int(lane) / P, part = int(lane) % P;
+    int kh = h / (hv / hk);
+    int cols = 2 * hk * DK + hv * dv;
+    threadgroup float qs[DK], ks[DK];
+    float s[KP];
+    device float* st = state + (ulong)h * DK * dv;
+    // lane part holds keys part, part + 4, ... (neighbouring lanes read
+    // neighbouring threadgroup words: no bank conflicts)
+    for (int i = 0; i < KP; i++) s[i] = st[(ulong)(i * P + part) * dv + j];
+    float scale = precise::rsqrt(float(DK));
+    for (int t = 0; t < n; t++) {
+        device const ushort* row = qkv + (ulong)t * cols;
+        float qv[4], kv[4];
+        float qn = 0.0f, kn = 0.0f;
+        for (int e = 0; e < 4; e++) {
+            qv[e] = b2f(row[kh * DK + lane * 4 + e]);
+            kv[e] = b2f(row[hk * DK + kh * DK + lane * 4 + e]);
+            qn += qv[e] * qv[e];
+            kn += kv[e] * kv[e];
+        }
+        qn = simd_sum(qn);
+        kn = simd_sum(kn);
+        float qi = precise::rsqrt(qn + 1e-6f), ki = precise::rsqrt(kn + 1e-6f);
+        for (int e = 0; e < 4; e++) {
+            qs[lane * 4 + e] = qv[e] * qi * scale;
+            ks[lane * 4 + e] = kv[e] * ki;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float decay = precise::exp(g[(ulong)t * hv + h]);
+        float b = b2f(beta[(ulong)t * hv + h]);
+        float v = b2f(row[2 * hk * DK + h * dv + j]);
+        float m = 0.0f;
+        for (int i = 0; i < KP; i++) { s[i] *= decay; m += s[i] * ks[i * P + part]; }
+        m += simd_shuffle_xor(m, 1);
+        m += simd_shuffle_xor(m, 2);
+        float delta = (v - m) * b;
+        float o = 0.0f;
+        for (int i = 0; i < KP; i++) { s[i] += ks[i * P + part] * delta; o += s[i] * qs[i * P + part]; }
+        o += simd_shuffle_xor(o, 1);
+        o += simd_shuffle_xor(o, 2);
+        if (part == 0) out[(ulong)t * hv * dv + h * dv + j] = f2b(o);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < KP; i++) st[(ulong)(i * P + part) * dv + j] = s[i];
+}
+
 // The gated delta rule, sequential over tokens. Key head size 128.
 // One simdgroup per (value head, 32 value columns): lane j owns column
 // slice*32 + j of the state (128 floats in registers). q/k norms are computed

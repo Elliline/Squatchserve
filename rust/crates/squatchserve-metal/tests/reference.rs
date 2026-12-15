@@ -723,3 +723,71 @@ fn argmax_rows_matches_the_host() {
         }
     }
 }
+
+/// The prompt delta rule (`delta_rule_128_wide`, more rows than a drafting
+/// check) agrees with the exact token-by-token kernel within rounding (its
+/// sums run in another order), output and state, at the model's head
+/// counts, for 37 and 300 tokens; a check-sized step (8 rows) still takes
+/// the exact kernel, bit for bit.
+#[test]
+fn wide_delta_rule_agrees_with_the_exact_kernel() {
+    use squatchserve_core::backend::*;
+    let metal = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let gpu: &dyn Backend = metal.as_ref();
+    let mut seed = 31337u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+    let (hk, hv, dk, dv) = (16usize, 32usize, 128usize, 128usize);
+    let cq = 2 * hk * dk + hv * dv;
+    // a non-zero starting state (tests the wide kernel's state loads), and a
+    // 5-row exact call after the main one (tests handing state between them)
+    let st0: Vec<f32> = (0..hv * dk * dv).map(|_| ((next() % 2001) as f32 / 1000.0 - 1.0) * 0.05).collect();
+    let mk = |n: usize, next: &mut dyn FnMut() -> u64| {
+        let q: Vec<f32> = (0..n * cq).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let a: Vec<f32> = (0..n * hv).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let b: Vec<f32> = (0..n * hv).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let qkv = gpu.upload(HostData::Bf16(&bf(&q)), &[n, cq]).unwrap();
+        let (at, bt) = (gpu.upload(HostData::Bf16(&bf(&a)), &[n, hv]).unwrap(), gpu.upload(HostData::Bf16(&bf(&b)), &[n, hv]).unwrap());
+        let alog = gpu.upload(HostData::Bf16(&bf(&(0..hv).map(|i| (0.5 + i as f32 * 0.03).ln()).collect::<Vec<_>>())), &[hv]).unwrap();
+        let dtb = gpu.upload(HostData::Bf16(&bf(&vec![0.1f32; hv])), &[hv]).unwrap();
+        let (g, beta) = gpu.deltanet_gates(&at, &bt, &alog, &dtb).unwrap();
+        (qkv, g, beta)
+    };
+    let (qkv5, g5, beta5) = mk(5, &mut next);
+    for n in [8usize, 37, 300] {
+        let (qkv, g, beta) = mk(n, &mut next);
+        let mut res = Vec::new();
+        for wide in [false, true] {
+            metal.wide_delta.store(wide, std::sync::atomic::Ordering::Relaxed);
+            let st = gpu.upload(HostData::F32(&st0), &[hv, dk, dv]).unwrap();
+            metal.start_trace();
+            let ot = gpu.delta_rule(&qkv, &g, &beta, &st, hk, hv, dk, dv).unwrap();
+            let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
+            assert_eq!(kernels.iter().any(|k| k == "delta_rule_128_wide"), wide && n > 8, "{n} rows, wide {wide}: kernels {kernels:?}");
+            let mut o = gpu.to_host_f32(&ot).unwrap();
+            let o5 = gpu.delta_rule(&qkv5, &g5, &beta5, &st, hk, hv, dk, dv).unwrap();
+            o.extend(gpu.to_host_f32(&o5).unwrap());
+            res.push((o, gpu.to_host_f32(&st).unwrap()));
+        }
+        metal.wide_delta.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (e, w) = (&res[0], &res[1]);
+        if n <= 8 {
+            assert!(e.0.iter().zip(&w.0).all(|(x, y)| x.to_bits() == y.to_bits()), "{n} rows must take the exact kernel");
+            continue;
+        }
+        let rel = |x: &[f32], y: &[f32]| -> f64 {
+            let num: f64 = x.iter().zip(y).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+            let den: f64 = x.iter().map(|a| (*a as f64).powi(2)).sum();
+            (num / den.max(1e-30)).sqrt()
+        };
+        let (ro, rs) = (rel(&e.0, &w.0), rel(&e.1, &w.1));
+        eprintln!("{n} tokens: relative RMS difference, output {ro:.2e}, state {rs:.2e}");
+        assert!(e.0.iter().any(|v| *v != 0.0));
+        // bf16 output: about 2^-9 relative per value at most
+        assert!(ro < 4e-3, "{n} tokens: wide delta-rule output differs by {ro:.2e}");
+        assert!(rs < 1e-4, "{n} tokens: wide delta-rule state differs by {rs:.2e}");
+    }
+}
