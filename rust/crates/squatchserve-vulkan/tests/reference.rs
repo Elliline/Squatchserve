@@ -1,6 +1,6 @@
 //! The Vulkan backend against the CPU backend (op by op) and against the
 //! shared PyTorch reference (the whole model):
-//!   cargo test -p squatchserve-vulkan --release -- --ignored --nocapture
+//!   cargo test -p squatchserve-vulkan --release -- --ignored --nocapture --test-threads=1
 //!   (the suite needs SQUATCHSERVE_MODEL_DIR=<Qwen4-35B-A3B-FP8 folder>)
 
 use squatchserve_core::reference::run_suite;
@@ -153,7 +153,9 @@ fn mtp_sampled_drafting_matches_plain_sampling() {
     use squatchserve_core::model::LoadOptions;
     let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
     let be = Arc::new(squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU"));
-    let engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let mut engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    // MTP whatever SQUATCHSERVE_DFLASH2 / _DRAFTER say
+    engine.drafter = squatchserve_core::engine::DrafterKind::Mtp;
     let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
 }
@@ -351,6 +353,67 @@ fn dflash2_drafting_matches_plain_greedy() {
 fn dflash2_sampled_drafting_matches_plain_sampling() {
     let (mut engine, _) = dflash2_engine();
     engine.drafter = squatchserve_core::engine::DrafterKind::DFlash2;
+    engine.dflash_sampled_by_mtp = false;
     let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
+}
+
+/// On Vulkan, DFlash2 is the drafter by default when its folder is given
+/// (SQUATCHSERVE_DFLASH2) and no drafter is named: greedy requests draft
+/// with it (7 drafts), sampled ones keep MTP. Without the folder, MTP.
+/// Loads the model twice, one at a time. Run alone (--test-threads=1): it
+/// changes the environment.
+#[test]
+#[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_is_the_default_drafter_when_given() {
+    use squatchserve_core::engine::{DrafterKind, Engine};
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::sampling::SamplingParams;
+    /// Puts the variables back as they were, however the test ends.
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                // SAFETY: as below
+                unsafe {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let ddir = std::env::var_os("SQUATCHSERVE_DFLASH2_DIR").expect("set SQUATCHSERVE_DFLASH2_DIR to the DFlash2 drafter's folder");
+    let vars = ["SQUATCHSERVE_DRAFTER", "SQUATCHSERVE_DFLASH2", "SQUATCHSERVE_DFLASH2_BLOCK", "SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", "SQUATCHSERVE_MTP", "SQUATCHSERVE_MTP_SAMPLED"];
+    let _restore = Restore(vars.iter().map(|&k| (k, std::env::var_os(k))).collect());
+    let load = || {
+        let be = Arc::new(squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU"));
+        Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap()
+    };
+    // SAFETY: run alone (--test-threads=1); nothing else reads the environment meanwhile
+    unsafe {
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("SQUATCHSERVE_DFLASH2", &ddir);
+    }
+    let mut engine = load();
+    assert_eq!(engine.drafter, DrafterKind::DFlash2);
+    assert!(engine.dflash.is_some() && engine.dflash_sampled_by_mtp);
+    assert_eq!(engine.drafts_for(&SamplingParams::greedy()).map(|o| o.max_drafts), Some(7));
+    let sampled = engine.drafts_for(&SamplingParams::qwen_non_thinking()).expect("sampled requests draft");
+    assert_eq!((sampled.max_drafts, sampled.adaptive, sampled.sampled), (engine.mtp_drafts_sampled, engine.mtp_adaptive_sampled, true));
+    assert!(sampled.max_drafts >= 1, "Vulkan's sampled MTP default drafts");
+    // the MTP decoder is what gets built (without the drafter loaded a
+    // DFlash2 decoder would be refused)
+    let dr = engine.dflash.take();
+    engine.new_drafter(64, &sampled).expect("sampled requests build the MTP decoder");
+    engine.dflash = dr;
+    drop(engine);
+    unsafe { std::env::remove_var("SQUATCHSERVE_DFLASH2") };
+    let engine = load();
+    assert_eq!(engine.drafter, DrafterKind::Mtp);
+    assert!(!engine.dflash_sampled_by_mtp);
 }

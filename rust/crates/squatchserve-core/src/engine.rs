@@ -56,8 +56,15 @@ pub struct Engine {
     /// ones); default per backend, SQUATCHSERVE_MTP_SAMPLED=aN overrides.
     pub mtp_adaptive_sampled: bool,
     /// Which drafter a request running alone uses (SQUATCHSERVE_DRAFTER:
-    /// off, mtp (the default) or dflash2).
+    /// off, mtp or dflash2; unset: dflash2 on CUDA and Vulkan when its
+    /// folder is given, else mtp).
     pub drafter: DrafterKind,
+    /// Sampled requests draft with MTP although `drafter` is DFlash2: set
+    /// only when DFlash2 was chosen by default on Vulkan and no sampled
+    /// DFlash2 block was asked for (SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED), so
+    /// sampled requests keep the MTP drafting they had before. Fixed at
+    /// load: clear it when setting `dflash_drafts_sampled` afterwards.
+    pub dflash_sampled_by_mtp: bool,
     /// The DFlash2 block drafter, when loaded (SQUATCHSERVE_DFLASH2 = its
     /// folder), and its drafts per step for greedy and sampled requests
     /// (block size - 1; SQUATCHSERVE_DFLASH2_BLOCK, _BLOCK_SAMPLED; 0 =
@@ -191,13 +198,15 @@ impl Engine {
             (mtp_drafts_sampled, mtp_adaptive_sampled) = (n, a);
         }
         // unset: DFlash2 when its folder is given on CUDA (faster than MTP
-        // for chat and code on Sparky, 2026-12-14; other backends keep MTP
-        // until measured there), else MTP
+        // for chat and code on Sparky, 2026-12-14) or Vulkan (faster than
+        // MTP for chat and code on Halo, 2026-12-15); ROCm and Metal keep
+        // MTP (on ROCm, DFlash2 only ties MTP on chat), else MTP
         let chosen = std::env::var("SQUATCHSERVE_DRAFTER").ok().filter(|v| !v.trim().is_empty());
         let asked_dflash = chosen.as_deref().is_some_and(|v| DrafterKind::parse(v) == Ok(DrafterKind::DFlash2));
+        let defaulted = chosen.is_none();
         let mut drafter = match chosen {
             Some(v) => DrafterKind::parse(&v).map_err(Error::invalid)?,
-            None if model.backend.name() == "cuda" && std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty()) => DrafterKind::DFlash2,
+            None if matches!(model.backend.name(), "cuda" | "vulkan") && std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty()) => DrafterKind::DFlash2,
             None => DrafterKind::Mtp,
         };
         let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", DFLASH2_DEFAULT_BLOCK)?;
@@ -223,8 +232,10 @@ impl Engine {
             None if drafter == DrafterKind::DFlash2 => return Err(Error::invalid("SQUATCHSERVE_DRAFTER=dflash2 needs SQUATCHSERVE_DFLASH2 (the drafter's folder)")),
             None => None,
         };
+        let dflash_sampled_by_mtp = defaulted && drafter == DrafterKind::DFlash2 && model.backend.name() == "vulkan" && dflash_drafts_sampled == 0;
         Ok(Engine {
             drafter,
+            dflash_sampled_by_mtp,
             dflash,
             dflash_drafts,
             dflash_drafts_sampled,
@@ -256,6 +267,12 @@ impl Engine {
         let greedy = spec::plain_greedy(p);
         match self.drafter {
             DrafterKind::Off => return None,
+            // sampled requests keep MTP (see `dflash_sampled_by_mtp`)
+            DrafterKind::DFlash2 if !greedy && self.dflash_sampled_by_mtp => {
+                if self.model.mtp.is_none() {
+                    return None;
+                }
+            }
             DrafterKind::DFlash2 => {
                 let dr = self.dflash.as_ref()?;
                 let n = if greedy {
@@ -285,9 +302,11 @@ impl Engine {
 
     /// The drafter for one sequence with these drafting settings (from
     /// `drafts_for`, or chosen by a test): the DFlash2 drafter when it is
-    /// the engine's drafter, else the MTP head.
+    /// the engine's drafter (for sampled requests only without
+    /// `dflash_sampled_by_mtp`), else the MTP head.
     pub fn new_drafter(&self, room: usize, o: &MtpOptions) -> Result<Box<dyn Drafting + '_>> {
         Ok(match (self.drafter, &self.dflash) {
+            (DrafterKind::DFlash2, _) if o.sampled && self.dflash_sampled_by_mtp => Box::new(MtpDecoder::new(&self.model, room + o.max_drafts + 2, o)?),
             (DrafterKind::DFlash2, Some(dr)) => Box::new(DFlashDecoder::new(&self.model, dr, room + o.max_drafts + 2, o.max_drafts, o.sampled)?),
             (DrafterKind::DFlash2, None) => return Err(Error::invalid("the DFlash2 drafter isn't loaded")),
             _ => Box::new(MtpDecoder::new(&self.model, room + o.max_drafts + 2, o)?),
