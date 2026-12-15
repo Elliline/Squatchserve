@@ -321,18 +321,6 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     let (mra, mrb) = c.bf(&[8, 128], 1.0)?;
     c.compare("mean_rows", c.a.mean_rows(&mra, 4), c.b.mean_rows(&mrb, 4), true);
 
-    // the DFlash2 drafter's ops: columns side by side, the block convolution
-    let (p1a, p1b) = c.bf(&[n, 96], 1.0)?;
-    let (p2a, p2b) = c.bf(&[n, 160], 1.0)?;
-    c.compare("concat_cols", c.a.concat_cols(&[&p1a, &p2a, &p1a]), c.b.concat_cols(&[&p1b, &p2b, &p1b]), true);
-    for rows in [1usize, 3, 8] {
-        let (cxa, cxb) = c.bf(&[rows, 256], 1.0)?;
-        let (cba, cbb) = c.bf(&[2, 256], 1.0)?;
-        // corrections for 2 parts x 2 taps x 16 groups, read from part 1
-        let (cda, cdb) = c.bf(&[rows, 64], 0.3)?;
-        c.compare(&format!("block_conv2 {rows} rows"), c.a.block_conv2(&cxa, &cba, &cda, 32, 16), c.b.block_conv2(&cxb, &cbb, &cdb, 32, 16), true);
-    }
-
     // attention over a cache: causal and indexer-selected groups
     let (h, hkv, hd, cap) = (4usize, 2usize, 256usize, 64usize);
     let (kca, kcb) = c.bf(&[cap, hkv * hd], 1.0)?;
@@ -525,6 +513,29 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         let (fa, fb) = (mk(c.a)?, mk(c.b)?);
         c.compare(&format!("linear mxfp8 e8m0 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
     }
+    // the DFlash2 drafter's ops: columns side by side, the block convolution;
+    // last, so every case above keeps its inputs (placed earlier they shifted
+    // the random inputs of the MoE cases, and on Metal one value of
+    // moe_experts 40 tokens came out near zero by cancellation, see `diff_rms`)
+    let (p1a, p1b) = c.bf(&[n, 96], 1.0)?;
+    let (p2a, p2b) = c.bf(&[n, 160], 1.0)?;
+    c.compare("concat_cols", c.a.concat_cols(&[&p1a, &p2a, &p1a]), c.b.concat_cols(&[&p1b, &p2b, &p1b]), true);
+    for rows in [1usize, 3, 8] {
+        let (cxa, cxb) = c.bf(&[rows, 256], 1.0)?;
+        let (cba, cbb) = c.bf(&[2, 256], 1.0)?;
+        // corrections for 2 parts x 2 taps x 16 groups, read from part 1
+        let (cda, cdb) = c.bf(&[rows, 64], 0.3)?;
+        c.compare(&format!("block_conv2 {rows} rows"), c.a.block_conv2(&cxa, &cba, &cda, 32, 16), c.b.block_conv2(&cxb, &cbb, &cdb, 32, 16), true);
+    }
+    // as the drafter calls it: one correction row of 4G columns read from
+    // column 0 (before the sublayer) and 2G (after); added last of all
+    for col in [0usize, 32] {
+        let (cxa, cxb) = c.bf(&[5, 256], 1.0)?;
+        let (cba, cbb) = c.bf(&[2, 256], 1.0)?;
+        let (cda, cdb) = c.bf(&[5, 64], 0.3)?;
+        c.compare(&format!("block_conv2 5 rows, corrections from column {col}"), c.a.block_conv2(&cxa, &cba, &cda, col, 16), c.b.block_conv2(&cxb, &cbb, &cdb, col, 16), true);
+    }
+
     Ok(c.out)
 }
 
