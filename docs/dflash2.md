@@ -115,7 +115,7 @@ so those slots come out the same as in a full block.
 |---|---|
 | `SQUATCHSERVE_DRAFTER` | `off`, `mtp` (default) or `dflash2` |
 | `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start |
-| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 4) |
+| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 6, the best average of chat and code on Sparky) |
 | `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` | block size for sampled requests (default off) |
 | `SQUATCHSERVE_DFLASH2_TAP` | `mix` (default) or `mean` |
 
@@ -193,3 +193,25 @@ reading:
 The weight file's own numbers back up point 3's kernel layout. The fixed
 kernels' first tap averages about 1.0 and the second about 0.0, as an
 identity start would give.
+
+## Sparky results (2026-12-14)
+
+Measured on Sparky (GB10) with Qwen4-35B-A3B FP8. Each figure is greedy,
+single user, the middle of 3 runs, with 40 s of cooling before each run. The
+GPU was at 42-48 °C. "Tokens a step" counts the target's own token.
+
+| | chat tok/s | chat tokens a step | code tok/s | code tokens a step |
+|---|---|---|---|---|
+| plain | 34.4 | 1 | 34.3 | 1 |
+| MTP, 1 draft | 45.2 | 1.71 | 50.9 | 1.94 |
+| MTP, 3 drafts | 36.6 | 2.06 | 45.7 | 2.59 |
+| DFlash2 block 3 | 42.5 | 1.94 | 59.9 | 2.72 |
+| DFlash2 block 4 | 42.7 | 2.11 | 68.7 | 3.41 |
+| DFlash2 block 6 | 39.4 | 2.28 | 74.7 | 4.33 |
+| DFlash2 block 8 | 36.6 | 2.37 | 76.1 | 4.96 |
+
+Drafted text was the same as plain in every run.
+
+For 8 users at once, the total was 37.5-37.6 tok/s in every mode. Drafting
+only runs while a request is alone, so a batch decodes plainly whatever the
+setting.

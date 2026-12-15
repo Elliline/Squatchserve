@@ -102,7 +102,7 @@ fn dflash_block_env(name: &str, default: usize) -> Result<usize> {
 
 /// DFlash2 block size unless set: measured best on Sparky (see
 /// docs/dflash2.md); sampled drafting off until measured to pay.
-pub const DFLASH2_DEFAULT_BLOCK: usize = 4;
+pub const DFLASH2_DEFAULT_BLOCK: usize = 6;
 
 /// What to generate.
 #[derive(Clone, Debug)]
