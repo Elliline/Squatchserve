@@ -1,0 +1,900 @@
+diff --git a/rust/crates/squatchserve-core/src/backend.rs b/rust/crates/squatchserve-core/src/backend.rs
+index 990dc95..6bc12ff 100644
+--- a/rust/crates/squatchserve-core/src/backend.rs
++++ b/rust/crates/squatchserve-core/src/backend.rs
+@@ -361,6 +361,24 @@ pub trait Backend: Send + Sync {
+     /// `linear`s and a `swiglu`. Tokens with no routes get zeros.
+     fn moe_experts(&self, x: &Tensor, routes: &[Route], experts: &ExpertSet) -> Result<Tensor>;
+ 
++    /// The routed half of a MoE block in one call: route every token on its
++    /// router logits, then run its experts like `moe_experts`.
++    /// `logits [n, E]` are the router's (bf16) outputs for the rows of `x`.
++    /// Routing is exactly `model::route`: softmax in float32 over the bf16
++    /// logits (exp of `l - max`, summed in expert order), the `top_k` largest
++    /// probabilities (equal ones: lower expert first; slot j is the j-th
++    /// largest), divided by their sum (in slot order) when `normalize`, each
++    /// weight rounded to bf16.
++    ///
++    /// The default reads the logits back and routes on the host. A GPU backend
++    /// can route on the device instead and skip that read-back (one per layer
++    /// per token when decoding).
++    fn moe_routed(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
++        let l = self.to_host_f32(logits)?;
++        let routes = crate::model::route(&l, x.rows(), logits.cols(), top_k, normalize);
++        self.moe_experts(x, &routes, experts)
++    }
++
+     /// PLE gate (see `ple.rs`): `k, q [n, S·D]` (normed), `value [n, D]` ->
+     /// `[n, S·D]`. Per stream s:
+     /// `d = rb(rb(Σ_c rb(k·q)) / sqrt(D))` (float32 sum, then divide in float32),
+diff --git a/rust/crates/squatchserve-core/src/conformance.rs b/rust/crates/squatchserve-core/src/conformance.rs
+index 41b0c22..8a35161 100644
+--- a/rust/crates/squatchserve-core/src/conformance.rs
++++ b/rust/crates/squatchserve-core/src/conformance.rs
+@@ -249,6 +249,12 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
+         }
+         c.compare(&format!("moe_experts {tokens} tokens"), c.a.moe_experts(&mxa, &routes, &esa), c.b.moe_experts(&mxb, &routes, &esb), true);
+     }
++    // the same with routing done by the backend (moe_routed), from router logits
++    for tokens in [1usize, 3, 40] {
++        let (mxa, mxb) = c.bf(&[tokens, hid], 1.0)?;
++        let (la, lb) = c.bf(&[tokens, 6], 2.0)?;
++        c.compare(&format!("moe_routed {tokens} tokens"), c.a.moe_routed(&mxa, &la, &esa, 3, true), c.b.moe_routed(&mxb, &lb, &esb, 3, true), true);
++    }
+ 
+     // PLE gate
+     let (pka, pkb) = c.bf(&[n, 4 * 256], 1.0)?;
+diff --git a/rust/crates/squatchserve-core/src/model.rs b/rust/crates/squatchserve-core/src/model.rs
+index 69f42a2..a62e18b 100644
+--- a/rust/crates/squatchserve-core/src/model.rs
++++ b/rust/crates/squatchserve-core/src/model.rs
+@@ -743,13 +743,17 @@ impl Model {
+         let c = &self.cfg;
+         let n = x.rows();
+         let t = Instant::now();
+-        let logits = be.to_host_f32(&be.linear(x, &w.router)?)?;
+-        let routes = route(&logits, n, c.num_experts, c.experts_per_token, c.norm_topk_prob);
++        let logits = be.linear(x, &w.router)?;
+         if timed {
++            be.synchronize()?;
+             tm.moe_router += t.elapsed().as_secs_f64();
+         }
++        // routing (host or device, see Backend::moe_routed) and the experts
+         let t = Instant::now();
+-        let routed = be.moe_experts(x, &routes, &w.experts)?;
++        if logits.rows() != n || logits.cols() != c.num_experts {
++            return Err(Error::backend("router output has the wrong shape"));
++        }
++        let routed = be.moe_routed(x, &logits, &w.experts, c.experts_per_token, c.norm_topk_prob)?;
+         self.dump(&format!("layer{li}.moe.routed"), &routed);
+         if timed {
+             be.synchronize()?;
+diff --git a/rust/crates/squatchserve-cuda/examples/bench.rs b/rust/crates/squatchserve-cuda/examples/bench.rs
+index c29db6a..6834b0c 100644
+--- a/rust/crates/squatchserve-cuda/examples/bench.rs
++++ b/rust/crates/squatchserve-cuda/examples/bench.rs
+@@ -74,11 +74,11 @@ fn run(model: &Model, ids: &[u32], decode: usize, label: &str) {
+     println!("generation: {decode} tokens in {dt:.2} s = {:.2} tokens/s ({:.1} ms per token)", decode as f64 / dt, 1000.0 * dt / decode as f64);
+     let show = |name: &str, t: &Timings, total: f64, per: f64| {
+         let parts = [
+-            ("MoE experts (8 per token)", t.moe_experts),
++            ("MoE routing + experts (8/token)", t.moe_experts),
+             ("Gated DeltaNet (30 layers)", t.deltanet),
+             ("sparse attention (10 layers)", t.attention),
+             ("hyper-connection mixing", t.hyper),
+-            ("MoE router + read-back", t.moe_router),
++            ("MoE router (linear)", t.moe_router),
+             ("shared expert", t.moe_shared),
+             ("n-gram table (PLE)", t.ple),
+             ("output layer + logits copy", t.head),
+diff --git a/rust/crates/squatchserve-server/examples/bench.rs b/rust/crates/squatchserve-server/examples/bench.rs
+index 253f04c..d4a32d4 100644
+--- a/rust/crates/squatchserve-server/examples/bench.rs
++++ b/rust/crates/squatchserve-server/examples/bench.rs
+@@ -106,11 +106,11 @@ fn once(model: &Model, ids: &[u32], decode: usize) -> Run {
+ 
+ fn breakdown(name: &str, t: &Timings, total: f64, per: f64) {
+     let parts = [
+-        ("MoE experts (8 per token)", t.moe_experts),
++        ("MoE routing + experts (8/token)", t.moe_experts),
+         ("Gated DeltaNet (30 layers)", t.deltanet),
+         ("sparse attention (10 layers)", t.attention),
+         ("hyper-connection mixing", t.hyper),
+-        ("MoE router + read-back", t.moe_router),
++        ("MoE router (linear)", t.moe_router),
+         ("shared expert", t.moe_shared),
+         ("n-gram table (PLE)", t.ple),
+         ("output layer + logits copy", t.head),
+diff --git a/rust/crates/squatchserve-vulkan/build.rs b/rust/crates/squatchserve-vulkan/build.rs
+index 141dab1..e99fcc1 100644
+--- a/rust/crates/squatchserve-vulkan/build.rs
++++ b/rust/crates/squatchserve-vulkan/build.rs
+@@ -12,7 +12,8 @@ use std::process::Command;
+ pub const KERNELS: &[&str] = &[
+     "embedding", "strided_cols", "tile_cols", "gather_rows", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
+     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention",
+-    "index_scores", "gemv_bf16", "fp8_route_gemv", "gemm", "moe_combine", "ple_gate",
++    "index_scores", "fp8_route_gemv", "gemm", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2", "gemv_n4", "gemv_n8",
++    "fp8_gemv", "attention_combine", "moe_route", "moe_combine_fixed",
+ ];
+ 
+ fn main() {
+diff --git a/rust/crates/squatchserve-vulkan/shaders/kernels.comp b/rust/crates/squatchserve-vulkan/shaders/kernels.comp
+index 491e7ae..6ba16b9 100644
+--- a/rust/crates/squatchserve-vulkan/shaders/kernels.comp
++++ b/rust/crates/squatchserve-vulkan/shaders/kernels.comp
+@@ -375,7 +375,9 @@ void main() {
+ // One workgroup per (query, head), 8 subgroups. Keys for query i: keys[off[i] .. off[i+1]).
+ // Each subgroup takes every 8th key; lane l owns dims l*per .. l*per+per. Online softmax per
+ // subgroup, merged at the end.
+-// out, q, kc, vc, keys, off, heads, kv_heads, hd, scale
++// out, q, kc, vc, keys, off, heads, kv_heads, hd, scale, nchunk, partial
++// With nchunk > 1, workgroup (.., c) takes the c-th slice of the query's keys and
++// writes (M, L, o[hd]) unnormalized to partial; attention_combine merges them.
+ layout(local_size_x = 256) in;
+ #define ATT_WARPS 8
+ #define MAX_PER 16
+@@ -392,7 +394,10 @@ void main() {
+     float qv[MAX_PER], acc[MAX_PER];
+     [[unroll]] for (uint e = 0; e < MAX_PER; e++) { qv[e] = e < per ? ld(A(1), i * qcols + h * hd + lane * per + e) : 0.0; acc[e] = 0.0; }
+     float m = uintBitsToFloat(0xff800000u), l = 0.0;
+-    uint a = U32(A(5)).v[i], b = U32(A(5)).v[i + 1u];
++    uint a0 = U32(A(5)).v[i], b0 = U32(A(5)).v[i + 1u];
++    uint nchunk = AU(10), ch = gl_WorkGroupID.y;
++    uint clen = (b0 - a0 + nchunk - 1u) / nchunk;
++    uint a = min(b0, a0 + ch * clen), b = min(b0, a + clen);
+     for (uint kk = a + warp; kk < b; kk += ATT_WARPS) {
+         uint p = U32(A(4)).v[kk];
+         uint kr = p * kcols + kh * hd + lane * per;
+@@ -420,7 +425,45 @@ void main() {
+             L += sl[w] * f;
+             [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) o[e] += sacc[w][lane * per + e] * f;
+         }
+-        [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) st(A(0), i * qcols + h * hd + lane * per + e, o[e] / L);
++        if (nchunk == 1u) {
++            [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) st(A(0), i * qcols + h * hd + lane * per + e, o[e] / L);
++        } else {
++            uint pb = ((i * heads + h) * nchunk + ch) * (hd + 2u);
++            if (lane == 0u) { F32(A(11)).v[pb] = M; F32(A(11)).v[pb + 1u] = L; }
++            [[unroll]] for (uint e = 0; e < MAX_PER; e++) if (e < per) F32(A(11)).v[pb + 2u + lane * per + e] = o[e];
++        }
++    }
++}
++#endif
++
++
++#ifdef KERNEL_attention_combine
++// Merge the key slices of attention (fixed order): out = rb(sum_c o_c e^(M_c-M) / sum_c L_c e^(M_c-M)).
++// out, partial, n, heads, hd, nchunk. One workgroup per (query, head).
++layout(local_size_x = 256) in;
++void main() {
++    uint n = AU(2), heads = AU(3), hd = AU(4), nchunk = AU(5);
++    uint ih = gl_WorkGroupID.x;
++    uint base = ih * nchunk * (hd + 2u);
++    float M = uintBitsToFloat(0xff800000u);
++    for (uint c = 0; c < nchunk; c++) {
++        float l = F32(A(1)).v[base + c * (hd + 2u) + 1u];
++        if (l != 0.0) M = max(M, F32(A(1)).v[base + c * (hd + 2u)]);
++    }
++    float L = 0.0;
++    for (uint c = 0; c < nchunk; c++) {
++        uint pb = base + c * (hd + 2u);
++        float l = F32(A(1)).v[pb + 1u];
++        if (l != 0.0) L += l * exp(F32(A(1)).v[pb] - M);
++    }
++    for (uint d = gl_LocalInvocationID.x; d < hd; d += 256u) {
++        float o = 0.0;
++        for (uint c = 0; c < nchunk; c++) {
++            uint pb = base + c * (hd + 2u);
++            float l = F32(A(1)).v[pb + 1u];
++            if (l != 0.0) o += F32(A(1)).v[pb + 2u + d] * exp(F32(A(1)).v[pb] - M);
++        }
++        st(A(0), ih * hd + d, o / L);
+     }
+ }
+ #endif
+@@ -456,33 +499,147 @@ void unpack8(uvec4 p, out float f[8]) {
+     f[6] = uintBitsToFloat(p.w << 16); f[7] = uintBitsToFloat(p.w & 0xFFFF0000u);
+ }
+ 
+-#ifdef KERNEL_gemv_bf16
+-// y[r, m] = rb(sum_k x[r, k] * w[m, k]) for up to 8 rows r; one subgroup per output m.
+-// Requires k % 8 == 0 (16-byte loads). out, x, w, n, m, k
+-layout(local_size_x = 256) in;
++
++
++// Exact FP8 E4M3 (fn) -> float for one byte, without branches.
++float fp8f(uint b) {
++    uint bb = b & 0x7Fu;
++    float v = uintBitsToFloat((bb << 20) + 0x3C000000u);   // ((e + 120) << 23) | (m << 20)
++    v = bb < 8u ? float(bb) * (1.0 / 512.0) : v;          // subnormals
++    v = bb == 0x7Fu ? uintBitsToFloat(0x7fc00000u) : v;   // NaN
++    return (b & 0x80u) != 0u ? -v : v;
++}
++// rb() for a product of finite values (a NaN stays NaN without the check)
++float rbw(float x) {
++    uint u = floatBitsToUint(x);
++    return uintBitsToFloat((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
++}
++
++#if defined(KERNEL_gemv_n1) || defined(KERNEL_gemv_n2) || defined(KERNEL_gemv_n4) || defined(KERNEL_gemv_n8)
++#if defined(KERNEL_gemv_n1)
++#define NMAX 1
++#elif defined(KERNEL_gemv_n2)
++#define NMAX 2
++#elif defined(KERNEL_gemv_n4)
++#define NMAX 4
++#else
+ #define NMAX 8
++#endif
++// y[r, m] = rb(sum_k x[r, k] * w[m, k]) for r < n <= NMAX, bf16 weights.
++// R output rows per workgroup (1, 2, 4 or 8); the 8/R subgroups of a row split
++// its k range (R = 1 measured fastest on Halo). 16-byte loads; more loads in
++// flight per lane (UNR) only helped when the weight was already in cache.
++// Workgroups may form a 2-D grid (numbered y * width + x). Requires k % 8 == 0.
++// out, x, w, n, m, k, R
++layout(local_size_x = 256) in;
++shared float gpart[8][NMAX];
+ void main() {
+-    uint n = AU(3), mm = AU(4), k = AU(5);
+-    uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+-    uint lane = gl_SubgroupInvocationID;
+-    if (row >= mm) return;
++    uint n = AU(3), mm = AU(4), k = AU(5), R = AU(6);
++    uint S = 8u / R;
++    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
++    uint rl = sg / S, part = sg % S;
++    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
++    uint row = wg * R + rl;
+     float acc[NMAX];
+     [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = 0.0;
+-    uint k8 = k / 8u;
+-    for (uint c = lane; c < k8; c += 32u) {
+-        float wf[8], xf[8];
+-        unpack8(V4(A(2)).v[row * k8 + c], wf);
+-        [[unroll]] for (uint r = 0; r < NMAX; r++) {
+-            if (r < n) {
+-                unpack8(V4(A(1)).v[r * k8 + c], xf);
+-                [[unroll]] for (uint e = 0; e < 8; e++) acc[r] += xf[e] * wf[e];
++    if (row < mm) {
++        uint k8 = k / 8u;
++        uint64_t wrow = A(2) + uint64_t(row) * uint64_t(k) * 2ul;
++        uint stride = 32u * S;
++#ifndef UNR
++#define UNR 1u
++#endif
++        for (uint c = part * 32u + lane; c < k8; c += stride * UNR) {
++            uvec4 wv[UNR];
++            [[unroll]] for (uint u = 0; u < UNR; u++) { uint cc = c + u * stride; wv[u] = cc < k8 ? V4(wrow).v[cc] : uvec4(0); }
++            [[unroll]] for (uint u = 0; u < UNR; u++) {
++                uint cc = c + u * stride;
++                if (cc < k8) {
++                    float wf[8];
++                    unpack8(wv[u], wf);
++                    [[unroll]] for (uint r = 0; r < NMAX; r++) {
++                        if (r < n) {
++                            float xf[8];
++                            unpack8(V4(A(1)).v[r * k8 + cc], xf);
++                            [[unroll]] for (uint e = 0; e < 8u; e++) acc[r] += xf[e] * wf[e];
++                        }
++                    }
++                }
++            }
++        }
++    }
++    [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = subgroupAdd(acc[r]);
++    if (lane == 0u) { [[unroll]] for (uint r = 0; r < NMAX; r++) gpart[sg][r] = acc[r]; }
++    barrier();
++    uint t = gl_LocalInvocationID.x;
++    if (t < R * n) {
++        uint rl2 = t / n, r = t % n;
++        uint orow = wg * R + rl2;
++        if (orow < mm) {
++            float sum = 0.0;
++            for (uint p = 0; p < S; p++) sum += gpart[rl2 * S + p][r];
++            st(A(0), r * mm + orow, sum);
++        }
++    }
++}
++#endif
++
++#ifdef KERNEL_fp8_gemv
++// FP8 block-scaled matrix-vector products, one per route (workgroup row y):
++// out[r, row] = rb(sum_c x[rows[r], c] * rb(fp8 * scale)) with expert experts[r]
++// (w_ptrs / s_ptrs: per-expert weight [m, k] and scales [m/b0, k/b1]).
++// R output rows per workgroup, 8/R subgroups split k; 16 weights per load.
++// Requires k % 16 == 0, b1 % 16 == 0, x_cols % 8 == 0.
++// out, x, rows, experts, w_ptrs, s_ptrs, m, k, b0, b1, x_cols, R
++layout(local_size_x = 256) in;
++shared float fpart[8];
++void main() {
++    uint mm = AU(6), k = AU(7), b0 = AU(8), b1 = AU(9), x_cols = AU(10), R = AU(11);
++    uint S = 8u / R;
++    uint r = gl_WorkGroupID.y;
++    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
++    uint rl = sg / S, part = sg % S;
++    uint row = gl_WorkGroupID.x * R + rl;
++    float acc = 0.0;
++    if (row < mm) {
++        uint e = U32(A(3)).v[r];
++        uint64_t w = U64(A(4)).v[e] + uint64_t(row) * uint64_t(k);
++        uint64_t s = U64(A(5)).v[e] + uint64_t((row / b0) * ((k + b1 - 1u) / b1)) * 4ul;
++        uint64_t xr = A(1) + uint64_t(U32(A(2)).v[r]) * uint64_t(x_cols) * 2ul;
++        uint k16 = k / 16u;
++        uint stride = 32u * S;
++        for (uint c = part * 32u + lane; c < k16; c += stride * 2u) {
++            uvec4 wv[2];
++            [[unroll]] for (uint u = 0; u < 2u; u++) { uint cc = c + u * stride; wv[u] = cc < k16 ? V4(w).v[cc] : uvec4(0); }
++            [[unroll]] for (uint u = 0; u < 2u; u++) {
++                uint cc = c + u * stride;
++                if (cc < k16) {
++                    float sc = F32(s).v[(cc * 16u) / b1];
++                    float xa[8], xb[8];
++                    unpack8(V4(xr).v[2u * cc], xa);
++                    unpack8(V4(xr).v[2u * cc + 1u], xb);
++                    uint wd[4] = uint[4](wv[u].x, wv[u].y, wv[u].z, wv[u].w);
++                    [[unroll]] for (uint q = 0; q < 4u; q++) {
++                        [[unroll]] for (uint j = 0; j < 4u; j++) {
++                            float wvj = rbw(fp8f((wd[q] >> (8u * j)) & 0xFFu) * sc);
++                            uint ei = q * 4u + j;
++                            acc += (ei < 8u ? xa[ei % 8u] : xb[ei % 8u]) * wvj;
++                        }
++                    }
++                }
+             }
+         }
+     }
+-    [[unroll]] for (uint r = 0; r < NMAX; r++) {
+-        if (r < n) {
+-            float s = subgroupAdd(acc[r]);
+-            if (lane == 0u) st(A(0), r * mm + row, s);
++    acc = subgroupAdd(acc);
++    if (lane == 0u) fpart[sg] = acc;
++    barrier();
++    uint t = gl_LocalInvocationID.x;
++    if (t < R) {
++        uint orow = gl_WorkGroupID.x * R + t;
++        if (orow < mm) {
++            float sum = 0.0;
++            for (uint p = 0; p < S; p++) sum += fpart[t * S + p];
++            st(A(0), r * mm + orow, sum);
+         }
+     }
+ }
+@@ -620,6 +777,122 @@ void main() {
+ }
+ #endif
+ 
++
++#ifdef KERNEL_moe_route
++// MoE routing on the GPU, exactly like model::route (host): one workgroup per token.
++// p_e = exp(l_e - max) / sum (float32; exp accurate to ~1 ulp, the sum in expert order,
++// division correctly rounded), the top_k largest p (ties: lower expert), then
++// w_j = rb(p_j / sum_j p_j) (sum in slot order) when normalizing, else rb(p_j).
++// logits (bf16 [n, E]), out (u32 experts [n*k] | f32 weights [n*k] | u32 rows [n*k]), n, E, k, normalize
++layout(local_size_x = 256) in;
++shared float pe[1024];
++shared float rv[8];
++shared uint ri[8];
++shared uint taken[32];
++shared float chosen_p[64];
++shared uint chosen_e[64];
++shared float total_s;
++// exp(x) for x <= 0: Cody-Waite reduction and a degree-7 polynomial (~1 ulp).
++float exp_acc(float x) {
++    if (x < -104.0) return 0.0;
++    float n = round(x * 1.4426950408889634);
++    precise float r = fma(-n, 0.693145751953125, x);
++    r = fma(-n, 1.4286068203094172e-06, r);
++    precise float p = 1.0 / 5040.0;
++    p = fma(p, r, 1.0 / 720.0);
++    p = fma(p, r, 1.0 / 120.0);
++    p = fma(p, r, 1.0 / 24.0);
++    p = fma(p, r, 1.0 / 6.0);
++    p = fma(p, r, 0.5);
++    p = fma(p, r, 1.0);
++    p = fma(p, r, 1.0);
++    return ldexp(p, int(n));
++}
++// a / b rounded correctly (one Newton step on the reciprocal's quotient).
++float div_rn(float a, float b) {
++    precise float y = 1.0 / b;
++    precise float q = a * y;
++    precise float rr = fma(-q, b, a);
++    return fma(rr, y, q);
++}
++void main() {
++    uint t = gl_WorkGroupID.x, n = AU(2), E = AU(3), k = AU(4);
++    bool norm = AU(5) != 0u;
++    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
++    uint base = t * E;
++    float ninf = uintBitsToFloat(0xff800000u);
++    float mx = ninf;
++    for (uint e = tid; e < E; e += 256u) mx = max(mx, ld(A(0), base + e));
++    mx = subgroupMax(mx);
++    if (lane == 0u) rv[sg] = mx;
++    if (tid < 32u) taken[tid] = 0u;
++    barrier();
++    mx = rv[0];
++    for (uint i = 1u; i < gl_NumSubgroups; i++) mx = max(mx, rv[i]);
++    for (uint e = tid; e < E; e += 256u) pe[e] = exp_acc(ld(A(0), base + e) - mx);
++    barrier();
++    if (tid == 0u) {
++        float s = 0.0;
++        for (uint e = 0u; e < E; e++) s += pe[e];
++        total_s = s;
++    }
++    barrier();
++    float sum = total_s;
++    for (uint e = tid; e < E; e += 256u) pe[e] = div_rn(pe[e], sum);
++    barrier();
++    for (uint j = 0u; j < k; j++) {
++        float bv = ninf;
++        uint bi = 0xFFFFFFFFu;
++        for (uint e = tid; e < E; e += 256u) {
++            if ((taken[e >> 5] & (1u << (e & 31u))) != 0u) continue;
++            float v = pe[e];
++            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
++        }
++        float sv = subgroupMax(bv);
++        uint si = subgroupMin(bv == sv ? bi : 0xFFFFFFFFu);
++        if (lane == 0u) { rv[sg] = sv; ri[sg] = si; }
++        barrier();
++        if (tid == 0u) {
++            float b = rv[0];
++            uint bix = ri[0];
++            for (uint i = 1u; i < gl_NumSubgroups; i++) {
++                if (rv[i] > b || (rv[i] == b && ri[i] < bix)) { b = rv[i]; bix = ri[i]; }
++            }
++            chosen_p[j] = b;
++            chosen_e[j] = bix;
++            if (bix < E) taken[bix >> 5] |= 1u << (bix & 31u);
++        }
++        barrier();
++    }
++    if (tid == 0u) {
++        float tot = 0.0;
++        for (uint j = 0u; j < k; j++) tot += chosen_p[j];
++        uint r0 = t * k, R = n * k;
++        for (uint j = 0u; j < k; j++) {
++            float w = norm ? div_rn(chosen_p[j], tot) : chosen_p[j];
++            U32(A(1)).v[r0 + j] = min(chosen_e[j], E - 1u);
++            F32(A(1)).v[R + r0 + j] = rb(w);
++            U32(A(1)).v[2u * R + r0 + j] = t;
++        }
++    }
++}
++#endif
++
++#ifdef KERNEL_moe_combine_fixed
++// k routes per token, in slot order: out[t] = rb(sum_j rb(y[t*k+j] * w[t*k+j])).
++// out, y, weights (f32), n, d, k
++layout(local_size_x = 256) in;
++void main() {
++    uint n = AU(3), d = AU(4), k = AU(5);
++    FOR_ALL(idx, n * d) {
++        uint t = idx / d, i = idx % d;
++        float acc = 0.0;
++        for (uint j = 0u; j < k; j++) acc += rb(ld(A(1), (t * k + j) * d + i) * F32(A(2)).v[t * k + j]);
++        st(A(0), idx, acc);
++    }
++}
++#endif
++
+ // ---------------------------------------------------------------- PLE gate
+ 
+ #ifdef KERNEL_ple_gate
+@@ -647,7 +920,9 @@ void main() {
+  && !defined(KERNEL_rms_norm) && !defined(KERNEL_gated_rms_norm) && !defined(KERNEL_unary) && !defined(KERNEL_binary) \
+  && !defined(KERNEL_swiglu) && !defined(KERNEL_hc_mix) && !defined(KERNEL_hc_inject) && !defined(KERNEL_conv1d_causal) \
+  && !defined(KERNEL_conv_state_next) && !defined(KERNEL_deltanet_gates) && !defined(KERNEL_delta_rule_128) && !defined(KERNEL_rope) \
+- && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) && !defined(KERNEL_gemv_bf16) \
+- && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate)
++ && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
++ && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
++ && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
++ && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed)
+ #error "compile with -DKERNEL_<name>"
+ #endif
+diff --git a/rust/crates/squatchserve-vulkan/shaders/prebuilt/attention.spv b/rust/crates/squatchserve-vulkan/shaders/prebuilt/attention.spv
+index cf01f02..be685c3 100644
+Binary files a/rust/crates/squatchserve-vulkan/shaders/prebuilt/attention.spv and b/rust/crates/squatchserve-vulkan/shaders/prebuilt/attention.spv differ
+diff --git a/rust/crates/squatchserve-vulkan/shaders/prebuilt/gemv_bf16.spv b/rust/crates/squatchserve-vulkan/shaders/prebuilt/gemv_bf16.spv
+deleted file mode 100644
+index 0ea4abb..0000000
+Binary files a/rust/crates/squatchserve-vulkan/shaders/prebuilt/gemv_bf16.spv and /dev/null differ
+diff --git a/rust/crates/squatchserve-vulkan/src/device.rs b/rust/crates/squatchserve-vulkan/src/device.rs
+index a8ed53a..75ed78b 100644
+--- a/rust/crates/squatchserve-vulkan/src/device.rs
++++ b/rust/crates/squatchserve-vulkan/src/device.rs
+@@ -55,6 +55,8 @@ pub struct Shared {
+     pub name: String,
+     pub heap_size: u64,
+     pub max_alloc: u64,
++    /// Nanoseconds per timestamp tick (0: no timestamps on this queue).
++    pub ts_period: f32,
+     /// (memory, buffer) pairs whose last user is gone; freed at the next full
+     /// wait, when the GPU is known to be done with them.
+     graveyard: Mutex<Vec<(vk::DeviceMemory, vk::Buffer)>>,
+@@ -194,10 +196,23 @@ struct Stream {
+     stage_used: u64,
+     /// Staging chunks in use by recorded/submitted work: (chunk, used bytes).
+     stage_busy: Vec<Arc<Chunk>>,
+-    /// Kernel launches recorded since the last full wait (for profiling).
++    /// Kernel launches recorded so far.
+     pub launches: u64,
++    /// GPU timestamps around every dispatch (SQUATCHSERVE_VK_PROFILE=1).
++    prof: Option<Profiler>,
+ }
+ 
++/// Per-kernel GPU time from timestamp queries.
++struct Profiler {
++    pool: vk::QueryPool,
++    cap: u32,
++    used: u32,
++    names: Vec<&'static str>,
++    totals: HashMap<&'static str, (u64, f64)>,
++}
++
++const PROFILE_PAIRS: u32 = 4096;
++
+ pub struct Gpu {
+     pub sh: Arc<Shared>,
+     pool: Arc<Pool>,
+@@ -306,7 +321,8 @@ impl Gpu {
+                 .buffer_device_address(true)
+                 .storage_buffer8_bit_access(true)
+                 .shader_int8(true)
+-                .shader_float16(f12.shader_float16 != 0);
++                .shader_float16(f12.shader_float16 != 0)
++                .host_query_reset(f12.host_query_reset != 0);
+             let mut e13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
+             let dci = vk::DeviceCreateInfo::default()
+                 .queue_create_infos(&qci)
+@@ -352,6 +368,13 @@ impl Gpu {
+                 dev.destroy_device(None);
+                 return Err(fail(&instance, Error::backend("no usable device-local and host-visible memory types")));
+             };
++            // Debug/tuning: force a memory type (index) for everything.
++            let (mem_type, mappable) = match std::env::var("SQUATCHSERVE_VK_MEMTYPE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                Some(t) if (t as usize) < types.len() && allowed & (1 << t) != 0 => {
++                    (t, types[t as usize].property_flags.contains(M::HOST_VISIBLE))
++                }
++                _ => (mem_type, mappable),
++            };
+             let sh = Arc::new(Shared {
+                 lib,
+                 _entry: entry,
+@@ -365,12 +388,23 @@ impl Gpu {
+                 name,
+                 heap_size,
+                 max_alloc,
++                ts_period: if qprops[qfam as usize].timestamp_valid_bits > 0 { props.limits.timestamp_period } else { 0.0 },
+                 graveyard: Mutex::new(Vec::new()),
+             });
+             let d = &sh.dev;
+             let cpool = d
+                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                 .map_err(|e| vk_err("command pool", e))?;
++            let want_prof = std::env::var("SQUATCHSERVE_VK_PROFILE").is_ok_and(|v| v == "1") && sh.ts_period > 0.0 && f12.host_query_reset != 0;
++            let prof = if want_prof {
++                let pool = d
++                    .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * PROFILE_PAIRS), None)
++                    .map_err(|e| vk_err("query pool", e))?;
++                d.reset_query_pool(pool, 0, 2 * PROFILE_PAIRS);
++                Some(Profiler { pool, cap: PROFILE_PAIRS, used: 0, names: Vec::new(), totals: HashMap::new() })
++            } else {
++                None
++            };
+             let mut pipes = HashMap::new();
+             for &(pname, spv) in shaders {
+                 pipes.insert(pname, make_pipeline(d, pname, spv)?);
+@@ -389,6 +423,7 @@ impl Gpu {
+                     stage_used: 0,
+                     stage_busy: Vec::new(),
+                     launches: 0,
++                    prof,
+                 }),
+                 pipes,
+             })
+@@ -554,6 +589,26 @@ impl Gpu {
+             let done: Vec<Batch> = std::mem::take(&mut s.in_flight);
+             s.spare.extend(done);
+         }
++        // profile: read the timestamps, add them up per kernel, reset the pool
++        let period = self.sh.ts_period as f64;
++        if let Some(p) = s.prof.as_mut() {
++            if p.used > 0 {
++                let mut ts = vec![0u64; 2 * p.used as usize];
++                // SAFETY: every query below 2*used was written by finished commands.
++                unsafe {
++                    d.get_query_pool_results(p.pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)
++                        .map_err(|e| vk_err("timestamps", e))?;
++                    d.reset_query_pool(p.pool, 0, 2 * p.cap);
++                }
++                for (i, name) in p.names.drain(..).enumerate() {
++                    let ns = ts[2 * i + 1].saturating_sub(ts[2 * i]) as f64 * period;
++                    let e = p.totals.entry(name).or_insert((0, 0.0));
++                    e.0 += 1;
++                    e.1 += ns;
++                }
++                p.used = 0;
++            }
++        }
+         // staging memory is free again
+         s.stage_busy.clear();
+         s.stage_used = 0;
+@@ -589,13 +644,24 @@ impl Gpu {
+         )
+     }
+ 
++    /// Per-kernel GPU time since the last call (profiling mode only):
++    /// (kernel, launches, milliseconds), biggest first. Clears the totals.
++    pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
++        let _ = self.finish();
++        let Ok(mut s) = self.stream.lock() else { return Vec::new() };
++        let Some(p) = s.prof.as_mut() else { return Vec::new() };
++        let mut v: Vec<(&'static str, u64, f64)> = p.totals.drain().map(|(k, (n, ns))| (k, n, ns / 1e6)).collect();
++        v.sort_by(|a, b| b.2.total_cmp(&a.2));
++        v
++    }
++
+     pub fn launches(&self) -> u64 {
+         self.stream.lock().map(|s| s.launches).unwrap_or(0)
+     }
+ 
+     /// Record one dispatch of `name` with `groups` workgroups.
+     pub fn dispatch(&self, name: &str, groups: (u32, u32, u32), args: &[Arg]) -> Result<()> {
+-        let &(pipe, layout) = self.pipes.get(name).ok_or_else(|| Error::backend(format!("no shader {name}")))?;
++        let (&kname, &(pipe, layout)) = self.pipes.get_key_value(name).ok_or_else(|| Error::backend(format!("no shader {name}")))?;
+         let mut pc = [0u8; PUSH_BYTES];
+         if args.len() * 8 > PUSH_BYTES {
+             return Err(Error::backend(format!("{name}: too many arguments")));
+@@ -609,14 +675,29 @@ impl Gpu {
+             }
+         }
+         let mut s = self.stream.lock().map_err(|_| Error::backend("Vulkan stream lock poisoned"))?;
++        if s.prof.as_ref().is_some_and(|p| p.used >= p.cap) {
++            self.wait_all(&mut s)?;
++        }
+         let cmd = self.begin(&mut s)?;
+         self.barrier(cmd);
+-        // SAFETY: recording under the lock; the push-constant range covers PUSH_BYTES.
++        // SAFETY: recording under the lock; the push-constant range covers PUSH_BYTES;
++        // query indices are below the pool size.
+         unsafe {
+             let d = &self.sh.dev;
++            let q = s.prof.as_mut().map(|p| {
++                p.used += 1;
++                p.names.push(kname);
++                (p.pool, 2 * (p.used - 1))
++            });
++            if let Some((pool, i)) = q {
++                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, i);
++            }
+             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+             d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc[..(args.len() * 8).max(8)]);
+             d.cmd_dispatch(cmd, groups.0.max(1), groups.1.max(1), groups.2.max(1));
++            if let Some((pool, i)) = q {
++                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, i + 1);
++            }
+         }
+         s.launches += 1;
+         s.dispatches += 1;
+@@ -734,6 +815,9 @@ impl Drop for Gpu {
+                     d.destroy_fence(b.fence, None);
+                 }
+                 d.destroy_command_pool(s.pool, None);
++                if let Some(p) = s.prof.take() {
++                    d.destroy_query_pool(p.pool, None);
++                }
+                 for (_, (p, l)) in self.pipes.drain() {
+                     d.destroy_pipeline(p, None);
+                     d.destroy_pipeline_layout(l, None);
+diff --git a/rust/crates/squatchserve-vulkan/src/lib.rs b/rust/crates/squatchserve-vulkan/src/lib.rs
+index 881bce8..321eb85 100644
+--- a/rust/crates/squatchserve-vulkan/src/lib.rs
++++ b/rust/crates/squatchserve-vulkan/src/lib.rs
+@@ -62,6 +62,23 @@ fn shape2(t: &Tensor) -> (usize, usize) {
+     (t.rows(), t.cols())
+ }
+ 
++/// Output rows per FP8 GEMV workgroup (the rest of the 8 subgroups split
++/// each row's k range); measured on Halo with the model's expert shapes.
++fn fp8_rows_per_group(m: usize) -> usize {
++    match m {
++        0..=511 => 1,
++        512..=1023 => 2,
++        1024..=2047 => 4,
++        _ => 8,
++    }
++}
++
++/// `n` workgroups as a 2-D grid (Vulkan guarantees 65,535 per dimension);
++/// the kernel numbers them `y * width + x` and skips the extra ones.
++fn grid2(n: usize) -> (u32, u32, u32) {
++    if n <= 65535 { (n.max(1) as u32, 1, 1) } else { (65535, n.div_ceil(65535) as u32, 1) }
++}
++
+ fn grid_for(n: usize) -> (u32, u32, u32) {
+     (n.div_ceil(256).clamp(1, 65535) as u32, 1, 1)
+ }
+@@ -85,6 +102,13 @@ impl VulkanBackend {
+         self.gpu.describe()
+     }
+ 
++    /// GPU time per kernel since the last call, biggest first: (kernel,
++    /// launches, milliseconds). Only with SQUATCHSERVE_VK_PROFILE=1 (every
++    /// dispatch is then timed with GPU timestamps); empty otherwise.
++    pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
++        self.gpu.take_profile()
++    }
++
+     /// Kernel launches recorded so far (for profiling).
+     pub fn launches(&self) -> u64 {
+         self.gpu.launches()
+@@ -121,11 +145,39 @@ impl VulkanBackend {
+     /// y[n, m] = x[n, k] · w[m, k]ᵀ for bf16 weights.
+     fn linear_bf16(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
+         if n <= GEMV_MAX_ROWS && k.is_multiple_of(8) {
+-            return self.launch("gemv_bf16", (m.div_ceil(8) as u32, 1, 1), &[Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32)]);
++            let name = match n {
++                1 => "gemv_n1",
++                2 => "gemv_n2",
++                3 | 4 => "gemv_n4",
++                _ => "gemv_n8",
++            };
++            // One output row per workgroup, its k range split over all 8
++            // subgroups: measured fastest for every weight shape of the model
++            // (226-239 GB/s from memory on Halo).
++            return self.launch(name, grid2(m), &[Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(1)]);
+         }
+         self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false)
+     }
+ 
++    /// FP8 matrix-vector products, one per route: `out[r] = W_{experts[r]} · x[rows[r]]`.
++    /// `rows`/`experts` are staged u32 arrays; `wtab`/`stab` per-expert pointer tables.
++    #[allow(clippy::too_many_arguments)]
++    fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2]) -> Result<()> {
++        if k.is_multiple_of(16) && block[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
++            let r = fp8_rows_per_group(m);
++            return self.launch(
++                "fp8_gemv",
++                (m.div_ceil(r) as u32, routes as u32, 1),
++                &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
++            );
++        }
++        self.launch(
++            "fp8_route_gemv",
++            (m.div_ceil(8) as u32, routes as u32, 1),
++            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32)],
++        )
++    }
++
+     /// The tiled GEMM kernel (see kernels.comp). `grouped`: (tiles, xrows, yrows, tile count).
+     #[allow(clippy::too_many_arguments)]
+     fn gemm(&self, y: u64, x: u64, w: u64, s: u64, n: usize, m: usize, k: usize, block: [usize; 2], grouped: Option<(u64, u64, u64, usize)>, fp8: bool) -> Result<()> {
+@@ -169,11 +221,7 @@ impl VulkanBackend {
+                     let rows: Vec<u32> = (0..n as u32).collect();
+                     let rowb = self.stage(&bytes_u32(&rows))?;
+                     let expb = self.stage(&bytes_u32(&vec![0u32; n]))?;
+-                    return self.launch(
+-                        "fp8_route_gemv",
+-                        (m.div_ceil(8) as u32, n as u32, 1),
+-                        &[Arg::P(y), Arg::P(x), Arg::P(rowb), Arg::P(expb), Arg::P(wp), Arg::P(sp), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(k as u32)],
+-                    );
++                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block);
+                 }
+                 self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true)
+             }
+@@ -566,9 +614,14 @@ impl Backend for VulkanBackend {
+         let kb = self.stage(&bytes_u32(&keys))?;
+         let ob = self.stage(&bytes_u32(&off))?;
+         let out = self.act(&[n, qc])?;
++        // Few queries (decoding): split each query's keys over several
++        // workgroups so the whole GPU works, then merge the slices.
++        let most = off.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0);
++        let nchunk = if n * heads >= 256 { 1 } else { (256 / (n * heads)).clamp(1, most.div_ceil(64).max(1)) };
++        let partial = if nchunk > 1 { Some(self.gpu.alloc(n * heads * nchunk * (head_dim + 2) * 4, true)?) } else { None };
+         self.launch(
+             "attention",
+-            ((n * heads) as u32, 1, 1),
++            ((n * heads) as u32, nchunk as u32, 1),
+             &[
+                 Arg::P(self.ptr(&out)?),
+                 Arg::P(self.ptr(q)?),
+@@ -580,8 +633,17 @@ impl Backend for VulkanBackend {
+                 Arg::U(kv_heads as u32),
+                 Arg::U(head_dim as u32),
+                 Arg::F(scale),
++                Arg::U(nchunk as u32),
++                Arg::P(partial.as_ref().map_or(0, |p| p.addr())),
+             ],
+         )?;
++        if let Some(p) = &partial {
++            self.launch(
++                "attention_combine",
++                ((n * heads) as u32, 1, 1),
++                &[Arg::P(self.ptr(&out)?), Arg::P(p.addr()), Arg::U(n as u32), Arg::U(heads as u32), Arg::U(head_dim as u32), Arg::U(nchunk as u32)],
++            )?;
++        }
+         Ok(out)
+     }
+ 
+@@ -649,13 +711,7 @@ impl Backend for VulkanBackend {
+             let expb = self.stage(&bytes_u32(&exps))?;
+             let ident: Vec<u32> = (0..r as u32).collect();
+             let identb = self.stage(&bytes_u32(&ident))?;
+-            let gemv = |out: u64, xp: u64, rowp: u64, wp: &VkBuf, sp: &VkBuf, m: usize, k: usize| {
+-                self.launch(
+-                    "fp8_route_gemv",
+-                    (m.div_ceil(8) as u32, r as u32, 1),
+-                    &[Arg::P(out), Arg::P(xp), Arg::P(rowp), Arg::P(expb), Arg::P(wp.addr()), Arg::P(sp.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(b[0] as u32), Arg::U(b[1] as u32), Arg::U(k as u32)],
+-                )
+-            };
++            let gemv = |out: u64, xp: u64, rowp: u64, wp: &VkBuf, sp: &VkBuf, m: usize, k: usize| self.fp8_gemv(out, xp, k, rowp, expb, r, wp.addr(), sp.addr(), m, k, b);
+             gemv(g.addr(), self.ptr(x)?, rowb, &pe.gate_w, &pe.gate_s, inter, d)?;
+             gemv(u.addr(), self.ptr(x)?, rowb, &pe.up_w, &pe.up_s, inter, d)?;
+             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
+@@ -705,6 +761,61 @@ impl Backend for VulkanBackend {
+         Ok(out)
+     }
+ 
++    fn moe_routed(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
++        let (n, d) = shape2(x);
++        let ne = logits.cols();
++        let packed = experts.packed.as_ref().and_then(|p| p.downcast_ref::<PackedExperts>());
++        let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
++        let Some(pe) = packed.filter(|_| gpu_ok) else {
++            // anything unusual: the host routing of the default
++            let l = self.to_host_f32(logits)?;
++            let routes = squatchserve_core::model::route(&l, n, ne, top_k, normalize);
++            return self.moe_experts(x, &routes, experts);
++        };
++        if pe.hidden != d {
++            return Err(Error::backend("moe: hidden size doesn't match the experts"));
++        }
++        // Route on the GPU: experts | weights | rows, one entry per (token, slot).
++        let r = n * top_k;
++        let rt = self.gpu.alloc(r * 12, true)?;
++        self.launch(
++            "moe_route",
++            (n as u32, 1, 1),
++            &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
++        )?;
++        if r > ROUTE_GEMV_MAX {
++            // Prompt reading: bring the compact routes back (8 bytes each) and
++            // group them by expert on the host.
++            let raw = self.gpu.read(&rt, r * 8)?;
++            let word = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
++            let routes: Vec<Route> = (0..r)
++                .map(|i| Route { token: (i / top_k) as u32, slot: (i % top_k) as u32, expert: word(i), weight: f32::from_bits(word(r + i)) })
++                .collect();
++            return self.moe_experts(x, &routes, experts);
++        }
++        // Decoding: everything stays on the GPU, no read-back.
++        let (inter, b) = (pe.inter, pe.block);
++        let (experts_p, weights_p, rows_p) = (rt.addr(), rt.addr() + (r * 4) as u64, rt.addr() + (r * 8) as u64);
++        let g = self.gpu.alloc(r * inter * 2, true)?;
++        let u = self.gpu.alloc(r * inter * 2, true)?;
++        let a = self.gpu.alloc(r * inter * 2, true)?;
++        let y = self.gpu.alloc(r * d * 2, true)?;
++        let ident: Vec<u32> = (0..r as u32).collect();
++        let identb = self.stage(&bytes_u32(&ident))?;
++        let xp = self.ptr(x)?;
++        self.fp8_gemv(g.addr(), xp, d, rows_p, experts_p, r, pe.gate_w.addr(), pe.gate_s.addr(), inter, d, b)?;
++        self.fp8_gemv(u.addr(), xp, d, rows_p, experts_p, r, pe.up_w.addr(), pe.up_s.addr(), inter, d, b)?;
++        self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
++        self.fp8_gemv(y.addr(), a.addr(), inter, identb, experts_p, r, pe.down_w.addr(), pe.down_s.addr(), d, inter, b)?;
++        let out = self.act(&[n, d])?;
++        self.launch(
++            "moe_combine_fixed",
++            grid_for(n * d),
++            &[Arg::P(self.ptr(&out)?), Arg::P(y.addr()), Arg::P(weights_p), Arg::U(n as u32), Arg::U(d as u32), Arg::U(top_k as u32)],
++        )?;
++        Ok(out)
++    }
++
+     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {
+         check_same_shape(k, q, "ple_gate")?;
+         let (n, c) = shape2(k);

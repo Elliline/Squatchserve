@@ -1,0 +1,7 @@
+{
+  "_note": "Baseline prompts for Qwen4 on Halo (2026-12-04). Written fresh: Sparky's ~/reports prompts weren't reachable from Halo. ~300 tokens out each (num_predict 300), thinking off, greedy (temperature 0) so runs repeat.",
+  "warmup": "Say hello in five words.",
+  "maths": "A train leaves a station at 09:40 travelling at 84 km/h. A second train leaves the same station on a parallel track at 10:15 travelling at 112 km/h in the same direction. At what time does the second train catch the first, and how far from the station are they? Show your working step by step, then check the answer a second way.",
+  "code": "Write a Python function that reads a log file whose lines look like '2026-12-04 20:53:33 [INFO] message text' and returns, for each hour, a count of lines per log level. Use type hints and a docstring, skip lines that don't match, and finish with a short example of calling it.",
+  "prose": "Write a short story of about 250 words about a lighthouse keeper on a remote island who finds a message in a bottle that seems to have been written by her younger self. Use vivid but plain language."
+}
