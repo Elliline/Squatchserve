@@ -131,6 +131,25 @@ fn fp8_rows_per_group(m: usize) -> usize {
 
 /// `n` workgroups as a 2-D grid (Vulkan guarantees 65,535 per dimension);
 /// the kernel numbers them `y * width + x` and skips the extra ones.
+/// Output rows per workgroup for the bf16 matrix-vector kernels (`gemv_n*`).
+/// A row's k range is split over the 8 / R subgroups that share it, 32 lanes
+/// each, 8 values (16 bytes) a lane a step. With one row per workgroup a row
+/// of k <= 1024 leaves most subgroups idle (k = 256, the hyper-connection
+/// mixes' up matrix: 7 of 8; Halo read it at 83 GB/s). So short rows get
+/// R = 8 / S, S = the subgroups the row actually fills. Each lane still
+/// reads exactly the same values as with R = 1 (with S * 32 * 8 >= k every
+/// lane does at most one step either way), and the parts are added in the
+/// same order with only the idle parts' +0.0 left out, so every row's
+/// result is bit for bit what R = 1 gives, for any number of input rows.
+fn gemv_rows_per_group(k: usize) -> usize {
+    match k {
+        0..=256 => 8,
+        257..=512 => 4,
+        513..=1024 => 2,
+        _ => 1,
+    }
+}
+
 fn grid2(n: usize) -> (u32, u32, u32) {
     if n <= 65535 { (n.max(1) as u32, 1, 1) } else { (65535, n.div_ceil(65535) as u32, 1) }
 }
@@ -238,12 +257,13 @@ impl VulkanBackend {
                 _ => "gemv_n8",
             };
             // One output row per workgroup, its k range split over all 8
-            // subgroups: measured fastest for every weight shape of the model
-            // (226-239 GB/s from memory on Halo).
+            // subgroups: measured fastest for long rows (226-239 GB/s from
+            // memory on Halo). Short rows pack more rows per workgroup.
+            let r = gemv_rows_per_group(k);
             let (e, fused) = Self::epi_or_none(epi);
-            let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(1)];
+            let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(r as u32)];
             args.extend(e);
-            self.launch(name, grid2(m), &args)?;
+            self.launch(name, grid2(m.div_ceil(r)), &args)?;
             return Ok(fused);
         }
         self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false, (0, 0))?;

@@ -10,6 +10,9 @@
 //!
 //!   decodeparts <model_dir> --backend rocm|vulkan [--weights bf16|q4] [--context 256] [--steps 32]
 //!   decodeparts - --backend rocm|vulkan --launch-only   (the cost of one tiny launch)
+//!   decodeparts <model_dir> --backend vulkan --checksum  (a fingerprint of every logit
+//!       of 48 greedy steps after 1-, 4- and 8-token passes: equal fingerprints
+//!       before and after a kernel change mean bit-identical output)
 //!
 //! The GPU timer: SQUATCHSERVE_ROCM_PROFILE=gpu (HIP events) or
 //! SQUATCHSERVE_VK_PROFILE=1 (Vulkan timestamps). Run once without it for
@@ -114,6 +117,38 @@ fn main() {
     }
     let model = Model::load(&dir, dbe.clone(), &LoadOptions { load_mtp: false, weights, ..Default::default() }).unwrap();
     println!("# {backend}, weights {}, context {context}, {steps} steps a round", weights.name());
+
+    if args.iter().any(|a| a == "--checksum") {
+        let mut st = model.new_state(context + 128).unwrap();
+        let ids: Vec<u32> = (0..context as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |l: &[f32]| {
+            for v in l {
+                h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut l = Vec::new();
+        for c in ids.chunks(512) {
+            l = model.forward(&mut st, c, None).unwrap();
+        }
+        eat(&l);
+        // passes of 4 and 8 tokens (the verify sizes), then 1-token steps
+        for n in [4usize, 8] {
+            let t: Vec<u32> = (0..n as u32).map(|i| 3000 + i * 17).collect();
+            let all = model.forward_all_logits(&mut st, &t).unwrap();
+            eat(&all);
+        }
+        let mut toks = Vec::new();
+        let mut tok = argmax(&l);
+        for _ in 0..48 {
+            l = model.forward(&mut st, &[tok], None).unwrap();
+            eat(&l);
+            tok = argmax(&l);
+            toks.push(tok);
+        }
+        println!("checksum {h:016x}; tokens {toks:?}");
+        return;
+    }
 
     // a context of `context` tokens, then greedy decoding from it
     let ids: Vec<u32> = (0..context as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
