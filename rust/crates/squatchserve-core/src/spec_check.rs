@@ -74,6 +74,46 @@ pub fn greedy_drafting_matches_plain(engine: &Engine, prompts: &[(&str, Vec<u32>
     Ok(())
 }
 
+/// DFlash2 drafting (the engine's `dflash` drafter) with each block size
+/// in `blocks` gives exactly the plain greedy tokens for each prompt (`n`
+/// tokens), and rejects at least one draft somewhere (so rollback was
+/// exercised). Returns one line per (prompt, block): drafts kept, steps.
+pub fn dflash_greedy_matches_plain(engine: &mut Engine, prompts: &[(&str, Vec<u32>)], n: usize, blocks: &[usize]) -> Result<Vec<String>, String> {
+    let dr = engine.dflash.as_ref().ok_or("no DFlash2 drafter loaded")?;
+    let top = dr.cfg.block_size.min(engine.model.backend.invariant_rows());
+    if let Some(b) = blocks.iter().find(|&&b| b < 2 || b > top) {
+        return Err(format!("block size {b}: this backend checks blocks of 2-{top}"));
+    }
+    let before = engine.drafter;
+    engine.drafter = crate::engine::DrafterKind::DFlash2;
+    let greedy = SamplingParams::greedy();
+    let mut lines = Vec::new();
+    let mut run = || -> Result<(), String> {
+        for (name, ids) in prompts {
+            let (plain, _) = reply(engine, ids, n, &greedy, 0, None)?;
+            for &b in blocks {
+                let o = MtpOptions { max_drafts: b - 1, adaptive: false, sampled: false };
+                let (out, (acc, prop)) = reply(engine, ids, n, &greedy, 0, Some(o))?;
+                let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+                let steps = prop / (b - 1);
+                let line = format!("{name}, block {b}: {acc} of {prop} drafts kept in {steps} steps ({:.2} tokens a step); same as plain for {same} of {n} tokens", 1.0 + acc as f64 / steps.max(1) as f64);
+                eprintln!("{line}");
+                lines.push(line);
+                if out != plain {
+                    return Err(format!("{name}, block {b}: differs from plain greedy at token {same}"));
+                }
+                if acc >= prop {
+                    return Err(format!("{name}, block {b}: no draft was ever rejected, so rollback went untested"));
+                }
+            }
+        }
+        Ok(())
+    };
+    let r = run();
+    engine.drafter = before;
+    r.map(|_| lines)
+}
+
 /// Sampled requests with drafting give exactly the token distribution
 /// plain sampling gives (speculative sampling). `runs` short replies (6
 /// tokens) per setting with fixed seeds, plain and drafted (each of
@@ -82,8 +122,11 @@ pub fn greedy_drafting_matches_plain(engine: &Engine, prompts: &[(&str, Vec<u32>
 /// temperature 1.0 from 0.8 with the same number of replies, so it can see
 /// a real difference. Returns the smallest p-value.
 pub fn sampled_drafting_matches_plain(engine: &Engine, runs: u64) -> Result<f64, String> {
-    if engine.model.mtp.is_none() {
-        return Err("no MTP head loaded".into());
+    match engine.drafter {
+        crate::engine::DrafterKind::DFlash2 if engine.dflash.is_none() => return Err("no DFlash2 drafter loaded".into()),
+        crate::engine::DrafterKind::DFlash2 => {}
+        _ if engine.model.mtp.is_none() => return Err("no MTP head loaded".into()),
+        _ => {}
     }
     // a short plain-text opening with many likely continuations (cheap to
     // read again for every reply, and varied enough to see differences)

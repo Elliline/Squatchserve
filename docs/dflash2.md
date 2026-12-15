@@ -1,0 +1,195 @@
+# DFlash2 block drafter
+
+The drafter is RadixArk/Qwen4-35B-A3B-Dflash2 (Apache-2.0). It is a small
+model of about 395M parameters that guesses up to 7 tokens at a time for
+Qwen4-35B-A3B. The big model then checks all of them in one pass. The code
+is in `rust/crates/squatchserve-core/src/dflash.rs`.
+
+## The drafter, in plain English
+
+**Five small layers.** Each layer is ordinary attention plus a SwiGLU
+feed-forward block, hidden size 2048.
+
+- Attention has 16 query heads sharing 2 key/value heads (GQA). Each head
+  is 128 wide.
+- Every layer uses a 2,048-token sliding window. The attention is causal.
+
+**Inputs.** The drafter has no embedding table or output head of its own. It
+uses Qwen4's.
+
+**Target layers it reads.** Qwen4 has 40 layers. The drafter reads layers
+19, 23, 27, 31 and 35, counting from 0.
+
+- Qwen4 carries four parallel copies of its hidden state ("streams") instead
+  of one. Each layer reads a weighted mix of the four.
+- The drafter needs one 2048-wide vector per layer. For layer L we take the
+  mix that layer L+1 reads (`TapKind::NextMix`). SpecForge's Qwen4 preset
+  calls this choice `post_next_hc_mix`.
+- The other candidate, the plain average of the four streams after layer L
+  (`TapKind::StreamMean`), can be picked with
+  `SQUATCHSERVE_DFLASH2_TAP=mean`. Sparky measured both; see the report.
+
+**How the target layers are captured.** We grab them during the target's
+normal forward pass, so there is no second pass. A sequence carries a
+`Taps` list, and `run_layers` keeps those five vectors for every token it
+runs (`model.rs`).
+
+**Context.** For each token kept so far:
+
+1. The five vectors are put side by side (10,240 values).
+2. `fc` projects them to 2048, and an RMS norm (`hidden_norm`) follows.
+3. Every drafter layer turns the result into its own keys and values. It
+   applies its k/v projections, a per-head k norm, then rotary at the
+   token's position (theta 10,000,000, full width, neox style).
+
+These keys and values are cached, one row per kept token.
+
+**One drafting pass (a "block").** The block holds the last kept token (the
+"anchor"), then B-1 copies of the mask token `<|MASK|>` (248077). They sit at
+positions m … m+B-1. Each layer does this:
+
+```
+x  = norm(h)
+dk = kernel_projection(x)        512 per row = 2 (before/after) x 2 taps x 128 groups
+x' = conv(x, before kernels, dk)
+a  = attention(x')               queries: the block; keys/values: context, then block
+a' = conv(o_proj(a), after kernels, dk)
+h  = h + a'
+(the same again around the MLP, with post_attention_layernorm and mlp_conv)
+```
+
+The convolution `conv` works within one block and has two taps:
+
+- `y[t] = (k0 + d0[t]) ⊙ x[t] + (k1 + d1[t]) ⊙ x[t-1]`.
+- `x[-1] = 0`, so it never looks outside the block.
+- `k0` and `k1` are the fixed kernels.
+- The per-row corrections `d` are shared by each group of 16 channels.
+
+**Choosing the drafts (the "candidate selector").**
+
+1. The last layer is normed, and the drafts are read from slots 1 … B-1.
+2. Qwen4's output head gives each slot a score U for every token.
+3. Each slot keeps its 16 best tokens (the candidates).
+4. A pair term is added: `score(prev, b) = U(b) + Σ A[prev] ⊙ P·h ⊙ B[b]`,
+   where A and B are two codebooks of 256 values per token.
+5. The walk then goes left to right from the anchor:
+   - Greedy requests take the best pair score at each slot.
+   - Sampled requests draw from softmax(score / temperature) over the 16
+     candidates.
+
+**Checking.**
+
+1. The target runs `[anchor, d1 … d(B-1)]` in one pass.
+2. It keeps the drafts up to the first one it disagrees with, then adds its
+   own next token.
+3. The rest is rolled back. The DeltaNet layers use per-token checkpoints
+   on CUDA, and replay on the other backends.
+4. The kept tokens' captured layer vectors join the drafter's context.
+
+Greedy output is therefore the plain greedy output, token for token.
+Sampled output uses speculative sampling, with the selector's softmax as
+the proposal, so it has exactly the plain sampling distribution.
+
+**Block size.** The drafter was trained on blocks of 8. A smaller block B
+just uses the first B slots. Attention and the convolution only look back,
+so those slots come out the same as in a full block.
+
+## Checked against our Qwen4 code
+
+- **Size and vocabulary.** The target's hidden size (2048) and vocabulary
+  (248,320) match the drafter's config. `DFlash2::load` refuses a mismatch.
+- **Embedding and output head.** The drafter uses `Model::embed_table` and
+  `Model::output_head`, the same tensors plain decoding uses.
+- **Layer types.**
+  - Layers 19, 23, 27, 31 and 35 are DeltaNet layers.
+  - Layers 20, 24, 28, 32 and 36 have no n-gram (PLE) block. Qwen4 has PLE
+    only on layer 2.
+  - So "the mix layer L+1 reads" is unambiguous: it is `hc_read` of
+    `attn_hc` on the stream state after layer L.
+- **Rollback.** The verify pass uses the same `forward_verify` and
+  `rollback` as MTP, so its rollback is the one the existing tests cover.
+
+## Settings
+
+| Variable | Meaning |
+|---|---|
+| `SQUATCHSERVE_DRAFTER` | `off`, `mtp` (default) or `dflash2` |
+| `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start |
+| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 4) |
+| `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` | block size for sampled requests (default off) |
+| `SQUATCHSERVE_DFLASH2_TAP` | `mix` (default) or `mean` |
+
+The engine checks at most `invariant_rows()` tokens a step, so blocks are
+capped there:
+
+- CUDA: 8.
+- ROCm, Vulkan and Metal: 4.
+
+Drafting runs only while a request is alone, as it does with MTP.
+
+## Backends
+
+There are two new operations: `concat_cols`, which joins columns side by
+side, and `block_conv2`, the block convolution.
+
+- **Every backend** gets a correct fallback for both, which goes through
+  the host.
+- **CUDA** has native kernels for both. The conformance suite checks them
+  against the CPU (`ops_match_the_cpu_backend`).
+- **Everything else in the drafter** uses operations every backend already
+  has: linear, RMS norm, rope, attention, SwiGLU, add and embedding.
+
+## Where each point came from
+
+These sources were used for the design:
+
+- The DFlash paper (arXiv 2602.06036).
+- The model card and config.json.
+- The inco.ai DFlash2 write-up.
+- The SpecForge DFlash2 concepts page.
+- The vLLM speculators and NVIDIA NeMo DFlash2 docs.
+
+The docs left some maths open. Ellie approved reading the published
+reference implementation for the equations only. Those were z-lab/dflash
+`model.py`, SpecForge `candidate_selector.py`, `dflash2.py`,
+`target_features.py`, `context.py`, `assembly.py`, `features.py` and the
+Qwen4 preset YAML. No code was copied. These points were taken from that
+reading:
+
+1. Captured vectors are concatenated in layer-list order. fc has no bias
+   and is followed by `hidden_norm`.
+2. The context is not normed per layer and does not go through the
+   convolution. Each layer's k/v projections read it directly. The k norm
+   is applied before rotary, at the token's absolute position.
+3. Layer order:
+   - input norm, then the before-attention conv, then attention, then the
+     after-attention conv, then the residual;
+   - post-attention norm, then the MLP's convs around the MLP, then the
+     residual.
+4. The correction projection reads the normed sublayer input. Its 512
+   outputs are ordered (before/after, tap, group). The correction is added
+   to the fixed kernel, with no activation.
+5. Inside the block the attention is causal. The whole context is visible.
+   The sliding window applies to layers marked `sliding_attention` (all five
+   here), and a key is visible when `q_pos − k_pos < 2048`.
+6. Positions:
+   - The anchor sits at m, the number of kept tokens, and slot i at m+i.
+   - Drafts come from slots 1 … B-1, after the final norm, through the
+     target's output head.
+7. After a check, the kept rows of that pass join the context: the anchor
+   and the accepted drafts. The bonus token's vectors come with the next
+   pass.
+8. Selector:
+   - top-16 by U;
+   - a pair score with no temperature inside;
+   - a greedy left-to-right walk from the anchor;
+   - for sampling, the proposal is softmax(score / temperature) over the 16
+     candidates, and a rejected draft is replaced from max(p − q, 0).
+9. Qwen4 target vector: SpecForge's docstring defines `post_next_hc_mix` as
+   the mixed vector that layer k+1's stream mix gives, or the final mixer
+   for the last layer. The code that computes it was not found, so both
+   readings are implemented and measured.
+
+The weight file's own numbers back up point 3's kernel layout. The fixed
+kernels' first tap averages about 1.0 and the second about 0.0, as an
+identity start would give.

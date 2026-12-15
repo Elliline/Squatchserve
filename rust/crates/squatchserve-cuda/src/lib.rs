@@ -335,12 +335,13 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 50] = [
+const FUNCS: [&str; 52] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
     "attn_split", "attn_merge", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
+    "concat_part", "block_conv2",
 ];
 
 /// The kernel code a backend loaded, as the driver reports it.
@@ -1414,6 +1415,43 @@ impl Backend for CudaBackend {
         }
         let out = self.act(&[n / group, c])?;
         self.launch("mean_rows", Self::grid_for(n / group * c), 256, &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(x)?), Arg::I((n / group) as i32), Arg::I(c as i32), Arg::I(group as i32)])?;
+        Ok(out)
+    }
+
+    fn concat_cols(&self, parts: &[&Tensor]) -> Result<Tensor> {
+        let _g = self.enter()?;
+        let first = parts.first().ok_or_else(|| Error::backend("concat_cols: nothing to join"))?;
+        let n = first.rows();
+        if parts.iter().any(|t| t.rows() != n || t.dtype != DType::BF16) {
+            return Err(Error::backend("concat_cols: parts need the same rows, bf16"));
+        }
+        let total: usize = parts.iter().map(|t| t.cols()).sum();
+        let out = self.act(&[n, total])?;
+        let mut col = 0;
+        for t in parts {
+            let c = t.cols();
+            self.launch("concat_part", Self::grid_for(n * c), 256, &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(t)?), Arg::I(n as i32), Arg::I(c as i32), Arg::I(total as i32), Arg::I(col as i32)])?;
+            col += c;
+        }
+        Ok(out)
+    }
+
+    fn block_conv2(&self, x: &Tensor, base: &Tensor, dk: &Tensor, col: usize, group: usize) -> Result<Tensor> {
+        let _g = self.enter()?;
+        let (n, c) = shape2(x);
+        if group == 0 || c % group != 0 || base.numel() != 2 * c || dk.rows() != n || dk.cols() < col + 2 * (c / group) {
+            return Err(Error::backend("block_conv2: shapes don't fit"));
+        }
+        if [x.dtype, base.dtype, dk.dtype].iter().any(|&d| d != DType::BF16) {
+            return Err(Error::backend("block_conv2: bf16 only"));
+        }
+        let out = self.act(&[n, c])?;
+        self.launch(
+            "block_conv2",
+            Self::grid_for(n * c),
+            256,
+            &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(x)?), Arg::P(self.ptr(base)?), Arg::P(self.ptr(dk)?), Arg::I(n as i32), Arg::I(c as i32), Arg::I(dk.cols() as i32), Arg::I(col as i32), Arg::I(group as i32)],
+        )?;
         Ok(out)
     }
 

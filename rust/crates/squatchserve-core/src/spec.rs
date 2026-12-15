@@ -50,7 +50,7 @@ pub struct SpecStats {
 
 impl SpecStats {
     /// Count one verify step that offered `k` drafts and kept `a`.
-    fn record(&mut self, k: usize, a: usize) {
+    pub(crate) fn record(&mut self, k: usize, a: usize) {
         self.steps += 1;
         self.drafted += k;
         self.accepted += a;
@@ -117,6 +117,54 @@ impl MtpOptions {
     /// N drafts, not adaptive (None for 0).
     pub fn fixed(n: usize) -> Option<MtpOptions> {
         (n > 0).then(|| MtpOptions { max_drafts: n.min(MAX_DRAFTS), adaptive: false, sampled: false })
+    }
+}
+
+/// A drafter driving one sequence: the MTP head (`MtpDecoder`) or the
+/// DFlash2 block drafter (`dflash::DFlashDecoder`). `read` the prompt (in
+/// pieces if wanted), `start` with the first token, then each `step`
+/// (greedy) or `step_sampled` returns the next tokens (one or more).
+pub trait Drafting {
+    /// Read a piece of the prompt; the logits after its last token.
+    fn read(&mut self, ids: &[u32]) -> Result<Vec<f32>>;
+    /// The first output token (taken from the prompt's logits) is `x`.
+    fn start(&mut self, x: u32) -> Result<()>;
+    fn step(&mut self) -> Result<Vec<u32>>;
+    fn step_sampled(&mut self, sampler: &mut Sampler) -> Result<Vec<u32>>;
+    /// Drafting checked by speculative sampling (`step_sampled`).
+    fn sampled(&self) -> bool;
+    fn stats(&self) -> &SpecStats;
+    /// Cap how far the caches may grow (prompt + the most tokens to write).
+    fn set_limit(&mut self, tokens: usize);
+    /// Stop drafting and hand over the main model's state (it holds every
+    /// token returned so far except the last one). Between steps only.
+    fn into_state(self: Box<Self>) -> SeqState;
+}
+
+impl Drafting for MtpDecoder<'_> {
+    fn read(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        MtpDecoder::read(self, ids)
+    }
+    fn start(&mut self, x: u32) -> Result<()> {
+        MtpDecoder::start(self, x)
+    }
+    fn step(&mut self) -> Result<Vec<u32>> {
+        MtpDecoder::step(self)
+    }
+    fn step_sampled(&mut self, sampler: &mut Sampler) -> Result<Vec<u32>> {
+        MtpDecoder::step_sampled(self, sampler)
+    }
+    fn sampled(&self) -> bool {
+        MtpDecoder::sampled(self)
+    }
+    fn stats(&self) -> &SpecStats {
+        &self.stats
+    }
+    fn set_limit(&mut self, tokens: usize) {
+        MtpDecoder::set_limit(self, tokens)
+    }
+    fn into_state(self: Box<Self>) -> SeqState {
+        MtpDecoder::into_state(*self)
     }
 }
 

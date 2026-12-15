@@ -611,6 +611,26 @@ pub trait Backend: Send + Sync {
         Ok((0..x.rows()).map(|r| crate::sampling::argmax(&v[r * c..(r + 1) * c])).collect())
     }
 
+    /// bf16 tensors with the same rows side by side: `[n, c1], [n, c2], ..
+    /// -> [n, c1 + c2 + ..]`, an exact copy. The default goes through the
+    /// host (correct on every backend, slow on a GPU).
+    fn concat_cols(&self, parts: &[&Tensor]) -> Result<Tensor> {
+        crate::dflash::host_concat_cols(self, parts)
+    }
+
+    /// The DFlash2 drafter's two-tap grouped convolution over the rows of
+    /// one block (see dflash.rs): `x [n, C]` bf16, `base [2, C]` bf16 (row 0
+    /// the tap on the row itself, row 1 the tap on the row before), `dk [n,
+    /// *]` bf16 whose columns `col .. col + 2G` hold each row's corrections
+    /// (G = C / group: tap 0's G groups, then tap 1's; group g covers columns
+    /// g·group .. g·group + group). `y[t, c] = rb(Σ_o (base[o, c] + dk[t,
+    /// col + o·G + c/group]) · x[t - o, c])` in float32, with `x[-1] = 0`
+    /// (the convolution never looks outside the block). The default goes
+    /// through the host.
+    fn block_conv2(&self, x: &Tensor, base: &Tensor, dk: &Tensor, col: usize, group: usize) -> Result<Tensor> {
+        crate::dflash::host_block_conv2(self, x, base, dk, col, group)
+    }
+
     /// MoE block (routing, routed experts, shared expert): see `fused::moe`.
     fn moe(&self, x: &Tensor, p: &crate::fused::MoeParams) -> Result<Tensor> {
         crate::fused::moe(self, x, p)

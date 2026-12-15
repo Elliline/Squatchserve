@@ -1001,12 +1001,41 @@ pub struct SeqState {
     /// reserve far more GPU memory than the request can use.
     limit: usize,
     layers: Vec<LayerState>,
+    /// Target features captured in every pass (the DFlash2 drafter's input).
+    pub taps: Option<Taps>,
 }
 
 impl SeqState {
     /// Cap how far the caches may grow (see `limit`).
     pub fn set_limit(&mut self, tokens: usize) {
         self.limit = tokens;
+    }
+}
+
+/// Which 2048-wide tensor stands for target layer L (the model has
+/// `hc_count` residual streams, the drafter reads one vector per layer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapKind {
+    /// What layer L+1's attention-side stream mix reads from the streams
+    /// after layer L (the final mixer after the last layer).
+    NextMix,
+    /// The mean of the streams after layer L.
+    StreamMean,
+}
+
+/// Features captured during the normal forward pass, no second pass:
+/// after each pass `got[j]` holds `[n, hidden]` for target layer
+/// `layers[j]` (0-based), for the pass's n tokens.
+pub struct Taps {
+    pub layers: Vec<usize>,
+    pub kind: TapKind,
+    pub got: Vec<Option<Tensor>>,
+}
+
+impl Taps {
+    pub fn new(layers: Vec<usize>, kind: TapKind) -> Taps {
+        let got = vec![None; layers.len()];
+        Taps { layers, kind, got }
     }
 }
 
@@ -1311,7 +1340,7 @@ impl Model {
             };
             layers.push(LayerState { cache, ple_conv });
         }
-        Ok(SeqState { tokens: Vec::new(), capacity, limit: usize::MAX, layers })
+        Ok(SeqState { tokens: Vec::new(), capacity, limit: usize::MAX, layers, taps: None })
     }
 
     /// Grow the attention caches so `needed` tokens fit.
@@ -1350,6 +1379,22 @@ impl Model {
 
     /// Run new tokens through the model, updating the caches, and return the
     /// logits (float32 copies of the bf16 logits) for the last new token.
+    /// The features the last pass captured (`SeqState::taps`), one
+    /// `[n, hidden]` per tapped layer, in the tap list's order.
+    pub fn take_taps(&self, st: &mut SeqState) -> Result<Vec<Tensor>> {
+        let t = st.taps.as_mut().ok_or_else(|| Error::invalid("this sequence has no taps"))?;
+        t.got.iter_mut().map(|g| g.take().ok_or_else(|| Error::backend("a tapped layer was not captured"))).collect()
+    }
+
+    /// The token embedding table and output head (the DFlash2 drafter
+    /// shares them).
+    pub(crate) fn embed_table(&self) -> &Tensor {
+        &self.embed
+    }
+    pub(crate) fn output_head(&self) -> &LinearWeight {
+        &self.lm_head
+    }
+
     pub fn forward(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<Vec<f32>> {
         Ok(self.forward_hidden(st, ids, timings)?.0)
     }
@@ -1514,6 +1559,12 @@ impl Model {
             k.layers.clear();
         }
         let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
+        if let Some(t) = st.taps.as_mut() {
+            if t.layers.iter().any(|&l| l >= c.num_layers) {
+                return Err(Error::invalid("a tapped layer is past the model's last layer"));
+            }
+            t.got.iter_mut().for_each(|g| *g = None);
+        }
         let gpu_clock = tm.gpu_clock;
         if timed {
             be.synchronize().ok();
@@ -1563,6 +1614,14 @@ impl Model {
             let t = Instant::now();
             let (x, iw) = self.hc_read(&layer.attn_hc, &hs)?;
             self.dump(&format!("layer{li}.attn_hc.x"), &x);
+            if let Some(t) = st.taps.as_mut().filter(|t| t.kind == TapKind::NextMix) {
+                for (j, &l) in t.layers.iter().enumerate() {
+                    if l + 1 == li {
+                        t.got[j] = Some(x.clone());
+                    }
+                }
+            }
+            let ls = &mut st.layers[li];
             let dumping = self.dump.is_some();
             clock(&mut tm.hyper, t);
             let t = Instant::now();
@@ -1619,6 +1678,19 @@ impl Model {
             clock(&mut tm.hyper, t);
             if let Some(k) = keep.as_deref_mut() {
                 k.layers.push(ck);
+            }
+            if let Some(t) = st.taps.as_mut() {
+                let last = li + 1 == self.layers.len();
+                for (j, &l) in t.layers.iter().enumerate() {
+                    if l != li {
+                        continue;
+                    }
+                    t.got[j] = Some(match t.kind {
+                        TapKind::StreamMean => be.mean_rows(&hs.view(&[n * c.hc_count, c.hidden_size]), c.hc_count)?,
+                        TapKind::NextMix if last => self.hc_read(&self.final_hc, &hs)?.0,
+                        TapKind::NextMix => continue,
+                    });
+                }
             }
         }
         st.tokens.extend_from_slice(ids);

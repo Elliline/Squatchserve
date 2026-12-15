@@ -328,6 +328,68 @@ fn mtp_drafting_matches_plain_greedy() {
     squatchserve_core::spec_check::greedy_drafting_matches_plain(&engine, &[("short", short), ("3,500 tokens", long)], 96).unwrap();
 }
 
+/// The engine with the DFlash2 drafter (SQUATCHSERVE_DFLASH2_DIR) loaded
+/// next to the model, and the drafter's three test prompts: a short chat
+/// prompt, a code prompt and a ~2,000-token one.
+fn dflash2_engine() -> (squatchserve_core::engine::Engine, Vec<(&'static str, Vec<u32>)>) {
+    use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
+    use squatchserve_core::engine::{Engine, GenRequest};
+    use squatchserve_core::json::Value;
+    use squatchserve_core::model::LoadOptions;
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let ddir = std::env::var_os("SQUATCHSERVE_DFLASH2_DIR").expect("set SQUATCHSERVE_DFLASH2_DIR to the DFlash2 drafter's folder");
+    let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).expect("CUDA GPU"));
+    let mut engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let tap = squatchserve_core::dflash::tap_from_env().unwrap();
+    engine.dflash = Some(squatchserve_core::dflash::DFlash2::load(std::path::Path::new(&ddir), &engine.model, tap).unwrap());
+    let chat = |msg: &str| {
+        let req = GenRequest {
+            messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str(msg))])],
+            tools: None,
+            chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        };
+        engine.prompt_ids(&req).unwrap().0
+    };
+    let short = chat("A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.");
+    let code = chat("Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.");
+    let mut long = Vec::new();
+    let prompts = reference_prompts();
+    while long.len() < 2000 {
+        for (_, p, o) in &prompts {
+            long.extend(p.iter().chain(o));
+        }
+    }
+    long.truncate(2000);
+    (engine, vec![("chat", short), ("code", code), ("2,000 tokens", long)])
+}
+
+/// DFlash2 drafting gives exactly the plain greedy tokens (block sizes 3,
+/// 4, 6 and 8) on a chat, a code and a ~2,000-token prompt.
+#[test]
+#[ignore = "needs an NVIDIA GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_drafting_matches_plain_greedy() {
+    let _gpu = one_at_a_time();
+    let (mut engine, prompts) = dflash2_engine();
+    let n: usize = std::env::var("SQUATCHSERVE_DFLASH2_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+    squatchserve_core::spec_check::dflash_greedy_matches_plain(&mut engine, &prompts, n, &[3, 4, 6, 8]).unwrap();
+}
+
+/// Sampled DFlash2 drafting (the selector's softmax as the proposal,
+/// checked by speculative sampling) has exactly the plain sampling
+/// distribution: the same chi-square test as MTP's.
+#[test]
+#[ignore = "needs an NVIDIA GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_sampled_drafting_matches_plain_sampling() {
+    let _gpu = one_at_a_time();
+    let (mut engine, _) = dflash2_engine();
+    engine.drafter = squatchserve_core::engine::DrafterKind::DFlash2;
+    let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
+}
+
 /// Sampled requests with drafting have exactly the plain sampling
 /// distribution (speculative sampling): the Studio's chi-square test,
 /// shared in squatchserve_core::spec_check. SQUATCHSERVE_SPEC_RUNS replies

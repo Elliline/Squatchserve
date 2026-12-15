@@ -14,6 +14,7 @@
 pub mod backend;
 pub mod chat;
 pub mod config;
+pub mod dflash;
 pub mod conformance;
 pub mod engine;
 pub mod error;

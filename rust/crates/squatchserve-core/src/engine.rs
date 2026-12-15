@@ -9,7 +9,8 @@
 //! The queue has a fixed length so a flood of requests is refused instead of
 //! piling up (see `SchedulerConfig`).
 
-use crate::spec::{self, MtpDecoder, MtpOptions};
+use crate::dflash::{DFlash2, DFlashDecoder};
+use crate::spec::{self, Drafting, MtpDecoder, MtpOptions};
 use crate::chat::{self, ChatOptions, ParsedResponse, ReasoningEffort};
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::Value;
@@ -54,8 +55,54 @@ pub struct Engine {
     /// Adaptive drafting for sampled requests (as `mtp_adaptive` for greedy
     /// ones); default per backend, SQUATCHSERVE_MTP_SAMPLED=aN overrides.
     pub mtp_adaptive_sampled: bool,
+    /// Which drafter a request running alone uses (SQUATCHSERVE_DRAFTER:
+    /// off, mtp (the default) or dflash2).
+    pub drafter: DrafterKind,
+    /// The DFlash2 block drafter, when loaded (SQUATCHSERVE_DFLASH2 = its
+    /// folder), and its drafts per step for greedy and sampled requests
+    /// (block size - 1; SQUATCHSERVE_DFLASH2_BLOCK, _BLOCK_SAMPLED; 0 =
+    /// off for those requests).
+    pub dflash: Option<DFlash2>,
+    pub dflash_drafts: usize,
+    pub dflash_drafts_sampled: usize,
     stop_ids: Vec<u32>,
 }
+
+/// The drafter setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterKind {
+    Off,
+    Mtp,
+    DFlash2,
+}
+
+impl DrafterKind {
+    pub fn parse(v: &str) -> std::result::Result<DrafterKind, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "none" => Ok(DrafterKind::Off),
+            "mtp" | "" => Ok(DrafterKind::Mtp),
+            "dflash2" | "dflash" => Ok(DrafterKind::DFlash2),
+            o => Err(format!("drafter must be off, mtp or dflash2, not {o:?}")),
+        }
+    }
+}
+
+/// DFlash2 drafts per step from a block size setting ("N" = N - 1 drafts,
+/// "0"/"off" = none).
+fn dflash_block_env(name: &str, default: usize) -> Result<usize> {
+    match std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(default),
+        Some(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => Ok(0),
+        Some(v) => match v.trim().parse::<usize>() {
+            Ok(b) if (2..=spec::MAX_DRAFTS + 1).contains(&b) => Ok(b - 1),
+            _ => Err(Error::invalid(format!("{name} must be a block size of 2-{} or off, not {v:?}", spec::MAX_DRAFTS + 1))),
+        },
+    }
+}
+
+/// DFlash2 block size unless set: measured best on Sparky (see
+/// docs/dflash2.md); sampled drafting off until measured to pay.
+pub const DFLASH2_DEFAULT_BLOCK: usize = 4;
 
 /// What to generate.
 #[derive(Clone, Debug)]
@@ -141,7 +188,22 @@ impl Engine {
         if let Some((n, a)) = spec::sampled_drafts_from_env() {
             (mtp_drafts_sampled, mtp_adaptive_sampled) = (n, a);
         }
+        let drafter = match std::env::var("SQUATCHSERVE_DRAFTER") {
+            Ok(v) => DrafterKind::parse(&v).map_err(Error::invalid)?,
+            Err(_) => DrafterKind::Mtp,
+        };
+        let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", DFLASH2_DEFAULT_BLOCK)?;
+        let dflash_drafts_sampled = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", 0)?;
+        let dflash = match std::env::var("SQUATCHSERVE_DFLASH2").ok().filter(|v| !v.trim().is_empty()) {
+            Some(d) => Some(DFlash2::load(Path::new(d.trim()), &model, crate::dflash::tap_from_env().map_err(Error::invalid)?)?),
+            None if drafter == DrafterKind::DFlash2 => return Err(Error::invalid("SQUATCHSERVE_DRAFTER=dflash2 needs SQUATCHSERVE_DFLASH2 (the drafter's folder)")),
+            None => None,
+        };
         Ok(Engine {
+            drafter,
+            dflash,
+            dflash_drafts,
+            dflash_drafts_sampled,
             max_context: 262_144,
             prefill_chunk: 2048,
             mtp_drafts,
@@ -163,11 +225,28 @@ impl Engine {
     /// would: greedy output stays identical, sampled output keeps exactly
     /// the plain sampling distribution.
     pub fn drafts_for(&self, p: &SamplingParams) -> Option<MtpOptions> {
-        if self.model.mtp.is_none() || self.model.dumping() {
+        if self.model.dumping() {
             return None;
         }
         let cap = self.model.backend.invariant_rows().saturating_sub(1).min(spec::MAX_DRAFTS);
         let greedy = spec::plain_greedy(p);
+        match self.drafter {
+            DrafterKind::Off => return None,
+            DrafterKind::DFlash2 => {
+                let dr = self.dflash.as_ref()?;
+                let n = if greedy {
+                    self.dflash_drafts
+                } else if spec::sampled_drafting_ok(p) {
+                    self.dflash_drafts_sampled
+                } else {
+                    0
+                };
+                let n = n.min(cap).min(dr.cfg.block_size - 1);
+                return (n > 0).then(|| MtpOptions { max_drafts: n, adaptive: false, sampled: !greedy });
+            }
+            DrafterKind::Mtp if self.model.mtp.is_none() => return None,
+            DrafterKind::Mtp => {}
+        }
         let n = if greedy {
             self.mtp_drafts
         } else if spec::sampled_drafting_ok(p) {
@@ -178,6 +257,17 @@ impl Engine {
         let n = n.min(cap);
         let adaptive = if greedy { self.mtp_adaptive } else { self.mtp_adaptive_sampled };
         (n > 0).then(|| MtpOptions { max_drafts: n, adaptive, sampled: !greedy })
+    }
+
+    /// The drafter for one sequence with these drafting settings (from
+    /// `drafts_for`, or chosen by a test): the DFlash2 drafter when it is
+    /// the engine's drafter, else the MTP head.
+    pub fn new_drafter(&self, room: usize, o: &MtpOptions) -> Result<Box<dyn Drafting + '_>> {
+        Ok(match (self.drafter, &self.dflash) {
+            (DrafterKind::DFlash2, Some(dr)) => Box::new(DFlashDecoder::new(&self.model, dr, room + o.max_drafts + 2, o.max_drafts, o.sampled)?),
+            (DrafterKind::DFlash2, None) => return Err(Error::invalid("the DFlash2 drafter isn't loaded")),
+            _ => Box::new(MtpDecoder::new(&self.model, room + o.max_drafts + 2, o)?),
+        })
     }
 
     /// Prompt token ids for a request (also used by the tests).
@@ -300,9 +390,9 @@ impl Engine {
         };
         let mut run = match &opts {
             Some(o) => {
-                let mut d = MtpDecoder::new(&self.model, cap + o.max_drafts + 2, o)?;
+                let mut d = self.new_drafter(cap, o)?;
                 d.set_limit(s.ids.len() + s.max_tokens + 8);
-                Run::Mtp(Box::new(d))
+                Run::Mtp(d)
             }
             None => {
                 let mut st = self.model.new_state(cap)?;
@@ -335,7 +425,7 @@ impl Engine {
             match &mut a.run {
                 Run::Mtp(d) => {
                     a.queue.extend(if d.sampled() { d.step_sampled(&mut a.s.sampler)? } else { d.step()? });
-                    (a.s.drafted, a.s.accepted) = (d.stats.drafted, d.stats.accepted);
+                    (a.s.drafted, a.s.accepted) = (d.stats().drafted, d.stats().accepted);
                 }
                 Run::Plain(_) => return Err(Error::backend("a request has no logits to sample")),
                 Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
@@ -482,7 +572,7 @@ impl Session {
 /// How a request's tokens are made.
 enum Run<'a> {
     Plain(crate::model::SeqState),
-    Mtp(Box<MtpDecoder<'a>>),
+    Mtp(Box<dyn Drafting + 'a>),
     /// Only for a moment, while a drafting request hands over its state.
     Switching,
 }
@@ -525,7 +615,7 @@ impl<'a> Generator<'a> {
     /// a request that isn't plain greedy; greedy drafting needs one that is.
     pub fn with_drafting(engine: &'a Engine, room: usize, mtp: Option<MtpOptions>) -> Result<Generator<'a>> {
         let run = match mtp {
-            Some(o) => Run::Mtp(Box::new(MtpDecoder::new(&engine.model, room + o.max_drafts + 2, &o)?)),
+            Some(o) => Run::Mtp(engine.new_drafter(room, &o)?),
             None => Run::Plain(engine.model.new_state(room)?),
         };
         Ok(Generator { run, engine, logits: None, input: None, queue: std::collections::VecDeque::new(), drafted: 0, accepted: 0 })
@@ -575,7 +665,7 @@ impl<'a> Generator<'a> {
                 Run::Mtp(d) => {
                     if self.queue.is_empty() {
                         self.queue.extend(if d.sampled() { d.step_sampled(sampler)? } else { d.step()? });
-                        (self.drafted, self.accepted) = (d.stats.drafted, d.stats.accepted);
+                        (self.drafted, self.accepted) = (d.stats().drafted, d.stats().accepted);
                     }
                     self.queue.pop_front().ok_or_else(|| Error::backend("a drafting step returned no tokens"))?
                 }

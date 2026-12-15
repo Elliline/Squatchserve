@@ -347,6 +347,38 @@ __global__ void mean_rows(bf16* out, const bf16* x, int nout, int c, int group) 
     }
 }
 
+// ---------------------------------------------------------------- DFlash2 drafter
+
+// out[:, col0 .. col0+c] = x (x is [n, c], out is [n, ld]): an exact copy.
+__global__ void concat_part(bf16* out, const bf16* x, int n, int c, int ld, int col0) {
+    size_t total = (size_t)n * c;
+    for (size_t k = blockIdx.x * (size_t)blockDim.x + threadIdx.x; k < total; k += (size_t)gridDim.x * blockDim.x) {
+        size_t r = k / c;
+        int i = k % c;
+        out[r * ld + col0 + i] = x[k];
+    }
+}
+
+// Two-tap grouped convolution over the rows of one block (see
+// Backend::block_conv2): y[t,c] = rb(sum_o (base[o,c] + dk[t, col + o*G + c/group]) * x[t-o,c]),
+// float32, x[-1] = 0.
+__global__ void block_conv2(bf16* out, const bf16* x, const bf16* base, const bf16* dk, int n, int c, int ldk, int col, int group) {
+    int g = c / group;
+    size_t total = (size_t)n * c;
+    for (size_t k = blockIdx.x * (size_t)blockDim.x + threadIdx.x; k < total; k += (size_t)gridDim.x * blockDim.x) {
+        int t = k / c;
+        int ch = k % c;
+        const bf16* d = dk + (size_t)t * ldk + col;
+        float k0 = b2f(base[ch]) + b2f(d[ch / group]);
+        float s = k0 * b2f(x[k]);
+        if (t > 0) {
+            float k1 = b2f(base[c + ch]) + b2f(d[g + ch / group]);
+            s += k1 * b2f(x[k - c]);
+        }
+        out[k] = f2b(s);
+    }
+}
+
 // ---------------------------------------------------------------- attention
 
 // One block per (query, head), 8 warps. Keys for query i: keys[off[i] .. off[i+1]).
