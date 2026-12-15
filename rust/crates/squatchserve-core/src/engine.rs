@@ -197,7 +197,7 @@ impl Engine {
         let dflash = match std::env::var("SQUATCHSERVE_DFLASH2").ok().filter(|v| !v.trim().is_empty()) {
             // a drafter that doesn't fit this model: run without it (another
             // model family loaded through the API must still load)
-            Some(d) => match DFlash2::load(Path::new(d.trim()), &model, crate::dflash::tap_from_env().map_err(Error::invalid)?) {
+            Some(d) => match crate::dflash::tap_from_env().map_err(Error::invalid).and_then(|tap| DFlash2::load(Path::new(d.trim()), &model, tap)) {
                 Ok(dr) => Some(dr),
                 Err(e) if drafter == DrafterKind::DFlash2 => return Err(e),
                 Err(e) => {

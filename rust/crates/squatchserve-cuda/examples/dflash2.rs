@@ -68,7 +68,7 @@ fn set_mode(engine: &mut Engine, mode: &str) {
         engine.mtp_adaptive = false;
     } else if let Some(b) = mode.strip_prefix('b') {
         engine.drafter = DrafterKind::DFlash2;
-        engine.dflash_drafts = b.parse::<usize>().expect("bN") - 1;
+        engine.dflash_drafts = b.parse::<usize>().ok().and_then(|b| b.checked_sub(1)).expect("mode bN needs N of 1 or more");
     } else {
         panic!("mode {mode:?}: plain, mtpN or bN");
     }
@@ -91,7 +91,7 @@ fn cell(engine: &mut Engine, mode: &str, msg: &str, tokens: usize, runs: usize, 
     let k = match mode {
         "plain" => 0,
         m if m.starts_with("mtp") => m[3..].parse().unwrap(),
-        m => m[1..].parse::<usize>().unwrap() - 1,
+        m => m[1..].parse::<usize>().unwrap().saturating_sub(1),
     };
     if mode != "plain" && want != Some(k) {
         println!("{mode}: refused by the engine (would draft {want:?})");

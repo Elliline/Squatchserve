@@ -130,6 +130,9 @@ impl DFlashConfig {
         expect(num(d, "conv_kernel_size")? == 2, "a convolution of other than 2 taps")?;
 
         let layers = num(&root, "num_hidden_layers")?;
+        if layers > 256 {
+            return Err(bad(format!("{layers} layers")));
+        }
         let types: Vec<String> = match get(&root, "layer_types").and_then(Value::as_array) {
             Some(a) => a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect(),
             None => vec!["full_attention".into(); layers],
@@ -178,6 +181,9 @@ impl DFlashConfig {
         };
         if cfg.heads % cfg.kv_heads != 0 || cfg.head_dim % 2 != 0 || cfg.hidden % cfg.conv_group != 0 {
             return Err(bad("head or group sizes don't divide".into()));
+        }
+        if cfg.layers > 256 || cfg.heads > 1024 || cfg.head_dim > 1024 || cfg.intermediate > 1 << 20 || cfg.hidden > 1 << 16 || cfg.vocab > 1 << 24 {
+            return Err(bad("sizes out of range".into()));
         }
         if cfg.selector_top_k > cfg.vocab.min(1024) || cfg.selector_rank > 4096 {
             return Err(bad(format!("selector_top_k {} / selector_rank {} out of range", cfg.selector_top_k, cfg.selector_rank)));
@@ -710,6 +716,9 @@ impl Drafting for DFlashDecoder<'_> {
     }
 
     fn start(&mut self, x: u32) -> Result<()> {
+        if self.started {
+            return Err(Error::invalid("DFlashDecoder::start twice"));
+        }
         if self.ds.is_empty() || self.ds.len() != self.st.pos() {
             return Err(Error::invalid("DFlashDecoder::start before reading a prompt"));
         }
