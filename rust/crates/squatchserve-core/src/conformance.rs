@@ -492,7 +492,7 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     }
     // FP8 with block [1, 32] (MXFP8 weights as the loader reads them, see
     // `numerics::mxfp8_scales`), compared exactly like the 128x128 cases;
-    // last, so every case above keeps its inputs
+    // after the cases above, so they keep their inputs (only the DFlash2 lines follow)
     c.lenient = false;
     for (rows, k, m) in [(1usize, 256usize, 384usize), (4, 512, 200), (8, 256, 256), (70, 256, 128)] {
         let (xa, xb) = c.bf(&[rows, k], 1.0)?;

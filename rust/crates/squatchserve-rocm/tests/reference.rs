@@ -215,6 +215,7 @@ fn dflash2_engine() -> (squatchserve_core::engine::Engine, Vec<(&'static str, Ve
     let short = chat("A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.");
     let code = chat("Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.");
     let r = Reference::load(&reference_dir()).expect("reference");
+    assert!(r.prompts.iter().any(|p| !p.prompt_ids.is_empty() || !p.output_ids.is_empty()), "the reference has no tokens to build the long prompt from");
     let mut long = Vec::new();
     while long.len() < 2000 {
         for p in &r.prompts {
@@ -229,7 +230,8 @@ fn dflash2_engine() -> (squatchserve_core::engine::Engine, Vec<(&'static str, Ve
 /// and a ~2,000-token prompt, for block sizes 3, 4, 6 and 8
 /// (SQUATCHSERVE_DFLASH2_BLOCKS, comma-separated, to check fewer), with the
 /// drafter as loaded and with whole blocks and the whole head. A block the
-/// backend can't check row-invariantly is an error, not a skip.
+/// backend can't check row-invariantly is an error, not a skip. Run alone
+/// (--test-threads=1): it loads the model.
 #[test]
 #[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
 fn dflash2_drafting_matches_plain_greedy() {
@@ -248,7 +250,7 @@ fn dflash2_drafting_matches_plain_greedy() {
 
 /// Sampled DFlash2 drafting has exactly the plain sampling distribution:
 /// the same chi-square test as MTP's. SQUATCHSERVE_SPEC_RUNS replies per
-/// setting (default 600).
+/// setting (default 600). Run alone (--test-threads=1): it loads the model.
 #[test]
 #[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
 fn dflash2_sampled_drafting_matches_plain_sampling() {

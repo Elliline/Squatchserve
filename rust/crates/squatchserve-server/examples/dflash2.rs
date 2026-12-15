@@ -158,7 +158,7 @@ fn profile(engine: &Engine, tokens: usize) {
             1000.0 * st.verify_s / st.steps.max(1) as f64
         );
         // only the blocks this backend checks row-invariantly (the decoder refuses others)
-        for b in [2usize, 3, 4, 6, 8].into_iter().filter(|&b| b <= m.backend.invariant_rows()) {
+        for b in [2usize, 3, 4, 6, 8].into_iter().filter(|&b| b <= m.backend.invariant_rows() && b <= dr.cfg.block_size) {
             let _ = take_profile();
             let (out, st) = greedy_dflash(m, dr, &ids, tokens, b - 1, &stop).unwrap();
             let (p, n) = take_profile();
@@ -297,7 +297,7 @@ fn main() {
             let per = if c.steps > 0 { format!("{:.2}", 1.0 + c.kept as f64 / c.steps as f64) } else { "-".into() };
             let kept = if c.drafted > 0 { format!("{}/{} ({:.0}%)", c.kept, c.drafted, 100.0 * c.kept as f64 / c.drafted as f64) } else { "-".into() };
             let same = if mode == "plain" || plain.is_none() { "-" } else if c.same { "yes" } else { "NO" };
-            let conf = if conf.is_empty() { "-" } else { conf.as_str() };
+            let conf = match conf.as_str() { "" => "-", "-" => "as loaded", c => c };
             println!("| {kind} | {mode} | {conf} | {:.1} | {per} | {kept} | {} | {same} |  ({} tokens)", c.speed, c.temps.join(", "), c.tokens);
         }
     }
