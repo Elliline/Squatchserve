@@ -672,7 +672,17 @@ impl VulkanBackend {
 }
 
 impl Backend for VulkanBackend {
-    /// 1-4 rows give each row exactly what it gets alone. Checked on the
+    /// 1-8 rows give each row exactly what it gets alone (8 since
+    /// 2026-12-15, for DFlash2 blocks of 6 and 8; before that 4).
+    /// 5-8 rows, checked on the Halo on 2026-12-15: the linears use the
+    /// 8-row kernels (`gemv_n8`, `qgemv8_n8`/`qgemv4_n8`), the experts one
+    /// route per row (8 rows x top_k 8 = ROUTE_GEMV_MAX), and
+    /// `small_batches_are_batch_invariant` is bit for bit for 2-8 rows;
+    /// DFlash2 greedy text at blocks 3, 4, 6 and 8 is token-identical to
+    /// plain (dflash2_drafting_matches_plain_greedy). MTP is still checked
+    /// for 1-3 drafts only (its defaults draft 1).
+    ///
+    /// Earlier, 1-4 rows: Checked on the
     /// Halo (merge-dec6, 2026-12-06): greedy text with 1, 2 and 3 MTP
     /// drafts was token-identical to plain decoding with bf16 and q4
     /// weights (server bench `--mtp 1,2,3`; `mtp_drafting_matches_plain_greedy`
@@ -681,10 +691,10 @@ impl Backend for VulkanBackend {
     /// 4-row kernels (`gemv_n4` for bf16, `qgemv8_n4`/`qgemv4_n4` for q8/q4),
     /// fp8 and the experts one route per row (checked bit for bit by
     /// `small_batches_are_batch_invariant`); q8 and fp8 match by reading
-    /// the kernels, not by a run. It relies on top_k * 4 <= ROUTE_GEMV_MAX
+    /// the kernels, not by a run. It relies on top_k * 8 <= ROUTE_GEMV_MAX
     /// and k % 8 == 0 (true for Qwen4-35B-A3B).
     fn invariant_rows(&self) -> usize {
-        4
+        8
     }
 
     fn name(&self) -> &'static str {
