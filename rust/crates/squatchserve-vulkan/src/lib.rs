@@ -129,8 +129,6 @@ fn fp8_rows_per_group(m: usize) -> usize {
     }
 }
 
-/// `n` workgroups as a 2-D grid (Vulkan guarantees 65,535 per dimension);
-/// the kernel numbers them `y * width + x` and skips the extra ones.
 /// Output rows per workgroup for the bf16 matrix-vector kernels (`gemv_n*`).
 /// A row's k range is split over the 8 / R subgroups that share it, 32 lanes
 /// each, 8 values (16 bytes) a lane a step. With one row per workgroup a row
@@ -139,8 +137,12 @@ fn fp8_rows_per_group(m: usize) -> usize {
 /// R = 8 / S, S = the subgroups the row actually fills. Each lane still
 /// reads exactly the same values as with R = 1 (with S * 32 * 8 >= k every
 /// lane does at most one step either way), and the parts are added in the
-/// same order with only the idle parts' +0.0 left out, so every row's
-/// result is bit for bit what R = 1 gives, for any number of input rows.
+/// same order with only the idle parts' +0.0 left out. So every row's
+/// result is what R = 1 gives, bit for bit, except that a result below the
+/// float32 range (|sum| < 2^-126, flushed to zero) may keep a -0.0 that R = 1
+/// turned into +0.0. R depends on k only, never on the number of input
+/// rows, so 1-8 rows still give each row exactly the same bits (what
+/// drafting needs).
 fn gemv_rows_per_group(k: usize) -> usize {
     match k {
         0..=256 => 8,
@@ -150,6 +152,8 @@ fn gemv_rows_per_group(k: usize) -> usize {
     }
 }
 
+/// `n` workgroups as a 2-D grid (Vulkan guarantees 65,535 per dimension);
+/// the kernel numbers them `y * width + x` and skips the extra ones.
 fn grid2(n: usize) -> (u32, u32, u32) {
     if n <= 65535 { (n.max(1) as u32, 1, 1) } else { (65535, n.div_ceil(65535) as u32, 1) }
 }

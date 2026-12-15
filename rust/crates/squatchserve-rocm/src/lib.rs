@@ -265,6 +265,26 @@ const FLASH_MIN_ROWS: usize = 16;
 /// Largest number of routes the FP8 GEMV path handles (more: grouped by expert).
 const ROUTE_GEMV_MAX: usize = 64;
 
+/// Output rows per block for the bf16 matrix-vector kernels (`gemv_n*`).
+/// A row's k range is split over the 8 / R warps that share it, 32 lanes
+/// each, 8 values a lane a step. With one row per block, a row of k <= 1024
+/// leaves most warps idle (k = 256, the hyper-connection mixes' up matrix: 7
+/// of 8; Halo read it at 67 GB/s). So short rows get R = 8 / S, S = the warps
+/// the row actually fills. Each thread still reads exactly the values it
+/// reads with R = 1 (every lane does at most one step either way), and the
+/// warps' parts are added in the same order with only the idle warps' +0.0
+/// left out: every row's result is bit for bit what R = 1 gives (HIP keeps
+/// IEEE denormals here, so no part can be a flushed -0.0). R depends on k
+/// only, so 1-8 rows still give each row the same bits.
+fn gemv_rows_per_block(k: usize) -> usize {
+    match k {
+        0..=256 => 8,
+        257..=512 => 4,
+        513..=1024 => 2,
+        _ => 1,
+    }
+}
+
 /// `n` blocks as a 2-D grid (the kernels number them `y * width + x`).
 fn grid2(n: usize) -> (u32, u32) {
     if n <= 65535 { (n.max(1) as u32, 1) } else { (65535, n.div_ceil(65535) as u32) }
@@ -920,9 +940,11 @@ impl RocmBackend {
                     _ => "gemv_n8",
                 };
                 let (e, fused) = Self::epi_args(epi);
+                let r = gemv_rows_per_block(k);
                 let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(self.ptr(t)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)];
                 args.extend(e);
-                self.launch(name, grid2(m), 256, &args)?;
+                args.push(Arg::I(r as i32));
+                self.launch(name, grid2(m.div_ceil(r)), 256, &args)?;
                 Ok(fused)
             }
             LinearWeight::Bf16(t) => self.gemm(x, n, k, self.ptr(t)?, m, y).map(|_| false),

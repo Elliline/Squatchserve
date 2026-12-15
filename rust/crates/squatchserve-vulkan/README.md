@@ -41,7 +41,9 @@ greedy text as plain decoding. Speeds are in HANDOFF.md.
   mapping. AMD's device-coherent/uncached memory types are skipped.
 - **Decoding (up to 8 rows)**: `gemv_n{1,2,4,8}` for bf16 weights (one
   output row per workgroup of 256, the k range split over all 8 subgroups,
-  16-byte loads; ~230 GB/s on Halo, the memory's limit), `fp8_gemv` for FP8
+  16-byte loads; ~230 GB/s on Halo, the memory's limit; rows of 1,024
+  values or fewer pack 2, 4 or 8 rows per workgroup, ~200 GB/s instead of
+  83 for the 256-wide hyper-connection matrix), `fp8_gemv` for FP8
   experts and linears (R rows per workgroup by size), `qgemv{8,4}_n*` and
   `qgemv4_route` for the opt-in integer weights. FP8 values become their
   exact bf16 (`rb(fp8 x scale)`) inside the kernels.

@@ -454,43 +454,54 @@ __device__ __forceinline__ float rbw(float x) {
     return __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
 }
 
-// y[r, row] = rb(sum_c x[r, c] * w[row, c]) for r < n <= NR. One output row per
-// block of 256 (its k range split over all 8 warps; measured fastest on Halo),
-// 16-byte loads. Rows numbered blockIdx.y * gridDim.x + blockIdx.x. k % 8 == 0.
+// y[r, row] = rb(sum_c x[r, c] * w[row, c]) for r < n <= NR. R output rows per
+// block of 256 (1, 2, 4 or 8; the 8 / R warps of a row split its k range): one
+// row (all 8 warps) measured fastest on Halo for long rows; short rows (k <=
+// 1024, see gemv_rows_per_block in lib.rs) pack more rows, with each thread
+// reading the same values as with R = 1, so results are bit for bit the same.
+// 16-byte loads. Blocks numbered blockIdx.y * gridDim.x + blockIdx.x. k % 8 == 0.
 template <int NR>
-__device__ void gemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const bf16* __restrict__ w, int n, int m, int k, Epi e) {
-    int row = blockIdx.y * gridDim.x + blockIdx.x;
-    if (row >= m) return;
-    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * k);
+__device__ void gemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const bf16* __restrict__ w, int n, int m, int k, Epi e, int R) {
+    int S = 8 / R;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int rl = warp / S, part = warp % S;
+    int row = (blockIdx.y * gridDim.x + blockIdx.x) * R + rl;
     int k8 = k >> 3;
     float acc[NR];
 #pragma unroll
     for (int r = 0; r < NR; r++) acc[r] = 0.0f;
-    for (int c = threadIdx.x; c < k8; c += blockDim.x) {
-        float wf[8];
-        unpack8(wr[c], wf);
+    if (row < m) {
+        const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t)row * k);
+        for (int c = part * 32 + lane; c < k8; c += 32 * S) {
+            float wf[8];
+            unpack8(wr[c], wf);
 #pragma unroll
-        for (int r = 0; r < NR; r++) {
-            if (r < n) {
-                float xf[8];
-                unpack8(reinterpret_cast<const uint4*>(x + (size_t)r * k)[c], xf);
+            for (int r = 0; r < NR; r++) {
+                if (r < n) {
+                    float xf[8];
+                    unpack8(reinterpret_cast<const uint4*>(x + (size_t)r * k)[c], xf);
 #pragma unroll
-                for (int j = 0; j < 8; j++) acc[r] = fmaf(wf[j], xf[j], acc[r]);
+                    for (int j = 0; j < 8; j++) acc[r] = fmaf(wf[j], xf[j], acc[r]);
+                }
             }
         }
     }
-    __shared__ float part[NR][32];
-    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __shared__ float part_s[NR][8];
 #pragma unroll
     for (int r = 0; r < NR; r++) {
         float v = warp_sum(acc[r]);
-        if (lane == 0) part[r][warp] = v;
+        if (lane == 0) part_s[r][warp] = v;
     }
     __syncthreads();
-    if ((int)threadIdx.x < NR && (int)threadIdx.x < n) {
-        float s = 0.0f;
-        for (int i = 0; i < nw; i++) s += part[threadIdx.x][i];
-        y[(size_t)threadIdx.x * m + row] = f2b(epi_chain(s, e));
+    int t = threadIdx.x;
+    if (t < R * n) {
+        int rl2 = t / n, r = t % n;
+        int orow = (blockIdx.y * gridDim.x + blockIdx.x) * R + rl2;
+        if (orow < m) {
+            float s = 0.0f;
+            for (int i = 0; i < S; i++) s += part_s[r][rl2 * S + i];
+            y[(size_t)r * m + orow] = f2b(epi_chain(s, e));
+        }
     }
 }
 
@@ -618,17 +629,17 @@ __device__ void moe_route_impl(const bf16* logits, uint32_t* out, int n, int E, 
 }
 
 extern "C" {
-__global__ void __launch_bounds__(256) gemv_n1(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
-    gemv_impl<1>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+__global__ void __launch_bounds__(256) gemv_n1(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2, int R) {
+    gemv_impl<1>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2}, R);
 }
-__global__ void __launch_bounds__(256) gemv_n2(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
-    gemv_impl<2>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+__global__ void __launch_bounds__(256) gemv_n2(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2, int R) {
+    gemv_impl<2>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2}, R);
 }
-__global__ void __launch_bounds__(256) gemv_n4(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
-    gemv_impl<4>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+__global__ void __launch_bounds__(256) gemv_n4(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2, int R) {
+    gemv_impl<4>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2}, R);
 }
-__global__ void __launch_bounds__(256) gemv_n8(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2) {
-    gemv_impl<8>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2});
+__global__ void __launch_bounds__(256) gemv_n8(bf16* y, const bf16* x, const bf16* w, int n, int m, int k, int nops, int op0, float c0, int op1, float c1, int op2, float c2, int R) {
+    gemv_impl<8>(y, x, w, n, m, k, Epi{nops, op0, c0, op1, c1, op2, c2}, R);
 }
 __global__ void __launch_bounds__(256) fp8_gemv(bf16* out, const bf16* x, const uint32_t* rows, const uint32_t* experts, const uint64_t* w_ptrs,
                                                 const uint64_t* s_ptrs, int m, int k, int b0, int b1, int x_cols, int R) {
