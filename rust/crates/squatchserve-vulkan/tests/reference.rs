@@ -120,7 +120,7 @@ fn mtp_rollback_restores_state() {
 
 /// MTP drafting through the engine (`Generator`) gives exactly the plain
 /// greedy tokens, on a short and a 3,500-token prompt, for every draft
-/// count this backend allows (`Backend::invariant_rows`). Run alone
+/// count 1-3 this backend allows (`spec_check::draft_counts`). Run alone
 /// (--test-threads=1): it loads the model.
 #[test]
 #[ignore = "needs the GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
@@ -258,6 +258,10 @@ fn small_batches_are_batch_invariant() {
         let results = squatchserve_core::conformance::batch_invariance(gpu.clone(), rows).unwrap();
         eprintln!("{rows} rows:\n{}", squatchserve_core::conformance::report(&results));
         assert!(results.iter().all(|r| r.ok), "{rows} rows at once give different bits than one at a time");
+        // the model's 8 experts per token: up to 64 routes (ROUTE_GEMV_MAX)
+        let m = squatchserve_core::conformance::batch_invariance_moe(gpu.clone(), rows, 8).unwrap();
+        eprintln!("{}: {} of {} values differ", m.op, m.off, m.elements);
+        assert!(m.ok, "{}: rows at once give different bits than one at a time", m.op);
     }
     // an FP8 linear runs one "route" per row, all on one weight: 8 rows at
     // once, each row summed exactly as alone

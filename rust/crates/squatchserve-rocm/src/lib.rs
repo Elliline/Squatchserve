@@ -894,7 +894,15 @@ impl Backend for RocmBackend {
     /// `small_batches_are_batch_invariant` is bit for bit for 2-8 rows;
     /// DFlash2 greedy text at blocks 3, 4, 6 and 8 is token-identical to
     /// plain (dflash2_drafting_matches_plain_greedy). MTP is still checked
-    /// for 1-3 drafts only (its defaults draft 1).
+    /// for 1-3 drafts only (its defaults draft 1); asking for 4-7 MTP drafts
+    /// now runs them (before, they were capped at 3).
+    ///
+    /// The 8-row promise assumes top_k <= 8 (8 rows x 8 routes =
+    /// ROUTE_GEMV_MAX; more routes take the grouped prompt path, which is
+    /// not row-invariant) and k % 8 == 0 for bf16 weights (else rocBLAS /
+    /// GEMM). Qwen4-35B-A3B has top_k 8 (checked bit for bit by
+    /// `batch_invariance_moe` in small_batches_are_batch_invariant); a model
+    /// with more experts per token needs this lowered to 64 / top_k.
     ///
     /// Earlier, 1-4 rows: Checked on the
     /// Halo (merge-dec6, 2026-12-06): greedy text with 1, 2 and 3 MTP
@@ -905,8 +913,7 @@ impl Backend for RocmBackend {
     /// 4-row kernels (`gemv_n4` for bf16, `qgemv8_n4`/`qgemv4_n4` for q8/q4),
     /// fp8 and the experts one route per row (checked bit for bit by
     /// `small_batches_are_batch_invariant`); q8 and fp8 match by reading
-    /// the kernels, not by a run. It relies on top_k * 8 <= ROUTE_GEMV_MAX
-    /// and k % 8 == 0 (true for Qwen4-35B-A3B).
+    /// the kernels, not by a run (then: top_k * 4 <= ROUTE_GEMV_MAX).
     fn invariant_rows(&self) -> usize {
         8
     }
