@@ -36,6 +36,11 @@ fn settings(engine: &Engine, sampled: bool) -> Vec<(String, MtpOptions)> {
 /// `seed`; `mtp` None = plain decoding. Also returns (drafts accepted,
 /// drafts proposed).
 pub fn reply(engine: &Engine, prompt: &[u32], n: usize, params: &SamplingParams, seed: u64, mtp: Option<MtpOptions>) -> Result<(Vec<u32>, (usize, usize)), String> {
+    reply_steps(engine, prompt, n, params, seed, mtp).map(|(o, (a, p, _))| (o, (a, p)))
+}
+
+/// `reply`, also counting the drafting steps run.
+pub fn reply_steps(engine: &Engine, prompt: &[u32], n: usize, params: &SamplingParams, seed: u64, mtp: Option<MtpOptions>) -> Result<(Vec<u32>, (usize, usize, usize)), String> {
     let mut s = Sampler::new(SamplingParams { seed: Some(seed), ..params.clone() });
     let mut g = Generator::with_drafting(engine, prompt.len() + n + 8, mtp).map_err(|e| e.to_string())?;
     g.prefill(prompt, None).map_err(|e| e.to_string())?;
@@ -43,7 +48,7 @@ pub fn reply(engine: &Engine, prompt: &[u32], n: usize, params: &SamplingParams,
     while out.len() < n {
         out.push(g.next(&mut s).map_err(|e| e.to_string())?);
     }
-    Ok((out, (g.accepted, g.drafted)))
+    Ok((out, (g.accepted, g.drafted, g.draft_steps)))
 }
 
 /// Greedy decoding with each of `draft_counts` drafts gives exactly the
@@ -88,28 +93,49 @@ pub fn dflash_greedy_matches_plain(engine: &mut Engine, prompts: &[(&str, Vec<u3
     engine.drafter = crate::engine::DrafterKind::DFlash2;
     let greedy = SamplingParams::greedy();
     let mut lines = Vec::new();
-    let mut run = || -> Result<(), String> {
-        for (name, ids) in prompts {
-            let (plain, _) = reply(engine, ids, n, &greedy, 0, None)?;
-            for &b in blocks {
-                let o = MtpOptions { max_drafts: b - 1, adaptive: false, sampled: false };
-                let (out, (acc, prop)) = reply(engine, ids, n, &greedy, 0, Some(o))?;
-                let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
-                let steps = prop / (b - 1);
-                let line = format!("{name}, block {b}: {acc} of {prop} drafts kept in {steps} steps ({:.2} tokens a step); same as plain for {same} of {n} tokens", 1.0 + acc as f64 / steps.max(1) as f64);
-                eprintln!("{line}");
-                lines.push(line);
-                if out != plain {
-                    return Err(format!("{name}, block {b}: differs from plain greedy at token {same}"));
-                }
-                if acc >= prop {
-                    return Err(format!("{name}, block {b}: no draft was ever rejected, so rollback went untested"));
+    // the drafter as loaded (its head and confidence cutoff), then whole
+    // blocks checked with the target's whole head
+    let (cutoff0, head0) = (dr.cutoff, dr.head_vocab());
+    let full = dr.cfg.vocab;
+    let mut run = |engine: &mut Engine| -> Result<(), String> {
+        for (setting, cutoff, head) in [("as loaded", cutoff0, head0), ("whole blocks, whole head", 0.0, full)] {
+            let mut dr = engine.dflash.take().ok_or("no drafter")?;
+            dr.cutoff = cutoff;
+            let set = dr.set_head_vocab(&engine.model, if head == full { 0 } else { head - 384 });
+            engine.dflash = Some(dr);
+            set.map_err(|e| e.to_string())?;
+            for (name, ids) in prompts {
+                let (plain, _) = reply(engine, ids, n, &greedy, 0, None)?;
+                for &b in blocks {
+                    let o = MtpOptions { max_drafts: b - 1, adaptive: false, sampled: false };
+                    let (out, (acc, prop, steps)) = reply_steps(engine, ids, n, &greedy, 0, Some(o))?;
+                    let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+                    let line = format!(
+                        "{setting}: {name}, block {b}: {acc} of {prop} drafts kept in {steps} steps ({:.2} tokens a step); same as plain for {same} of {n} tokens",
+                        1.0 + acc as f64 / steps.max(1) as f64
+                    );
+                    eprintln!("{line}");
+                    lines.push(line);
+                    if out != plain {
+                        return Err(format!("{setting}: {name}, block {b}: differs from plain greedy at token {same}"));
+                    }
+                    if acc >= prop {
+                        return Err(format!("{setting}: {name}, block {b}: no draft was ever rejected, so rollback went untested"));
+                    }
                 }
             }
         }
         Ok(())
     };
-    let r = run();
+    let r = run(engine);
+    // back to the drafter as loaded
+    if let Some(mut dr) = engine.dflash.take() {
+        dr.cutoff = cutoff0;
+        if let Err(e) = dr.set_head_vocab(&engine.model, if head0 == full { 0 } else { head0 - 384 }) {
+            eprintln!("drafter head not restored: {}", e.message);
+        }
+        engine.dflash = Some(dr);
+    }
     engine.drafter = before;
     r.map(|_| lines)
 }

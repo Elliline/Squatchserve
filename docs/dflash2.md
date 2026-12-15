@@ -113,9 +113,11 @@ so those slots come out the same as in a full block.
 
 | Variable | Meaning |
 |---|---|
-| `SQUATCHSERVE_DRAFTER` | `off`, `mtp` (default) or `dflash2` |
-| `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start |
-| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 6, the best average of chat and code on Sparky) |
+| `SQUATCHSERVE_DRAFTER` | `off`, `mtp` or `dflash2`; unset: `dflash2` on CUDA when the drafter's folder is given, else `mtp` |
+| `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start (a drafter that doesn't fit the model is skipped with a warning unless `dflash2` was asked for) |
+| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8, the most a step can check on CUDA) |
+| `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head |
+| `SQUATCHSERVE_DFLASH2_CUTOFF` | greedy steps check drafts only while the drafter's confidence that all of them are right stays at or above this; 0-1, default 0.1; 0 = always the whole block |
 | `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` | block size for sampled requests (default off) |
 | `SQUATCHSERVE_DFLASH2_TAP` | `mix` (default) or `mean` |
 
@@ -215,3 +217,34 @@ Drafted text was the same as plain in every run.
 For 8 users at once, the total was 37.5-37.6 tok/s in every mode. Drafting
 only runs while a request is alone, so a batch decodes plainly whatever the
 setting.
+
+## Speed-up (Sparky, 2026-12-14)
+
+Chat gained less than code because chat drafts are kept less often (about
+2.1-2.4 tokens a step against 3.4-5 for code), while every step still paid
+for checking the whole block (about 3 ms for each row checked) and for a
+drafter pass whose largest part was scoring all 248,320 tokens (4.2 ms of
+about 10 ms).  Two changes, measured one at a time (512 tokens, 3 runs,
+middle result, through the engine):
+
+- A smaller head for the drafter (first 65,536 ids + the last 384): the
+  head part drops from 4.2 to 1.1 ms a pass; slightly fewer drafts kept.
+- A confidence cutoff (0.1): a step stops checking drafts once the
+  drafter's own confidence that all of them are right falls below 10 %.
+  Checks shrink most where they mostly failed, so a big block costs little
+  on chat and still pays on code.
+
+| setting | chat tok/s | code tok/s |
+|---|---|---|
+| plain | 34.1 | 34.0 |
+| MTP 1 | 44.8 | 50.5 |
+| b8, before | 35.9 | 75.1 |
+| b8, small head | 37.0 | 79.4 |
+| b8, cutoff only | 44.9 | 77.4 |
+| b8, small head + cutoff 0.1 (default) | 47.6 | 82.9 |
+
+Neither changes the output: the target still checks every draft it is
+shown, and the cutoff only chooses how many to show.  Sampled drafting is
+unchanged (no cutoff there).  See the report
+dflash2-sparky-tune-2026-12-15.md for the full grid.
+

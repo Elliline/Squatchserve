@@ -102,7 +102,7 @@ fn dflash_block_env(name: &str, default: usize) -> Result<usize> {
 
 /// DFlash2 block size unless set: measured best on Sparky (see
 /// docs/dflash2.md); sampled drafting off until measured to pay.
-pub const DFLASH2_DEFAULT_BLOCK: usize = 6;
+pub const DFLASH2_DEFAULT_BLOCK: usize = 8;
 
 /// What to generate.
 #[derive(Clone, Debug)]
@@ -159,6 +159,8 @@ pub struct GenResult {
     /// MTP: tokens drafted and drafts kept (0, 0 without MTP).
     pub drafted: usize,
     pub accepted: usize,
+    /// Drafting steps run (0 without drafting).
+    pub draft_steps: usize,
 }
 
 impl Engine {
@@ -188,20 +190,33 @@ impl Engine {
         if let Some((n, a)) = spec::sampled_drafts_from_env() {
             (mtp_drafts_sampled, mtp_adaptive_sampled) = (n, a);
         }
-        let drafter = match std::env::var("SQUATCHSERVE_DRAFTER") {
-            Ok(v) => DrafterKind::parse(&v).map_err(Error::invalid)?,
-            Err(_) => DrafterKind::Mtp,
+        // unset: DFlash2 when its folder is given on CUDA (faster than MTP
+        // for chat and code on Sparky, 2026-12-14; other backends keep MTP
+        // until measured there), else MTP
+        let chosen = std::env::var("SQUATCHSERVE_DRAFTER").ok().filter(|v| !v.trim().is_empty());
+        let asked_dflash = chosen.as_deref().is_some_and(|v| DrafterKind::parse(v) == Ok(DrafterKind::DFlash2));
+        let mut drafter = match chosen {
+            Some(v) => DrafterKind::parse(&v).map_err(Error::invalid)?,
+            None if model.backend.name() == "cuda" && std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty()) => DrafterKind::DFlash2,
+            None => DrafterKind::Mtp,
         };
         let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", DFLASH2_DEFAULT_BLOCK)?;
         let dflash_drafts_sampled = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", 0)?;
         let dflash = match std::env::var("SQUATCHSERVE_DFLASH2").ok().filter(|v| !v.trim().is_empty()) {
             // a drafter that doesn't fit this model: run without it (another
             // model family loaded through the API must still load)
-            Some(d) => match crate::dflash::tap_from_env().map_err(Error::invalid).and_then(|tap| DFlash2::load(Path::new(d.trim()), &model, tap)) {
+            // loaded whenever its folder is given (as before), so a drafter
+            // can be switched to later; a mistyped setting is an error; a drafter that doesn't fit the
+            // model is skipped unless it was asked for
+            Some(d) => match DFlash2::load(Path::new(d.trim()), &model, crate::dflash::tap_from_env().map_err(Error::invalid)?) {
                 Ok(dr) => Some(dr),
-                Err(e) if drafter == DrafterKind::DFlash2 => return Err(e),
+                Err(e) if asked_dflash || e.kind == crate::error::ErrorKind::Invalid => return Err(e),
                 Err(e) => {
-                    eprintln!("squatchserve: DFlash2 drafter not loaded ({}): {}", d.trim(), e.message);
+                    if drafter == DrafterKind::DFlash2 {
+                        drafter = DrafterKind::Mtp;
+                    }
+                    let plain = if drafter == DrafterKind::Mtp && model.mtp.is_none() { " (no MTP head: plain decoding)" } else { "" };
+                    eprintln!("squatchserve: DFlash2 drafter not loaded ({}): {}; drafter: {drafter:?}{plain}", d.trim(), e.message);
                     None
                 }
             },
@@ -367,6 +382,7 @@ impl Engine {
             mtp: self.drafts_for(&params),
             drafted: 0,
             accepted: 0,
+            draft_steps: 0,
             sampler: Sampler::new(params),
             reasoning: effort.thinking(),
             ids,
@@ -434,7 +450,7 @@ impl Engine {
             match &mut a.run {
                 Run::Mtp(d) => {
                     a.queue.extend(if d.sampled() { d.step_sampled(&mut a.s.sampler)? } else { d.step()? });
-                    (a.s.drafted, a.s.accepted) = (d.stats().drafted, d.stats().accepted);
+                    (a.s.drafted, a.s.accepted, a.s.draft_steps) = (d.stats().drafted, d.stats().accepted, d.stats().steps);
                 }
                 Run::Plain(_) => return Err(Error::backend("a request has no logits to sample")),
                 Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
@@ -537,6 +553,7 @@ impl Engine {
             decode_seconds: s.t1.elapsed().as_secs_f64(),
             drafted: s.drafted,
             accepted: s.accepted,
+            draft_steps: s.draft_steps,
         }
     }
 }
@@ -548,9 +565,10 @@ struct Session {
     /// Drafting for this request (see `Engine::drafts_for`), used while it
     /// runs alone.
     mtp: Option<MtpOptions>,
-    /// MTP: tokens drafted and drafts kept so far.
+    /// MTP: tokens drafted and drafts kept so far, steps run.
     drafted: usize,
     accepted: usize,
+    draft_steps: usize,
     sampler: Sampler,
     reasoning: bool,
     in_tools: bool,
@@ -611,6 +629,7 @@ pub struct Generator<'a> {
     queue: std::collections::VecDeque<u32>,
     pub drafted: usize,
     pub accepted: usize,
+    pub draft_steps: usize,
 }
 
 impl<'a> Generator<'a> {
@@ -627,7 +646,7 @@ impl<'a> Generator<'a> {
             Some(o) => Run::Mtp(engine.new_drafter(room, &o)?),
             None => Run::Plain(engine.model.new_state(room)?),
         };
-        Ok(Generator { run, engine, logits: None, input: None, queue: std::collections::VecDeque::new(), drafted: 0, accepted: 0 })
+        Ok(Generator { run, engine, logits: None, input: None, queue: std::collections::VecDeque::new(), drafted: 0, accepted: 0, draft_steps: 0 })
     }
 
     /// Is the MTP head drafting?
@@ -674,7 +693,7 @@ impl<'a> Generator<'a> {
                 Run::Mtp(d) => {
                     if self.queue.is_empty() {
                         self.queue.extend(if d.sampled() { d.step_sampled(sampler)? } else { d.step()? });
-                        (self.drafted, self.accepted) = (d.stats().drafted, d.stats().accepted);
+                        (self.drafted, self.accepted, self.draft_steps) = (d.stats().drafted, d.stats().accepted, d.stats().steps);
                     }
                     self.queue.pop_front().ok_or_else(|| Error::backend("a drafting step returned no tokens"))?
                 }

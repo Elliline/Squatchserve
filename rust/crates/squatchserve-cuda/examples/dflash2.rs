@@ -107,9 +107,7 @@ fn cell(engine: &mut Engine, mode: &str, msg: &str, tokens: usize, runs: usize, 
         speeds.push(out.output_ids.len().saturating_sub(1) as f64 / out.decode_seconds);
         c.kept += out.accepted;
         c.drafted += out.drafted;
-        if k > 0 {
-            c.steps += out.drafted / k;
-        }
+        c.steps += out.draft_steps;
         c.tokens = out.output_ids.len();
         match plain {
             None if mode == "plain" => *plain = Some(out.output_ids.clone()),
@@ -142,6 +140,64 @@ fn users(engine: &Arc<Engine>, n: usize, tokens: usize) -> (f64, usize) {
     (total as f64 / secs, total)
 }
 
+/// Where a drafting step's time goes: per block size, the drafter and the
+/// check per step (and the drafter's parts with
+/// SQUATCHSERVE_DFLASH2_PROFILE=1), and what a check of n rows costs.
+fn profile(engine: &Engine, tokens: usize) {
+    use squatchserve_core::dflash::{greedy_dflash, take_profile};
+    use squatchserve_core::model::VerifyCkpt;
+    let dr = engine.dflash.as_ref().unwrap();
+    let m = &engine.model;
+    for (kind, msg) in [("chat", CHAT), ("code", CODE)] {
+        let ids = engine.prompt_ids(&req(msg, tokens)).unwrap().0;
+        let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| engine.tokenizer.special_id(s)).collect();
+        let t = Instant::now();
+        let (plain, _) = squatchserve_core::spec::greedy(m, &ids, tokens, &stop).unwrap();
+        println!("{kind}: plain {} tokens, {:.1} ms a token (incl. prompt)", plain.len(), 1000.0 * t.elapsed().as_secs_f64() / plain.len() as f64);
+        let (_, st) = squatchserve_core::spec::greedy_mtp(m, &ids, tokens, 1, &stop).unwrap();
+        println!(
+            "{kind}: mtp1 {} steps, {:.2} tokens a step, draft {:.1} ms + check {:.1} ms a step",
+            st.steps,
+            1.0 + st.accepted as f64 / st.steps.max(1) as f64,
+            1000.0 * st.draft_s / st.steps.max(1) as f64,
+            1000.0 * st.verify_s / st.steps.max(1) as f64
+        );
+        for b in [2usize, 3, 4, 6, 8] {
+            let _ = take_profile();
+            let (out, st) = greedy_dflash(m, dr, &ids, tokens, b - 1, &stop).unwrap();
+            let (p, n) = take_profile();
+            println!(
+                "{kind}: b{b} {} steps, {:.2} tokens a step, draft {:.1} ms + check {:.1} ms a step; same as plain: {}; parts (ms a pass, {n} passes): context {:.2} layers {:.2} head {:.2} copy {:.2} top-k {:.2}",
+                st.steps,
+                1.0 + st.accepted as f64 / st.steps.max(1) as f64,
+                1000.0 * st.draft_s / st.steps.max(1) as f64,
+                1000.0 * st.verify_s / st.steps.max(1) as f64,
+                out == plain,
+                p[0], p[1], p[2], p[3], p[4]
+            );
+        }
+        // a check of n rows, right after the prompt (then undone)
+        let mut st = m.new_state(ids.len() + 128).unwrap();
+        m.forward(&mut st, &ids, None).unwrap();
+        let mut line = format!("{kind}: check of n rows (ms):");
+        for n in 1..=8usize {
+            let batch = vec![ids[ids.len() - 1]; n];
+            let mut v = Vec::new();
+            for _ in 0..7 {
+                let mut ck = VerifyCkpt::default();
+                let t = Instant::now();
+                m.forward_verify(&mut st, &batch, &mut ck).unwrap();
+                m.backend.synchronize().unwrap();
+                v.push(t.elapsed().as_secs_f64() * 1000.0);
+                // keep one row: the state moves on a token (fine for timing)
+                m.rollback(&mut st, &ck, 1).unwrap();
+            }
+            line += &format!(" {n}:{:.1}", median(v));
+        }
+        println!("{line}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::PathBuf::from(args.get(1).expect("usage: dflash2 <model_dir> <drafter_dir> ..."));
@@ -153,6 +209,8 @@ fn main() {
     let runs: usize = flag("--runs").and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     let cool: u64 = flag("--cool").and_then(|s| s.parse().ok()).unwrap_or(40);
     let taps = list(&flag("--taps").unwrap_or("mix".into()));
+    // drafter settings to compare: "vVOCAB:cCUTOFF" each (v0 = whole head, c0 = no cutoff)
+    let configs = list(&flag("--configs").unwrap_or("v0:c0".into()));
     let n_users: usize = flag("--users").and_then(|s| s.parse().ok()).unwrap_or(0);
     let users_modes = list(&flag("--users-modes").unwrap_or("plain".into()));
     let users_tokens: usize = flag("--users-tokens").and_then(|s| s.parse().ok()).unwrap_or(256);
@@ -174,6 +232,11 @@ fn main() {
         let _ = engine.generate(&req(CODE, 32), &cancel, &mut |_| {}).unwrap();
     }
 
+    if args.iter().any(|a| a == "--profile") {
+        profile(&engine, tokens);
+        return;
+    }
+
     // which target tensor the drafter reads: the one it keeps more drafts with
     if taps.len() > 1 {
         let mut best = (0.0f64, taps[0].clone());
@@ -184,7 +247,7 @@ fn main() {
             for (kind, msg) in [("chat", CHAT), ("code", CODE)] {
                 set_mode(&mut engine, "b8");
                 let out = engine.generate(&req(msg, 256), &cancel, &mut |_| {}).unwrap();
-                let steps = (out.drafted / 7).max(1);
+                let steps = out.draft_steps.max(1);
                 let per = 1.0 + out.accepted as f64 / steps as f64;
                 tot += per;
                 line += &format!(" {kind} {per:.2} tokens a step ({}/{} kept);", out.accepted, out.drafted);
@@ -198,17 +261,33 @@ fn main() {
         engine.dflash = Some(DFlash2::load(&ddir, &engine.model, tap_of(&best.1)).unwrap());
     }
 
-    println!("| kind | mode | tok/s | tokens a step | drafts kept | GPU C before runs | same as plain |");
-    println!("|---|---|---|---|---|---|---|");
+    println!("| kind | mode | setting | tok/s | tokens a step | drafts kept | GPU C before runs | same as plain |");
+    println!("|---|---|---|---|---|---|---|---|");
     for kind in &kinds {
         let msg = if kind == "code" { CODE } else { CHAT };
         let mut plain = None;
-        for mode in &modes {
+        let runs_of: Vec<(String, String)> = modes
+            .iter()
+            .flat_map(|m| if m.starts_with('b') { configs.iter().map(|c| (m.clone(), c.clone())).collect::<Vec<_>>() } else { vec![(m.clone(), "-".into())] })
+            .collect();
+        for (mode, conf) in &runs_of {
+            if conf != "-" {
+                let (v, c) = conf.split_once(':').expect("--configs vN:cX");
+                let dr = engine.dflash.as_mut().unwrap();
+                dr.cutoff = c.trim_start_matches('c').parse().expect("cutoff");
+                let v: usize = v.trim_start_matches('v').parse().expect("vocab");
+                let mut dr = engine.dflash.take().unwrap();
+                dr.set_head_vocab(&engine.model, v).unwrap();
+                if v > 0 && dr.head_vocab() == dr.cfg.vocab {
+                    println!("(v{v}: the head can't be cut here; whole head used)");
+                }
+                engine.dflash = Some(dr);
+            }
             let Some(c) = cell(&mut engine, mode, msg, tokens, runs, cool, &mut plain) else { continue };
             let per = if c.steps > 0 { format!("{:.2}", 1.0 + c.kept as f64 / c.steps as f64) } else { "-".into() };
             let kept = if c.drafted > 0 { format!("{}/{} ({:.0}%)", c.kept, c.drafted, 100.0 * c.kept as f64 / c.drafted as f64) } else { "-".into() };
             let same = if mode == "plain" || plain.is_none() { "-" } else if c.same { "yes" } else { "NO" };
-            println!("| {kind} | {mode} | {:.1} | {per} | {kept} | {} | {same} |  ({} tokens)", c.speed, c.temps.join(", "), c.tokens);
+            println!("| {kind} | {mode} | {conf} | {:.1} | {per} | {kept} | {} | {same} |  ({} tokens)", c.speed, c.temps.join(", "), c.tokens);
         }
     }
 

@@ -55,6 +55,38 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+// ------------------------------------------------------------------ profile
+
+/// SQUATCHSERVE_DFLASH2_PROFILE=1: time the parts of each drafting pass
+/// (synchronized; slows the pass a little). Microseconds summed per part:
+/// context, layers, head (output head + selector projection), copy to the
+/// host, top-k, and passes counted.
+pub static PROFILE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn profiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SQUATCHSERVE_DFLASH2_PROFILE").is_ok_and(|v| v == "1"))
+}
+
+fn prof(be: &dyn Backend, part: usize, t: &mut Instant) {
+    if profiling() {
+        be.synchronize().ok();
+        PROFILE[part].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        *t = Instant::now();
+    }
+}
+
+/// The profile so far, and reset it: (context, layers, head, copy, top-k) ms per pass, passes.
+pub fn take_profile() -> ([f64; 5], u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = PROFILE[5].swap(0, Relaxed);
+    let mut v = [0.0; 5];
+    for (i, x) in v.iter_mut().enumerate() {
+        *x = PROFILE[i].swap(0, Relaxed) as f64 / 1000.0 / n.max(1) as f64;
+    }
+    (v, n)
+}
+
 // ------------------------------------------------------------------ config
 
 /// The drafter's settings (its config.json). Anything this code doesn't
@@ -239,7 +271,61 @@ pub struct DFlash2 {
     pred: TensorView,
     succ: TensorView,
     inv_freq: Vec<f32>,
+    /// A smaller output head for the drafts (the first `n` token ids and
+    /// the last 384, where the special tokens are) and the token id of each
+    /// of its rows; None: the target's whole head.
+    head: Option<(LinearWeight, Vec<u32>)>,
+    /// Greedy steps check drafts only while the drafter's confidence that
+    /// all of them are right stays at or above this (0: always all).
+    pub cutoff: f32,
     _ck: Checkpoint,
+}
+
+/// Default size of the drafter's own output head (SQUATCHSERVE_DFLASH2_VOCAB;
+/// 0 = the target's whole head) and default confidence cutoff
+/// (SQUATCHSERVE_DFLASH2_CUTOFF): measured on Sparky (docs/dflash2.md,
+/// "Speed-up").  The confidence is taken over the head's own tokens.
+pub const DEFAULT_HEAD_VOCAB: usize = 65536;
+pub const DEFAULT_CUTOFF: f32 = 0.1;
+
+fn env_usize(name: &str, default: usize) -> Result<usize> {
+    match std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(default),
+        Some(v) => v.trim().parse().map_err(|_| Error::invalid(format!("{name} must be a whole number, not {v:?}"))),
+    }
+}
+
+/// The first `n` rows of the output head plus its last 384 (the special
+/// tokens), as a head of its own; None if that isn't smaller or the head's
+/// format can't be cut (then the whole head is used).
+fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+    let tail = 384usize;
+    if n.saturating_add(tail) >= vocab || vocab % 128 != 0 {
+        return Ok(None);
+    }
+    let n = n.next_multiple_of(128).min(vocab - tail);
+    if n + tail >= vocab {
+        return Ok(None);
+    }
+    let map: Vec<u32> = (0..n as u32).chain((vocab - tail) as u32..vocab as u32).collect();
+    // rows 0..a, then b rows from row `from`
+    let cut = |t: &Tensor, a: usize, from: usize, b: usize| -> Result<Tensor> {
+        let o = be.zeros(t.dtype, &[a + b, t.cols()])?;
+        be.copy_rows(&o, 0, t, 0, a)?;
+        be.copy_rows(&o, a, t, from, b)?;
+        Ok(o)
+    };
+    let w = match lm {
+        LinearWeight::Bf16(w) if w.rows() == vocab => LinearWeight::Bf16(cut(w, n, vocab - tail, tail)?),
+        LinearWeight::Fp8Block { w, scale, block }
+            if w.rows() == vocab && n % block[0] == 0 && tail % block[0] == 0 && vocab % block[0] == 0 && scale.rows() == vocab / block[0] =>
+        {
+            let b0 = block[0];
+            LinearWeight::Fp8Block { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n / b0, (vocab - tail) / b0, tail / b0)?, block: *block }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((w, map)))
 }
 
 /// SQUATCHSERVE_DFLASH2_TAP: "mix" (default) or "mean" (see `TapKind`).
@@ -254,6 +340,12 @@ pub fn tap_from_env() -> std::result::Result<TapKind, String> {
 impl DFlash2 {
     /// Load the drafter in `dir` for `model` (checks that they fit).
     pub fn load(dir: &Path, model: &Model, tap: TapKind) -> Result<DFlash2> {
+        // settings first, so a mistyped one fails before any weights load
+        let head_n = env_usize("SQUATCHSERVE_DFLASH2_VOCAB", DEFAULT_HEAD_VOCAB)?;
+        let cutoff = match std::env::var("SQUATCHSERVE_DFLASH2_CUTOFF").ok().filter(|v| !v.trim().is_empty()) {
+            None => DEFAULT_CUTOFF,
+            Some(v) => v.trim().parse::<f32>().ok().filter(|c| (0.0..=1.0).contains(c)).ok_or_else(|| Error::invalid(format!("SQUATCHSERVE_DFLASH2_CUTOFF must be 0-1, not {v:?}")))?,
+        };
         let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error::io(format!("can't read {}/config.json: {e}", dir.display())))?;
         let cfg = DFlashConfig::from_json(&text)?;
         let t = &model.cfg;
@@ -314,7 +406,38 @@ impl DFlash2 {
         let succ = get("candidate_selector.successor_codebook", &[cfg.vocab, r])?;
         let theta = cfg.rope_theta as f32;
         let inv_freq = (0..hd / 2).map(|i| 1.0f32 / theta.powf((2 * i) as f32 / hd as f32)).collect();
-        Ok(DFlash2 { cfg, dir: dir.to_path_buf(), tap, layers, fc, hidden_norm, norm, hidden_proj, pred, succ, inv_freq, _ck: ck })
+        let head = match head_n {
+            0 => None,
+            n => match sub_head(be, model.output_head(), cfg.vocab, n) {
+                Ok(Some(h)) => Some(h),
+                Ok(None) => {
+                    if n.saturating_add(384) < cfg.vocab {
+                        eprintln!("squatchserve: the DFlash2 drafter uses the whole output head (this head's format can't be cut)");
+                    }
+                    None
+                }
+                Err(e) => {
+                    eprintln!("squatchserve: the DFlash2 drafter uses the whole output head ({})", e.message);
+                    None
+                }
+            },
+        };
+        Ok(DFlash2 { cfg, dir: dir.to_path_buf(), tap, layers, fc, hidden_norm, norm, hidden_proj, pred, succ, inv_freq, head, cutoff, _ck: ck })
+    }
+
+    /// Use a head of the first `n` token ids (+ the special tokens) for the
+    /// drafts; 0 = the target's whole head.
+    pub fn set_head_vocab(&mut self, model: &Model, n: usize) -> Result<()> {
+        self.head = match n {
+            0 => None,
+            n => sub_head(model.backend.as_ref(), model.output_head(), self.cfg.vocab, n)?,
+        };
+        Ok(())
+    }
+
+    /// Tokens the drafts can come from (the head's rows).
+    pub fn head_vocab(&self) -> usize {
+        self.head.as_ref().map_or(self.cfg.vocab, |h| h.1.len())
     }
 
     /// The taps the target must capture for this drafter.
@@ -385,11 +508,15 @@ impl DraftState {
 /// output head's scores `[m, V]` and the selector's projected hidden
 /// states `[m, R]`.
 pub struct BlockScores {
-    pub u: Vec<f32>,
     pub h: Vec<f32>,
     pub slots: usize,
-    /// each slot's candidates: the selector's top-k by U, best first
+    /// each slot's candidates (token ids): the selector's top-k by U, best
+    /// first, and their U
     pub cands: Vec<Vec<u32>>,
+    pub cand_u: Vec<Vec<f32>>,
+    /// each slot's log-sum-exp of U over the head's tokens (the drafter's
+    /// own confidence in a token is exp(U - lse))
+    pub lse: Vec<f32>,
 }
 
 impl DFlash2 {
@@ -404,6 +531,10 @@ impl DFlash2 {
         }
         let c = &self.cfg;
         let p0 = ds.ctx;
+        if profiling() {
+            be.synchronize().ok();
+        }
+        let mut t = Instant::now();
         ds.ensure(be, p0 + rows)?;
         let cat = be.concat_cols(&taps.iter().collect::<Vec<_>>())?;
         let cat = if cat.rows() == rows {
@@ -423,6 +554,7 @@ impl DFlash2 {
             be.copy_rows(&ds.v[li], p0, &v, 0, rows)?;
         }
         ds.ctx = p0 + rows;
+        prof(be, 0, &mut t);
         Ok(())
     }
 
@@ -442,6 +574,11 @@ impl DFlash2 {
         ids[0] = anchor;
         let positions: Vec<u32> = (p0..p0 + slots).map(|p| p as u32).collect();
         let g = c.groups();
+        if profiling() {
+            be.synchronize().ok();
+            PROFILE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut t = Instant::now();
         let mut h = be.embedding(model.embed_table(), &ids)?;
         for (li, l) in self.layers.iter().enumerate() {
             let x = be.rms_norm(&h, &l.in_norm, c.hidden, c.eps, false)?;
@@ -467,49 +604,72 @@ impl DFlash2 {
             h = be.binary(&h, &m, crate::backend::Binary::Add, crate::backend::Broadcast::Same)?;
         }
         let out = be.rms_norm(&h, &self.norm, c.hidden, c.eps, false)?;
+        prof(be, 1, &mut t);
         let n = slots - 1;
         let drafts = be.empty(out.dtype, &[n, c.hidden])?;
         be.copy_rows(&drafts, 0, &out, 1, n)?;
-        let mut u = be.to_host_f32(&be.linear(&drafts, model.output_head())?)?;
+        let ud = match &self.head {
+            Some((w, _)) => be.linear(&drafts, w)?,
+            None => be.linear(&drafts, model.output_head())?,
+        };
+        let hd = be.linear(&drafts, &self.hidden_proj)?;
+        prof(be, 2, &mut t);
+        let mut u = be.to_host_f32(&ud)?;
         if c.output_multiplier != 1.0 {
             u.iter_mut().for_each(|x| *x *= c.output_multiplier);
         }
-        let h = be.to_host_f32(&be.linear(&drafts, &self.hidden_proj)?)?;
-        if u.len() != n * c.vocab || h.len() != n * c.selector_rank {
+        let h = be.to_host_f32(&hd)?;
+        prof(be, 3, &mut t);
+        let v = self.head.as_ref().map_or(c.vocab, |h| h.1.len());
+        if u.len() != n * v || h.len() != n * c.selector_rank {
             return Err(Error::backend("drafter: unexpected output size"));
         }
-        // each slot's top-k over the vocabulary, one thread per slot
-        let (v, k) = (c.vocab, c.selector_top_k);
+        // each slot's top-k over the head's tokens, one thread per slot
         // (a slot whose thread can't be started is done on this thread)
-        let cands = std::thread::scope(|sc| {
-            let hs: Vec<_> = u.chunks_exact(v).map(|row| (row, std::thread::Builder::new().spawn_scoped(sc, move || top_k(row, k)).ok())).collect();
-            hs.into_iter().map(|(row, h)| h.and_then(|h| h.join().ok()).unwrap_or_else(|| top_k(row, k))).collect::<Vec<_>>()
+        let k = c.selector_top_k;
+        let tops = std::thread::scope(|sc| {
+            let hs: Vec<_> = u.chunks_exact(v).map(|row| (row, std::thread::Builder::new().spawn_scoped(sc, move || top_k_lse(row, k)).ok())).collect();
+            hs.into_iter().map(|(row, h)| h.and_then(|h| h.join().ok()).unwrap_or_else(|| top_k_lse(row, k))).collect::<Vec<_>>()
         });
-        Ok(BlockScores { u, h, slots: n, cands })
+        let (mut cands, mut cand_u, mut lse) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for (j, (idx, l)) in tops.into_iter().enumerate() {
+            let row = &u[j * v..(j + 1) * v];
+            cand_u.push(idx.iter().map(|&i| row[i as usize]).collect());
+            cands.push(match &self.head {
+                Some((_, map)) => idx.iter().map(|&i| map[i as usize]).collect(),
+                None => idx,
+            });
+            lse.push(l);
+        }
+        prof(be, 4, &mut t);
+        Ok(BlockScores { h, slots: n, cands, cand_u, lse })
     }
 
     /// Slot `j`'s candidates (best U first) and their pair scores after
     /// `prev`.
     pub fn slot_scores(&self, s: &BlockScores, j: usize, prev: u32) -> (Vec<u32>, Vec<f32>) {
-        let (v, r) = (self.cfg.vocab, self.cfg.selector_rank);
-        let u = &s.u[j * v..(j + 1) * v];
+        let r = self.cfg.selector_rank;
         let h = &s.h[j * r..(j + 1) * r];
         let cands = s.cands[j].clone();
         let a = self.codebook_row(&self.pred, prev);
-        let scores = cands.iter().map(|&b| pair_score(u[b as usize], a, h, self.codebook_row(&self.succ, b))).collect();
+        let scores = cands.iter().zip(&s.cand_u[j]).map(|(&b, &u)| pair_score(u, a, h, self.codebook_row(&self.succ, b))).collect();
         (cands, scores)
     }
 
     /// The greedy walk: each slot's best pair score after the token before.
-    pub fn greedy_path(&self, s: &BlockScores, anchor: u32) -> Vec<u32> {
+    /// Also each pick's confidence: its probability under the slot's U.
+    pub fn greedy_path(&self, s: &BlockScores, anchor: u32) -> (Vec<u32>, Vec<f32>) {
         let mut prev = anchor;
         let mut out = Vec::with_capacity(s.slots);
+        let mut conf = Vec::with_capacity(s.slots);
         for j in 0..s.slots {
             let (cands, scores) = self.slot_scores(s, j, prev);
-            prev = cands[best(&scores)];
+            let i = best(&scores);
+            prev = cands[i];
             out.push(prev);
+            conf.push((s.cand_u[j][i] - s.lse[j]).exp());
         }
-        out
+        (out, conf)
     }
 }
 
@@ -543,6 +703,30 @@ pub fn top_k(u: &[f32], k: usize) -> Vec<u32> {
         top.truncate(k);
     }
     top.into_iter().map(|e| e.1).collect()
+}
+
+/// `top_k` and the log-sum-exp of `u` (NaN skipped).
+pub fn top_k_lse(u: &[f32], k: usize) -> (Vec<u32>, f32) {
+    let top = top_k(u, k);
+    let m = top.first().map_or(f32::NEG_INFINITY, |&i| u[i as usize]);
+    if !m.is_finite() {
+        return (top, m);
+    }
+    let s: f32 = u.iter().filter(|x| !x.is_nan()).map(|&x| (x - m).exp()).sum();
+    (top, m + s.ln())
+}
+
+/// Drafts to check: keep adding drafts while the drafter's confidence that
+/// all of them are right stays at or above `cutoff` (at least one).
+pub fn drafts_to_check(conf: &[f32], cutoff: f32) -> usize {
+    let mut all = 1.0f32;
+    for (j, &p) in conf.iter().enumerate() {
+        all *= p;
+        if j > 0 && !(all >= cutoff) {
+            return j;
+        }
+    }
+    conf.len()
 }
 
 /// `u + Σ_r a[r]·h[r]·b[r]` (a, b bf16 rows as bytes), in float32.
@@ -696,7 +880,7 @@ impl<'a> DFlashDecoder<'a> {
     fn finish(&mut self, d: &[u32], a: usize, new: u32) -> Result<Vec<u32>> {
         self.model.rollback(&mut self.st, &self.ck, a + 1)?;
         self.keep(a + 1)?;
-        self.stats.record(self.k, a);
+        self.stats.record(d.len(), a);
         let mut out = d[..a].to_vec();
         out.push(new);
         self.m += a + 1;
@@ -736,7 +920,11 @@ impl Drafting for DFlashDecoder<'_> {
         let (model, k) = (self.model, self.k);
         let t = Instant::now();
         let scores = self.dr.draft_block(model, &mut self.ds, self.x, k + 1)?;
-        let d = self.dr.greedy_path(&scores, self.x);
+        let (mut d, conf) = self.dr.greedy_path(&scores, self.x);
+        // check only the drafts the drafter is confident enough in (a choice
+        // from the drafts alone: the output is the same either way)
+        let k = if self.dr.cutoff > 0.0 { drafts_to_check(&conf, self.dr.cutoff) } else { k };
+        d.truncate(k);
         self.stats.draft_s += t.elapsed().as_secs_f64();
         let t = Instant::now();
         let mut batch = vec![self.x];
@@ -914,6 +1102,25 @@ mod tests {
         }
         // the first row never sees anything before the block
         assert_eq!(y[0], x[0]);
+    }
+
+    #[test]
+    fn drafts_are_checked_while_the_drafter_is_confident() {
+        assert_eq!(drafts_to_check(&[0.9, 0.8, 0.5, 0.9], 0.3), 4); // all: 0.9, 0.72, 0.36, 0.324
+        assert_eq!(drafts_to_check(&[0.9, 0.8, 0.5, 0.9], 0.35), 3);
+        assert_eq!(drafts_to_check(&[0.9, 0.8, 0.5, 0.9], 0.4), 2);
+        assert_eq!(drafts_to_check(&[0.01, 0.01], 0.5), 1); // always at least one
+        assert_eq!(drafts_to_check(&[1.0, 1.0, 1.0], 0.5), 3);
+        assert_eq!(drafts_to_check(&[0.5, f32::NAN], 0.1), 1);
+    }
+
+    #[test]
+    fn log_sum_exp_comes_with_the_top_k() {
+        let u = [0.0f32, 1.0, f32::NAN, 2.0];
+        let (top, l) = top_k_lse(&u, 2);
+        assert_eq!(top, vec![3, 1]);
+        let want = (1.0f32 + 1f32.exp() + 2f32.exp()).ln();
+        assert!((l - want).abs() < 1e-5, "{l} vs {want}");
     }
 
     #[test]
