@@ -6,7 +6,8 @@
 //!
 //! Prints GB/s of weight bytes read, and microseconds per call, for bf16
 //! (2 bytes per value), FP8 and int8 (1 byte, the q4 mix's dense layers)
-//! weights, for the shapes decoding uses.
+//! weights, for the shapes decoding uses. `--only <text>` keeps the shapes
+//! whose name contains the text.
 
 use squatchserve_core::backend::{HostData, LinearWeight};
 use std::time::Instant;
@@ -23,12 +24,16 @@ fn main() {
         (512, 2048, "expert gate/up 512x2048"),
         (2048, 512, "expert down 2048x512"),
         (2048, 2048, "2048x2048"),
+        (4, 8192, "hc inject 4x8192"),
+        (256, 8192, "hc mix down 256x8192"),
+        (8192, 256, "hc mix up 8192x256"),
         (4096, 2048, "deltanet z 4096x2048"),
         (2048, 4096, "deltanet out 2048x4096"),
         (8192, 2048, "qkv 8192x2048"),
         (248320, 2048, "lm_head 248320x2048"),
     ];
-    for &(m, k, what) in &shapes {
+    let only = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).cloned();
+    for &(m, k, what) in shapes.iter().filter(|s| only.as_deref().is_none_or(|o| s.2.contains(o))) {
         for kind in ["bf16", "fp8", "int8"] {
             let (fp8, int8) = (kind == "fp8", kind == "int8");
             let bytes_per = if fp8 || int8 { 1 } else { 2 };

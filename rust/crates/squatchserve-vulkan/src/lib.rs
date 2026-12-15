@@ -672,6 +672,17 @@ impl VulkanBackend {
 }
 
 impl Backend for VulkanBackend {
+    /// GPU time inside kernels since the last call (and since the last
+    /// `take_profile`), only while dispatches are timed
+    /// (SQUATCHSERVE_VK_PROFILE=1): for the per-part breakdown. Clears the
+    /// kernel table.
+    fn take_gpu_time(&self) -> Option<f64> {
+        if !self.gpu.profiling() {
+            return None;
+        }
+        Some(self.gpu.take_profile().iter().map(|p| p.2).sum::<f64>() / 1e3)
+    }
+
     /// 1-4 rows give each row exactly what it gets alone. Checked on the
     /// Halo (merge-dec6, 2026-12-06): greedy text with 1, 2 and 3 MTP
     /// drafts was token-identical to plain decoding with bf16 and q4

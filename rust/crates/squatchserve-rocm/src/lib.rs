@@ -194,7 +194,25 @@ pub struct RocmBackend {
     device_name: String,
     /// Per-kernel times (SQUATCHSERVE_ROCM_PROFILE=1), see `take_profile`.
     profile: Option<Mutex<HashMap<&'static str, (u64, f64)>>>,
+    /// GPU-side kernel times from HIP events (SQUATCHSERVE_ROCM_PROFILE=gpu),
+    /// see `take_profile`. For speed work only.
+    events: Option<Mutex<EventProf>>,
 }
+
+/// Start and stop events stamped by every launch (hipExtModuleLaunchKernel), read
+/// back in `take_profile`: nothing waits between launches, so the times are
+/// the kernels' own and the gaps between them.
+#[derive(Default)]
+struct EventProf {
+    /// Created events, reused across `take_profile` calls (two per launch).
+    pool: Vec<hipEvent_t>,
+    /// Kernels launched since the last `take_profile`, in order.
+    names: Vec<&'static str>,
+}
+
+// SAFETY: HIP events are process-wide handles, usable from any thread; the
+// pool is only touched under its Mutex.
+unsafe impl Send for EventProf {}
 
 #[derive(Clone, Copy)]
 enum Arg {
@@ -307,7 +325,7 @@ impl RocmBackend {
             let mut ring: *mut c_void = std::ptr::null_mut();
             check(hipHostMalloc(&mut ring, STAGING_BYTES, 0), "pinned staging memory")?;
             let staging = Mutex::new(Staging { base: ring as usize, cap: STAGING_BYTES, off: 0 });
-            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())) })
+            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())), events: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "gpu").then(|| Mutex::new(EventProf::default())) })
         }
     }
 
@@ -421,6 +439,26 @@ impl RocmBackend {
             unsafe { hipDeviceSynchronize() };
             std::time::Instant::now()
         });
+        if let Some(m) = &self.events {
+            let mut ep = m.lock().unwrap_or_else(|e| e.into_inner());
+            let i = 2 * ep.names.len();
+            while ep.pool.len() < i + 2 {
+                let mut e = std::ptr::null_mut();
+                // SAFETY: creates an event into a local out-pointer.
+                check(unsafe { hipEventCreate(&mut e) }, "profile event")?;
+                ep.pool.push(e);
+            }
+            let (gx, gy, b) = (grid.0.max(1), grid.1.max(1), block.max(1));
+            // SAFETY: as for hipModuleLaunchKernel below (same function and
+            // arguments; the work size is in threads); the two events are
+            // live pool events, stamped by the dispatch itself.
+            check(
+                unsafe { hipExtModuleLaunchKernel(f, gx * b, gy, 1, b, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut(), ep.pool[i], ep.pool[i + 1], 0) },
+                name,
+            )?;
+            ep.names.push(name);
+            return Ok(());
+        }
         check(
             unsafe { hipModuleLaunchKernel(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
             name,
@@ -439,7 +477,42 @@ impl RocmBackend {
     /// GPU time per kernel since the last call (needs
     /// `SQUATCHSERVE_ROCM_PROFILE=1`, which waits after every launch):
     /// (kernel, launches, seconds), largest first.
+    ///
+    /// With `SQUATCHSERVE_ROCM_PROFILE=gpu` the times come from HIP events
+    /// instead (nothing waits between launches), and one extra line is
+    /// added: `(gap between kernels)`, the GPU-side time from one kernel's
+    /// end to the next one's start. That includes any copy, fill or rocBLAS
+    /// call queued in between (those are not launches, so not timed apart).
     pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
+        if let Some(m) = &self.events {
+            let mut ep = m.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tab: HashMap<&'static str, (u64, f64)> = HashMap::new();
+            let n = ep.names.len();
+            if n > 0 {
+                // SAFETY: the last recorded event; waits for every launch before it.
+                unsafe { hipEventSynchronize(ep.pool[2 * n - 1]) };
+            }
+            let ms = |a: hipEvent_t, b: hipEvent_t| {
+                let mut t = 0f32;
+                // SAFETY: two recorded, completed events from the pool.
+                unsafe { hipEventElapsedTime(&mut t, a, b) };
+                t as f64 / 1e3
+            };
+            for i in 0..n {
+                let e = tab.entry(ep.names[i]).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += ms(ep.pool[2 * i], ep.pool[2 * i + 1]);
+                if i > 0 {
+                    let g = tab.entry("(gap between kernels)").or_insert((0, 0.0));
+                    g.0 += 1;
+                    g.1 += ms(ep.pool[2 * i - 1], ep.pool[2 * i]);
+                }
+            }
+            ep.names.clear();
+            let mut v: Vec<_> = tab.into_iter().map(|(k, (c, s))| (k, c, s)).collect();
+            v.sort_by(|a, b| b.2.total_cmp(&a.2));
+            return v;
+        }
         let Some(p) = &self.profile else { return Vec::new() };
         let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<_> = p.drain().map(|(k, (n, s))| (k, n, s)).collect();
@@ -873,6 +946,13 @@ impl Drop for RocmBackend {
         unsafe {
             hipSetDevice(self.h.ordinal);
             hipDeviceSynchronize();
+            if let Some(m) = &self.events {
+                if let Ok(ep) = m.lock() {
+                    for &e in &ep.pool {
+                        hipEventDestroy(e);
+                    }
+                }
+            }
             rocblas_destroy_handle(self.h.blas);
             if let Ok(st) = self.staging.lock() {
                 hipHostFree(st.base as *mut c_void);
@@ -886,6 +966,14 @@ fn shape2(t: &Tensor) -> (usize, usize) {
 }
 
 impl Backend for RocmBackend {
+    /// GPU time inside kernels since the last call (and since the last
+    /// `take_profile`), only with SQUATCHSERVE_ROCM_PROFILE=gpu: for the
+    /// per-part breakdown. Clears the kernel table.
+    fn take_gpu_time(&self) -> Option<f64> {
+        self.events.as_ref()?;
+        Some(self.take_profile().iter().filter(|e| !e.0.starts_with('(')).map(|e| e.2).sum())
+    }
+
     /// 1-4 rows give each row exactly what it gets alone. Checked on the
     /// Halo (merge-dec6, 2026-12-06): greedy text with 1, 2 and 3 MTP
     /// drafts was token-identical to plain decoding with bf16 and q4

@@ -17,6 +17,7 @@ pub type hipModule_t = *mut c_void;
 pub type hipFunction_t = *mut c_void;
 pub type hipStream_t = *mut c_void;
 pub type hipDeviceptr_t = u64;
+pub type hipEvent_t = *mut c_void;
 
 pub const HIP_SUCCESS: hipError_t = 0;
 /// Returned by the wrappers when the library isn't loaded.
@@ -92,6 +93,15 @@ api! {
         f: hipFunction_t, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
         shared: c_uint, stream: hipStream_t, params: *mut *mut c_void, extra: *mut *mut c_void
     ) -> hipError_t;
+    hip: hipEventCreate(event: *mut hipEvent_t) -> hipError_t;
+    hip: hipExtModuleLaunchKernel(
+        f: hipFunction_t, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
+        shared: usize, stream: hipStream_t, params: *mut *mut c_void, extra: *mut *mut c_void,
+        start: hipEvent_t, stop: hipEvent_t, flags: c_uint
+    ) -> hipError_t;
+    hip: hipEventSynchronize(event: hipEvent_t) -> hipError_t;
+    hip: hipEventElapsedTime(ms: *mut f32, start: hipEvent_t, stop: hipEvent_t) -> hipError_t;
+    hip: hipEventDestroy(event: hipEvent_t) -> hipError_t;
     blas: rocblas_create_handle(handle: *mut rocblas_handle) -> rocblas_status;
     blas: rocblas_destroy_handle(handle: rocblas_handle) -> rocblas_status;
     blas: rocblas_gemm_ex(
