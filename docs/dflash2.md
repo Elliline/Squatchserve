@@ -116,7 +116,7 @@ so those slots come out the same as in a full block.
 | `SQUATCHSERVE_DRAFTER` | `off`, `mtp` or `dflash2`; unset: `dflash2` on CUDA when the drafter's folder is given, else `mtp` |
 | `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start (a drafter that doesn't fit the model is skipped with a warning unless `dflash2` was asked for) |
 | `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8, the most a step can check on CUDA) |
-| `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head |
+| `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head. Cut from BF16, FP8 and (since 2026-12-15) MLX affine heads |
 | `SQUATCHSERVE_DFLASH2_CUTOFF` | greedy steps check drafts only while the drafter's confidence that all of them are right stays at or above this; 0-1, default 0.1; 0 = always the whole block |
 | `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` | block size for sampled requests (default off) |
 | `SQUATCHSERVE_DFLASH2_TAP` | `mix` (default) or `mean` |

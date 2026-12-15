@@ -323,6 +323,21 @@ fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usize) -> Resu
             let b0 = block[0];
             LinearWeight::Fp8Block { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n / b0, (vocab - tail) / b0, tail / b0)?, block: *block }
         }
+        // MLX affine (the Studio's 4-bit files): one packed row, one row of
+        // scales and one of biases per output, so rows cut as they are
+        LinearWeight::Affine { w, scales, biases, bits, group, out, inp }
+            if *out == vocab && w.rows() == vocab && scales.rows() == vocab && biases.rows() == vocab =>
+        {
+            LinearWeight::Affine {
+                w: cut(w, n, vocab - tail, tail)?,
+                scales: cut(scales, n, vocab - tail, tail)?,
+                biases: cut(biases, n, vocab - tail, tail)?,
+                bits: *bits,
+                group: *group,
+                out: n + tail,
+                inp: *inp,
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some((w, map)))
