@@ -358,6 +358,15 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Speed hint, no effect on any result: from `independent_linears(true)`
+    /// to `(false)` the caller issues only `linear` / `linear_unary` calls
+    /// that all read the same input, which none of them writes. A backend
+    /// may let them run without ordering among themselves (Vulkan skips the
+    /// barrier between such matrix-vector dispatches). Default: ignored.
+    fn independent_linears(&self, on: bool) {
+        let _ = on;
+    }
+
     /// Device busy time since the last call, in seconds, if the backend
     /// measures it (for the per-part breakdown). Default: not measured.
     fn take_gpu_time(&self) -> Option<f64> {

@@ -39,6 +39,19 @@ pub struct VulkanBackend {
     /// address can't be mistaken for a new one): the row exponents for the
     /// matrix-unit kernel, or None when the weight's rows don't fit f16.
     wexp: Mutex<HashMap<usize, (Weak<dyn std::any::Any + Send + Sync>, Option<WeightExp>)>>,
+    /// An open `independent_linears` run, see `gemv_skip`.
+    indep: Mutex<Option<Indep>>,
+}
+
+/// A run of matrix-vector products on one input (`independent_linears`).
+struct Indep {
+    /// The thread that opened it (others' work is always ordered).
+    thread: std::thread::ThreadId,
+    /// `Gpu::pool_gives` when it opened.
+    gives: u64,
+    /// The last matrix-vector dispatch recorded in the run: its input
+    /// (address, rows) and `Gpu::recordings` just after it.
+    last: Option<((u64, usize), u64)>,
 }
 
 /// How a bf16 weight is held exactly in f16 for the matrix units.
@@ -173,7 +186,7 @@ fn bytes_f32(v: &[f32]) -> Vec<u8> {
 impl VulkanBackend {
     /// Open the first Vulkan 1.3 GPU (or `SQUATCHSERVE_VULKAN_DEVICE=<index>`).
     pub fn new() -> Result<VulkanBackend> {
-        Ok(VulkanBackend { gpu: Gpu::new(SHADERS)?, wexp: Mutex::new(HashMap::new()) })
+        Ok(VulkanBackend { gpu: Gpu::new(SHADERS)?, wexp: Mutex::new(HashMap::new()), indep: Mutex::new(None) })
     }
 
     /// The device and memory in use, for logs.
@@ -219,6 +232,48 @@ impl VulkanBackend {
 
     fn launch(&self, name: &str, groups: (u32, u32, u32), args: &[Arg]) -> Result<()> {
         self.gpu.dispatch(name, groups, args)
+    }
+
+    /// Whether a matrix-vector dispatch reading `x` (`n` rows) and weights,
+    /// and writing only its own output, may go without the barrier before
+    /// it. Only when all of these hold:
+    /// - an `independent_linears` run is open, on this thread;
+    /// - the last thing recorded (nothing else since: `Gpu::recordings`
+    ///   unchanged) was a matrix-vector dispatch of this run reading the
+    ///   same `x` with the same rows;
+    /// - no pooled buffer has been handed back since the run opened.
+    ///
+    /// Then that earlier dispatch's barrier (or its own predecessor's, back
+    /// to the run's first, which always keeps its barrier) already orders
+    /// everything this one reads: `x`, written before that barrier, and the
+    /// weights, never written. Its output is fresh memory or a pooled buffer
+    /// handed back before the run opened, whose last users that barrier also
+    /// orders; the dispatches it may overlap only read `x` and weights and
+    /// write their own outputs. `gemv_recorded` notes a dispatch once it is
+    /// recorded.
+    fn gemv_skip(&self, x: u64, n: usize) -> bool {
+        let Ok(g) = self.indep.lock() else { return false };
+        let Some(r) = g.as_ref() else { return false };
+        r.thread == std::thread::current().id()
+            && self.gpu.pool_gives() == r.gives
+            && r.last == Some(((x, n), self.gpu.recordings()))
+    }
+
+    /// After a matrix-vector dispatch reading `x` was recorded (Ok).
+    fn gemv_recorded(&self, x: u64, n: usize) {
+        let Ok(mut g) = self.indep.lock() else { return };
+        if let Some(r) = g.as_mut().filter(|r| r.thread == std::thread::current().id()) {
+            r.last = Some(((x, n), self.gpu.recordings()));
+        }
+    }
+
+    /// A matrix-vector dispatch reading `x` (`n` rows), with the barrier
+    /// skipped when `gemv_skip` allows.
+    fn dispatch_gemv(&self, name: &str, groups: (u32, u32, u32), args: &[Arg], x: u64, n: usize) -> Result<()> {
+        let skip = self.gemv_skip(x, n);
+        self.gpu.dispatch_ordered(name, groups, args, !skip)?;
+        self.gemv_recorded(x, n);
+        Ok(())
     }
 
     /// The push constants of an elementwise chain fused into a
@@ -267,7 +322,7 @@ impl VulkanBackend {
             let (e, fused) = Self::epi_or_none(epi);
             let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(r as u32)];
             args.extend(e);
-            self.launch(name, grid2(m.div_ceil(r)), &args)?;
+            self.dispatch_gemv(name, grid2(m.div_ceil(r)), &args, x, n)?;
             return Ok(fused);
         }
         self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false, (0, 0))?;
@@ -277,29 +332,31 @@ impl VulkanBackend {
     /// FP8 matrix-vector products, one per route: `out[r] = W_{experts[r]} · x[rows[r]]`.
     /// `rows`/`experts` are staged u32 arrays; `wtab`/`stab` per-expert pointer tables.
     #[allow(clippy::too_many_arguments)]
-    fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2]) -> Result<()> {
+    fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2], ordered: bool) -> Result<()> {
         if routes == 0 {
             return Ok(());
         }
         if k.is_multiple_of(16) && block[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
             let r = fp8_rows_per_group(m);
-            return self.launch(
+            return self.gpu.dispatch_ordered(
                 "fp8_gemv",
                 (m.div_ceil(r) as u32, routes as u32, 1),
                 &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+                ordered,
             );
         }
-        self.launch(
+        self.gpu.dispatch_ordered(
             "fp8_route_gemv",
             (m.div_ceil(8) as u32, routes as u32, 1),
             &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32)],
+            ordered,
         )
     }
 
     /// One matrix-vector product per route with packed experts (FP8 or int4):
     /// `which` 0 gate, 1 up, 2 down.
     #[allow(clippy::too_many_arguments)]
-    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize) -> Result<()> {
+    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, ordered: bool) -> Result<()> {
         if routes == 0 {
             return Ok(());
         }
@@ -310,7 +367,7 @@ impl VulkanBackend {
         };
         let q = pe.quant_of(which);
         if q.0 == 0 {
-            return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block);
+            return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block, ordered);
         }
         if q.0 != 4 || q.1 != 32 {
             return Err(Error::backend(format!("expert_gemv: no kernel for {}-bit experts with groups of {}", q.0, q.1)));
@@ -319,10 +376,11 @@ impl VulkanBackend {
             return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
         }
         let r = quant_rows_per_group(k / 32);
-        self.launch(
+        self.gpu.dispatch_ordered(
             "qgemv4_route",
             (m.div_ceil(r) as u32, routes as u32, 1),
             &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::P(st.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(q.1 as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+            ordered,
         )
     }
 
@@ -662,7 +720,7 @@ impl VulkanBackend {
                     let rows: Vec<u32> = (0..n as u32).collect();
                     let rowb = self.stage(&bytes_u32(&rows))?;
                     let expb = self.stage(&bytes_u32(&vec![0u32; n]))?;
-                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block).map(|_| false);
+                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block, true).map(|_| false);
                 }
                 self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true, (0, 0)).map(|_| false)
             }
@@ -686,7 +744,7 @@ impl VulkanBackend {
                     let (e, fused) = Self::epi_or_none(epi);
                     let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(*group as u32), Arg::U(r as u32)];
                     args.extend(e);
-                    self.launch(name, grid2(m.div_ceil(r)), &args)?;
+                    self.dispatch_gemv(name, grid2(m.div_ceil(r)), &args, x, n)?;
                     return Ok(fused);
                 }
                 self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group)).map(|_| false)
@@ -696,6 +754,13 @@ impl VulkanBackend {
 }
 
 impl Backend for VulkanBackend {
+    /// Opens or closes a run of matrix-vector products whose barriers may
+    /// be skipped (see `gemv_skip`). Closing always forgets the run.
+    fn independent_linears(&self, on: bool) {
+        let mut g = self.indep.lock().unwrap_or_else(|e| e.into_inner());
+        *g = on.then(|| Indep { thread: std::thread::current().id(), gives: self.gpu.pool_gives(), last: None });
+    }
+
     /// GPU time inside kernels since the last call (and since the last
     /// `take_profile`), only while dispatches are timed
     /// (SQUATCHSERVE_VK_PROFILE=1): for the per-part breakdown. Clears the
@@ -1295,10 +1360,10 @@ impl Backend for VulkanBackend {
             let expb = self.stage(&bytes_u32(&exps))?;
             let ident: Vec<u32> = (0..r as u32).collect();
             let identb = self.stage(&bytes_u32(&ident))?;
-            self.expert_gemv(pe, 0, g.addr(), self.ptr(x)?, d, rowb, expb, r)?;
-            self.expert_gemv(pe, 1, u.addr(), self.ptr(x)?, d, rowb, expb, r)?;
+            self.expert_gemv(pe, 0, g.addr(), self.ptr(x)?, d, rowb, expb, r, true)?;
+            self.expert_gemv(pe, 1, u.addr(), self.ptr(x)?, d, rowb, expb, r, true)?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-            self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, expb, r)?;
+            self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, expb, r, true)?;
         } else {
             // Prompt reading, grouped: sort the routes by expert; one tiled
             // GEMM dispatch per projection covers every used expert.
@@ -1392,10 +1457,14 @@ impl Backend for VulkanBackend {
         let ident: Vec<u32> = (0..r as u32).collect();
         let identb = self.stage(&bytes_u32(&ident))?;
         let xp = self.ptr(x)?;
-        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r)?;
-        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r)?;
+        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r, true)?;
+        // up reads what gate reads (x, the route table: written before
+        // gate's barrier; the weights) and writes u, allocated before gate
+        // and touched by nothing recorded since that barrier: it may run
+        // alongside gate (one barrier fewer a layer)
+        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, true)?;
         self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r)?;
+        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r, true)?;
         let out = self.act(&[n, d])?;
         self.launch(
             "moe_combine_fixed",

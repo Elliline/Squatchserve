@@ -127,6 +127,9 @@ impl Backend for ProfiledBackend {
     fn take_gpu_time(&self) -> Option<f64> {
         self.inner.take_gpu_time()
     }
+    fn independent_linears(&self, on: bool) {
+        self.inner.independent_linears(on)
+    }
     fn rms_norm(&self, x: &Tensor, w: &Tensor, group: usize, eps: f32, unit_offset: bool) -> Result<Tensor> {
         self.timed(|| format!("rms_norm {}", rows(x)), || self.inner.rms_norm(x, w, group, eps, unit_offset))
     }
