@@ -56,7 +56,8 @@ pub struct Engine {
     /// ones); default per backend, SQUATCHSERVE_MTP_SAMPLED=aN overrides.
     pub mtp_adaptive_sampled: bool,
     /// Which drafter a request running alone uses (SQUATCHSERVE_DRAFTER:
-    /// off, mtp (the default) or dflash2).
+    /// off, mtp, dflash2 or auto; unset: see `Engine::load`, MTP unless the
+    /// DFlash2 folder is given).
     pub drafter: DrafterKind,
     /// The DFlash2 block drafter, when loaded (SQUATCHSERVE_DFLASH2 = its
     /// folder), and its drafts per step for greedy and sampled requests
@@ -74,6 +75,11 @@ pub enum DrafterKind {
     Off,
     Mtp,
     DFlash2,
+    /// Chosen per request from its last user message: DFlash2 when it
+    /// looks like a code request (`looks_like_code`), else MTP. Either way
+    /// the output is exactly what plain decoding gives; only speed
+    /// differs. Outside a request (`Generator`, tests) it means MTP.
+    Auto,
 }
 
 impl DrafterKind {
@@ -82,7 +88,8 @@ impl DrafterKind {
             "off" | "0" | "none" => Ok(DrafterKind::Off),
             "mtp" | "" => Ok(DrafterKind::Mtp),
             "dflash2" | "dflash" => Ok(DrafterKind::DFlash2),
-            o => Err(format!("drafter must be off, mtp or dflash2, not {o:?}")),
+            "auto" => Ok(DrafterKind::Auto),
+            o => Err(format!("drafter must be off, mtp, dflash2 or auto, not {o:?}")),
         }
     }
 }
@@ -113,6 +120,52 @@ pub fn dflash2_default_block(backend: &str) -> usize {
         "metal" => 4,
         _ => DFLASH2_DEFAULT_BLOCK,
     }
+}
+
+/// Whether a request looks like a code request, from the text of its last
+/// user message: a code fence, or a word or phrase that asks for or shows
+/// code. Only speed depends on it (see `DrafterKind::Auto`): a wrong guess
+/// gives the same output, at MTP's speed for code or about MTP's for chat.
+pub fn looks_like_code(req: &GenRequest) -> bool {
+    let Some(last) = req.messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("user")) else { return false };
+    let mut text = String::new();
+    match last.get("content") {
+        Some(c) if c.as_str().is_some() => text.push_str(c.as_str().unwrap_or("")),
+        Some(c) => {
+            for part in c.as_array().into_iter().flatten() {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                    text.push('\n');
+                }
+            }
+        }
+        None => {}
+    }
+    let t = text.to_ascii_lowercase();
+    if t.contains("```") {
+        return true;
+    }
+    // phrases matched anywhere; words matched whole (letters around them
+    // don't count as part of them)
+    const PHRASES: [&str; 14] = [
+        "def ", "fn ", "#include", "import ", "function(", "console.log", "println!", "select *", "unit test", "stack trace", "traceback", "segfault", "c++", "c#",
+    ];
+    // and words starting with these (programming, codebases, refactoring);
+    // plurals match WORDS through one trailing 's', versions ("python3")
+    // through trailing digits
+    const STEMS: [&str; 6] = ["programmer", "programming", "programmab", "codebase", "refactor", "debugg"];
+    const WORDS: [&str; 36] = [
+        "code", "coding", "python", "javascript", "typescript", "rust", "golang", "java", "kotlin", "swift", "sql", "regex", "bash", "shell", "script",
+        "html", "css", "json", "yaml", "function", "functions", "method", "class", "compile", "compiler", "compiling", "debug", "bug", "implement", "implementing", "classes",
+        "algorithm", "program", "api", "cli", "repo",
+    ];
+    if PHRASES.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    t.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        let base = w.trim_end_matches(|c: char| c.is_ascii_digit());
+        WORDS.contains(&base) || WORDS.contains(&base.strip_suffix('s').unwrap_or(base)) || STEMS.iter().any(|s| w.starts_with(s))
+    })
 }
 
 /// What to generate.
@@ -201,21 +254,25 @@ impl Engine {
         if let Some((n, a)) = spec::sampled_drafts_from_env() {
             (mtp_drafts_sampled, mtp_adaptive_sampled) = (n, a);
         }
-        // unset: DFlash2 when its folder is given on CUDA (faster than MTP
-        // for chat and code on Sparky, 2026-12-14; other backends keep MTP
-        // until measured there), else MTP
+        // unset, with the drafter's folder given: DFlash2 on CUDA (faster
+        // than MTP for chat and code on Sparky, 2026-12-14); auto on Metal
+        // (on the Mac Studio, 2026-12-15, DFlash2 was much faster for code
+        // but only even with MTP on long chat replies); ROCm and Vulkan keep
+        // MTP until measured there. No folder: MTP
         let chosen = std::env::var("SQUATCHSERVE_DRAFTER").ok().filter(|v| !v.trim().is_empty());
         let asked_dflash = chosen.as_deref().is_some_and(|v| DrafterKind::parse(v) == Ok(DrafterKind::DFlash2));
         let mut drafter = match chosen {
             Some(v) => DrafterKind::parse(&v).map_err(Error::invalid)?,
-            None if model.backend.name() == "cuda" && std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty()) => DrafterKind::DFlash2,
+            None if std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty()) => match model.backend.name() {
+                "cuda" => DrafterKind::DFlash2,
+                "metal" => DrafterKind::Auto,
+                _ => DrafterKind::Mtp,
+            },
             None => DrafterKind::Mtp,
         };
         let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", dflash2_default_block(model.backend.name()))?;
         let dflash_drafts_sampled = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", 0)?;
         let dflash = match std::env::var("SQUATCHSERVE_DFLASH2").ok().filter(|v| !v.trim().is_empty()) {
-            // a drafter that doesn't fit this model: run without it (another
-            // model family loaded through the API must still load)
             // loaded whenever its folder is given (as before), so a drafter
             // can be switched to later; a mistyped setting is an error; a drafter that doesn't fit the
             // model is skipped unless it was asked for
@@ -223,7 +280,7 @@ impl Engine {
                 Ok(dr) => Some(dr),
                 Err(e) if asked_dflash || e.kind == crate::error::ErrorKind::Invalid => return Err(e),
                 Err(e) => {
-                    if drafter == DrafterKind::DFlash2 {
+                    if matches!(drafter, DrafterKind::DFlash2 | DrafterKind::Auto) {
                         drafter = DrafterKind::Mtp;
                     }
                     let plain = if drafter == DrafterKind::Mtp && model.mtp.is_none() { " (no MTP head: plain decoding)" } else { "" };
@@ -232,6 +289,12 @@ impl Engine {
                 }
             },
             None if drafter == DrafterKind::DFlash2 => return Err(Error::invalid("SQUATCHSERVE_DRAFTER=dflash2 needs SQUATCHSERVE_DFLASH2 (the drafter's folder)")),
+            // auto without the drafter: always MTP
+            None if drafter == DrafterKind::Auto => {
+                eprintln!("squatchserve: SQUATCHSERVE_DRAFTER=auto without SQUATCHSERVE_DFLASH2: MTP for every request");
+                drafter = DrafterKind::Mtp;
+                None
+            }
             None => None,
         };
         Ok(Engine {
@@ -260,12 +323,41 @@ impl Engine {
     /// would: greedy output stays identical, sampled output keeps exactly
     /// the plain sampling distribution.
     pub fn drafts_for(&self, p: &SamplingParams) -> Option<MtpOptions> {
+        self.drafts_for_kind(self.drafter_outside_requests(), p)
+    }
+
+    /// The engine's drafter outside a request (`auto` means MTP there).
+    fn drafter_outside_requests(&self) -> DrafterKind {
+        match self.drafter {
+            DrafterKind::Auto => DrafterKind::Mtp,
+            k => k,
+        }
+    }
+
+    /// The drafter a request with sampling `p` uses: the engine's, or for
+    /// `auto` DFlash2 first when the request looks like code, else MTP
+    /// first, taking the other when the first wouldn't draft this request
+    /// (e.g. DFlash2 for sampled requests, MTP with no head) and it would.
+    pub fn drafter_for(&self, req: &GenRequest, p: &SamplingParams) -> DrafterKind {
+        if self.drafter != DrafterKind::Auto {
+            return self.drafter;
+        }
+        let (first, second) = if looks_like_code(req) { (DrafterKind::DFlash2, DrafterKind::Mtp) } else { (DrafterKind::Mtp, DrafterKind::DFlash2) };
+        if self.drafts_for_kind(first, p).is_none() && self.drafts_for_kind(second, p).is_some() {
+            second
+        } else {
+            first
+        }
+    }
+
+    /// `drafts_for` with the drafter `kind` (not `Auto`).
+    fn drafts_for_kind(&self, kind: DrafterKind, p: &SamplingParams) -> Option<MtpOptions> {
         if self.model.dumping() {
             return None;
         }
         let cap = self.model.backend.invariant_rows().saturating_sub(1).min(spec::MAX_DRAFTS);
         let greedy = spec::plain_greedy(p);
-        match self.drafter {
+        match kind {
             DrafterKind::Off => return None,
             DrafterKind::DFlash2 => {
                 let dr = self.dflash.as_ref()?;
@@ -279,8 +371,8 @@ impl Engine {
                 let n = n.min(cap).min(dr.cfg.block_size - 1);
                 return (n > 0).then(|| MtpOptions { max_drafts: n, adaptive: false, sampled: !greedy });
             }
-            DrafterKind::Mtp if self.model.mtp.is_none() => return None,
-            DrafterKind::Mtp => {}
+            DrafterKind::Mtp | DrafterKind::Auto if self.model.mtp.is_none() => return None,
+            DrafterKind::Mtp | DrafterKind::Auto => {}
         }
         let n = if greedy {
             self.mtp_drafts
@@ -298,7 +390,12 @@ impl Engine {
     /// `drafts_for`, or chosen by a test): the DFlash2 drafter when it is
     /// the engine's drafter, else the MTP head.
     pub fn new_drafter(&self, room: usize, o: &MtpOptions) -> Result<Box<dyn Drafting + '_>> {
-        Ok(match (self.drafter, &self.dflash) {
+        self.new_drafter_kind(self.drafter_outside_requests(), room, o)
+    }
+
+    /// `new_drafter` for the drafter `kind`.
+    fn new_drafter_kind(&self, kind: DrafterKind, room: usize, o: &MtpOptions) -> Result<Box<dyn Drafting + '_>> {
+        Ok(match (kind, &self.dflash) {
             (DrafterKind::DFlash2, Some(dr)) => Box::new(DFlashDecoder::new(&self.model, dr, room + o.max_drafts + 2, o.max_drafts, o.sampled)?),
             (DrafterKind::DFlash2, None) => return Err(Error::invalid("the DFlash2 drafter isn't loaded")),
             _ => Box::new(MtpDecoder::new(&self.model, room + o.max_drafts + 2, o)?),
@@ -389,8 +486,10 @@ impl Engine {
         let (ids, effort) = self.check(req)?;
         let params = req.sampling.clone().unwrap_or_else(|| SamplingParams::for_thinking(effort.thinking()));
         on_event(Event::Started { prompt_tokens: ids.len(), effort });
+        let drafter = self.drafter_for(req, &params);
         Ok(Session {
-            mtp: self.drafts_for(&params),
+            drafter,
+            mtp: self.drafts_for_kind(drafter, &params),
             drafted: 0,
             accepted: 0,
             draft_steps: 0,
@@ -426,7 +525,7 @@ impl Engine {
         };
         let mut run = match &opts {
             Some(o) => {
-                let mut d = self.new_drafter(cap, o)?;
+                let mut d = self.new_drafter_kind(s.drafter, cap, o)?;
                 d.set_limit(s.ids.len() + s.max_tokens + 8);
                 Run::Mtp(d)
             }
@@ -573,6 +672,8 @@ impl Engine {
 struct Session {
     ids: Vec<u32>,
     effort: ReasoningEffort,
+    /// This request's drafter (`Engine::drafter_for`; never `Auto`).
+    drafter: DrafterKind,
     /// Drafting for this request (see `Engine::drafts_for`), used while it
     /// runs alone.
     mtp: Option<MtpOptions>,
@@ -1087,4 +1188,67 @@ fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize, max_b
         live[i].a.logits = Some(lg);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(msgs: &[(&str, &str)]) -> GenRequest {
+        GenRequest {
+            messages: msgs.iter().map(|(r, c)| Value::obj([("role", Value::str(*r)), ("content", Value::str(*c))])).collect(),
+            tools: None,
+            chat: ChatOptions::default(),
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        }
+    }
+
+    #[test]
+    fn code_requests_are_told_from_chat() {
+        for code in [
+            "Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.",
+            "Why does this crash?\n```\nlet x = v[3];\n```",
+            "How do I reverse a list in Rust?",
+            "fix the bug in my script",
+            "What's a good regex for emails?",
+            "Explain this C++ template error",
+            "I'm learning programming; which scripts should I write first?",
+            "My bugs keep coming back after each release",
+            "Is python3 still worth learning?",
+        ] {
+            assert!(looks_like_code(&user(&[("user", code)])), "{code:?} should look like code");
+        }
+        for chat in [
+            "A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.",
+            "Write a long, detailed essay about the history of lighthouses. Use at least 800 words.",
+            "What should I cook tonight? I have rice, eggs and spinach.",
+            "The rusty gate squeaks; any tips?",
+            "I'm trusting you with this: summarise the meeting notes.",
+            "Please select the best option for a weekend trip.",
+            "What's on the festival programme this year?",
+        ] {
+            assert!(!looks_like_code(&user(&[("user", chat)])), "{chat:?} should look like chat");
+        }
+        // only the last user message counts
+        assert!(!looks_like_code(&user(&[("user", "write some python"), ("assistant", "ok"), ("user", "thanks! now a poem about autumn")])));
+        // content given as parts
+        let parts = GenRequest {
+            messages: vec![Value::obj([
+                ("role", Value::str("user")),
+                ("content", Value::Array(vec![Value::obj([("type", Value::str("text")), ("text", Value::str("refactor this method"))])])),
+            ])],
+            ..user(&[])
+        };
+        assert!(looks_like_code(&parts));
+        assert!(!looks_like_code(&user(&[])));
+    }
+
+    #[test]
+    fn auto_parses() {
+        assert_eq!(DrafterKind::parse("auto"), Ok(DrafterKind::Auto));
+        assert_eq!(DrafterKind::parse(" DFlash2 "), Ok(DrafterKind::DFlash2));
+        assert!(DrafterKind::parse("nope").is_err());
+    }
 }

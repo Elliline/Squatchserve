@@ -4,12 +4,13 @@
 //!
 //!   cargo run --release -p squatchserve-metal --example dflash2 -- \
 //!       <model_dir> <drafter_dir> [--mtp-dir <FP8 folder, for MLX files>]
-//!       [--modes plain,mtp,mtp1,mtp3,b3,b4] [--kinds chat,code,prose] [--tokens 512]
+//!       [--modes plain,mtp,auto,mtp1,mtp3,b3,b4] [--kinds chat,code,prose] [--tokens 512]
 //!       [--runs 3] [--cool 40] [--taps mix] [--configs v65536:c0.1]
 //!       [--users 8] [--users-modes plain,b4] [--users-tokens 256] [--profile]
 //!
 //! Modes: plain; mtp = the engine's own MTP setting for this backend (on
-//! Metal: adaptive drafting, what a request gets by default); mtpN = N MTP
+//! Metal: adaptive drafting); auto = the engine's automatic choice (DFlash2
+//! for code-looking requests, else MTP: Metal's default); mtpN = N MTP
 //! drafts every step; bN = DFlash2 with blocks of N (at most
 //! `invariant_rows`: an engine-refused block is reported, not run).
 //! Every cell is the middle of `--runs` runs, each after `--cool` seconds
@@ -82,14 +83,20 @@ fn thermal_state() -> String {
     }
 }
 
-/// Set the engine to a mode: plain, mtpN (N MTP drafts) or bN (DFlash2,
-/// block N).
+/// Set the engine to a mode: plain, mtp (engine default), auto (per
+/// request), mtpN (N MTP drafts) or bN (DFlash2, block N).
 fn set_mode(engine: &mut Engine, mode: &str, mtp_default: (usize, bool)) {
     if mode == "plain" {
         engine.drafter = DrafterKind::Off;
     } else if mode == "mtp" {
         engine.drafter = DrafterKind::Mtp;
         (engine.mtp_drafts, engine.mtp_adaptive) = mtp_default;
+    } else if mode == "auto" {
+        // what the engine does by default on Metal with the drafter given:
+        // DFlash2 (default block) for code-looking requests, else MTP
+        engine.drafter = DrafterKind::Auto;
+        (engine.mtp_drafts, engine.mtp_adaptive) = mtp_default;
+        engine.dflash_drafts = squatchserve_core::engine::dflash2_default_block(engine.model.backend.name()) - 1;
     } else if let Some(n) = mode.strip_prefix("mtp") {
         engine.drafter = DrafterKind::Mtp;
         engine.mtp_drafts = n.parse().expect("mtpN");
@@ -98,7 +105,7 @@ fn set_mode(engine: &mut Engine, mode: &str, mtp_default: (usize, bool)) {
         engine.drafter = DrafterKind::DFlash2;
         engine.dflash_drafts = b.parse::<usize>().ok().and_then(|b| b.checked_sub(1)).expect("mode bN needs N of 1 or more");
     } else {
-        panic!("mode {mode:?}: plain, mtpN or bN");
+        panic!("mode {mode:?}: plain, mtp, auto, mtpN or bN");
     }
 }
 
@@ -121,7 +128,7 @@ fn cell(engine: &mut Engine, mode: &str, mtp_default: (usize, bool), msg: &str, 
     let want = if mode == "plain" { None } else { engine.drafts_for(&p).map(|o| o.max_drafts) };
     let k = match mode {
         "plain" => 0,
-        "mtp" => mtp_default.0,
+        "mtp" | "auto" => mtp_default.0,
         m if m.starts_with("mtp") => m[3..].parse().unwrap(),
         m => m[1..].parse::<usize>().unwrap().saturating_sub(1),
     };
@@ -130,7 +137,7 @@ fn cell(engine: &mut Engine, mode: &str, mtp_default: (usize, bool), msg: &str, 
         println!("{mode}: {why}");
         return None;
     }
-    if mode != "plain" && mode != "mtp" && want != Some(k) {
+    if mode != "plain" && mode != "mtp" && mode != "auto" && want != Some(k) {
         println!("{mode}: refused by the engine (would draft {want:?})");
         return None;
     }

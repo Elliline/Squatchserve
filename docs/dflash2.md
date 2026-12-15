@@ -113,7 +113,7 @@ so those slots come out the same as in a full block.
 
 | Variable | Meaning |
 |---|---|
-| `SQUATCHSERVE_DRAFTER` | `off`, `mtp` or `dflash2`; unset: `dflash2` on CUDA when the drafter's folder is given, else `mtp` |
+| `SQUATCHSERVE_DRAFTER` | `off`, `mtp`, `dflash2` or `auto` (per request: `dflash2` when the last user message looks like code, else `mtp`); unset, with the drafter's folder given: `dflash2` on CUDA, `auto` on Metal, `mtp` elsewhere; no folder: `mtp` |
 | `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start (a drafter that doesn't fit the model is skipped with a warning unless `dflash2` was asked for) |
 | `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8 on CUDA, the most a step can check there; 4 on Metal, measured fastest on the Mac Studio) |
 | `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head. Cut from BF16, FP8 and (since 2026-12-15) MLX affine heads |

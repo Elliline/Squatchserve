@@ -68,6 +68,10 @@ const COMMIT_EVERY: usize = 128;
 const POOL_LIMIT: usize = 4 << 30;
 /// Largest host array passed inline with `setBytes` (Metal's limit is 4 KB).
 const INLINE_BYTES: usize = 4096;
+/// Rows a step may check and still get, row for row, what each row gets
+/// alone (`invariant_rows`): attention takes its decode kernels for up to
+/// this many queries whatever the head count.
+const INVARIANT_ROWS: usize = 8;
 /// Rows at or below which `linear` uses the matrix-vector kernels.
 const GEMV_MAX_ROWS: usize = 32;
 /// MoE routes at or below which experts are read route by route (decoding).
@@ -1752,8 +1756,9 @@ impl Backend for MetalBackend {
         // whole GPU works on it, then merge the partial softmaxes
         // (always for few queries, so decoding one token and checking a few
         // drafted ones run the same arithmetic per query)
-        let splits = if n * heads < 256 { off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1) } else { 1 };
-        if n * heads < 256 {
+        let decode = n <= INVARIANT_ROWS || n * heads < 256;
+        let splits = if decode { off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1) } else { 1 };
+        if decode {
             let part = self.alloc(n * heads * splits * (head_dim + 2) * 4, false)?;
             let iv = [ints[0], ints[1], ints[2], splits as i32];
             self.dispatch(
@@ -2016,7 +2021,7 @@ impl Backend for MetalBackend {
     ) -> Result<Option<Tensor>> {
         let n = positions.len();
         // decoding and checking drafts only (prompts keep the host's choice)
-        if n == 0 || n * heads >= 256 || group_size == 0 || budget == 0 {
+        if n == 0 || (n > INVARIANT_ROWS && n * heads >= 256) || group_size == 0 || budget == 0 {
             return Ok(None);
         }
         self.check_bf16(&[q, k_cache, v_cache], "attention")?;
@@ -2103,7 +2108,7 @@ impl Backend for MetalBackend {
     /// drafted greedy output matches plain at DFlash2 blocks of 6 and 8), so
     /// drafting can check up to 7 drafts per step. Was 4 until 2026-12-15.
     fn invariant_rows(&self) -> usize {
-        8
+        INVARIANT_ROWS
     }
 
     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {
