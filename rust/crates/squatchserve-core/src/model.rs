@@ -1121,7 +1121,7 @@ impl Model {
         if opts.weights.quant().is_some() && matches!(backend.name(), "cuda" | "metal") {
             return Err(Error::invalid(format!("--weights {} is not supported by the {} backend yet; use bf16 or fp8", opts.weights.name(), backend.name())));
         }
-        let ck = match crate::gguf_qwen4::find_gguf(dir) {
+        let ck = match crate::gguf_qwen4::find_gguf(dir)? {
             // a GGUF (with Qwen's config.json and tokenizer next to it)
             Some(first) => crate::gguf_qwen4::checkpoint(&crate::gguf::GgufModel::open(&first)?, &cfg)?,
             None => Checkpoint::open_dir(dir)?,

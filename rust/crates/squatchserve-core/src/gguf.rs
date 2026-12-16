@@ -293,11 +293,20 @@ const MAX_ARRAY: u64 = 1 << 26;
 const MAX_TENSORS: u64 = 1 << 20;
 const MAX_META: u64 = 1 << 20;
 const MAX_DIMS: u32 = 4;
+/// Budgets for the whole header, so memory stays bounded whatever the file
+/// size (a decoded item takes ~32 bytes however small it was in the file):
+/// metadata items in all arrays together (a 250k-token vocabulary with its
+/// merges and types is under 1M), and string bytes in all.
+const MAX_ITEMS_TOTAL: u64 = 1 << 23;
+const MAX_STRING_TOTAL: u64 = 512 << 20;
 
 struct Reader<R: Read> {
     r: R,
     pos: u64,
     len: u64,
+    /// array items and string bytes decoded so far (see MAX_*_TOTAL)
+    items: u64,
+    str_bytes: u64,
 }
 
 impl<R: Read> Reader<R> {
@@ -325,9 +334,10 @@ impl<R: Read> Reader<R> {
     }
     fn string(&mut self) -> Result<String> {
         let n = self.u64()?;
-        if n > MAX_STRING {
-            return Err(Error::invalid(format!("GGUF string of {n} bytes")));
+        if n > MAX_STRING || self.str_bytes + n > MAX_STRING_TOTAL {
+            return Err(Error::invalid(format!("GGUF string of {n} bytes (or too many string bytes in all)")));
         }
+        self.str_bytes += n;
         String::from_utf8(self.bytes(n)?).map_err(|_| Error::invalid("GGUF string is not UTF-8"))
     }
     fn value(&mut self, ty: u32, depth: u32) -> Result<MetaValue> {
@@ -352,9 +362,10 @@ impl<R: Read> Reader<R> {
                 let et = self.u32()?;
                 let n = self.u64()?;
                 // every element takes at least one byte
-                if n > MAX_ARRAY || n > self.left() {
-                    return Err(Error::invalid(format!("GGUF array of {n} items")));
+                if n > MAX_ARRAY || n > self.left() || self.items + n > MAX_ITEMS_TOTAL {
+                    return Err(Error::invalid(format!("GGUF array of {n} items (or too many items in all)")));
                 }
+                self.items += n;
                 let mut v = Vec::with_capacity(n.min(1 << 16) as usize);
                 for _ in 0..n {
                     v.push(self.value(et, depth + 1)?);
@@ -374,7 +385,7 @@ impl GgufFile {
     pub fn open(path: &Path) -> Result<GgufFile> {
         let f = std::fs::File::open(path).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
         let len = f.metadata().map_err(|e| Error::io(format!("{}: {e}", path.display())))?.len();
-        let mut r = Reader { r: BufReader::with_capacity(1 << 20, f), pos: 0, len };
+        let mut r = Reader { r: BufReader::with_capacity(1 << 20, f), pos: 0, len, items: 0, str_bytes: 0 };
         let what = |e: Error| Error::invalid(format!("{}: {}", path.display(), e.message));
         if &r.arr::<4>().map_err(what)? != b"GGUF" {
             return Err(Error::invalid(format!("{} is not a GGUF file", path.display())));

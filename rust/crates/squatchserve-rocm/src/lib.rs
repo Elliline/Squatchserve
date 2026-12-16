@@ -22,6 +22,7 @@ use ffi::*;
 use squatchserve_core::backend::*;
 use squatchserve_core::error::{Error, Result};
 use squatchserve_core::numerics::bf16_to_f32;
+use squatchserve_core::gguf::GgmlType;
 use squatchserve_core::safetensors::StDtype;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
@@ -155,6 +156,10 @@ struct PackedExperts {
     quant: (u32, usize),
     /// the same for down (the 4-bit format keeps down in FP8)
     down_quant: (u32, usize),
+    /// GGUF block types of gate, up and down, when the experts are GGUF
+    /// (then `quant`/`down_quant` are unused and the scale tables hold
+    /// copies of the weight pointers)
+    gguf: [Option<GgmlType>; 3],
 }
 
 impl PackedExperts {
@@ -246,6 +251,7 @@ const FUNCS: &[&str] = &[
     "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "gemm_t128", "gemm_t64", "qgemv4_route",
     "wmma_bf16", "wmma_fp8", "wmma_q8", "wmma_q4", "wmma_fp8_dual", "wmma_q4_dual",
     "moe_count", "moe_plan", "moe_scatter", "flash_attn", "dn_qk_norm", "dn_scan",
+    "ggq80_n1", "ggq80_n2", "ggq80_n4", "ggq80_n8", "ggq4k_n1", "ggq4k_n2", "ggq4k_n4", "ggq4k_n8", "ggq5k_n1", "ggq5k_n2", "ggq5k_n4", "ggq5k_n8", "ggq6k_n1", "ggq6k_n2", "ggq6k_n4", "ggq6k_n8", "ggiq4xs_n1", "ggiq4xs_n2", "ggiq4xs_n4", "ggiq4xs_n8", "ggq80_route", "ggq4k_route", "ggq5k_route", "ggq6k_route", "ggiq4xs_route",
 ];
 
 /// The matrix-core (WMMA) kernels exist for RDNA3 targets (gfx11xx; Halo is
@@ -292,6 +298,33 @@ fn grid2(n: usize) -> (u32, u32) {
 
 /// Rows per block of the integer GEMVs: enough that a row's 16-byte chunks
 /// (`chunks`) roughly fill the 256/R threads it gets.
+/// `name` as the kernel table's own (static) string; "" (no such kernel:
+/// the launch then fails) if it isn't there.
+fn kernel_name(name: &str) -> &'static str {
+    FUNCS.iter().copied().find(|f| *f == name).unwrap_or("")
+}
+
+/// The kernel-name stem of a GGUF block type with GPU kernels.
+fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "ggq80",
+        GgmlType::Q4K => "ggq4k",
+        GgmlType::Q5K => "ggq5k",
+        GgmlType::Q6K => "ggq6k",
+        GgmlType::Iq4Xs => "ggiq4xs",
+        _ => return None,
+    })
+}
+
+/// Bytes per row of `k` values of a GGUF type with kernels; None unless
+/// rows are whole blocks and an even number of bytes (the kernels read
+/// 16-bit words).
+fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
+    gguf_kernel(ty)?;
+    let rb = ty.row_bytes(k as u64)? as usize;
+    (rb.is_multiple_of(2) && k.is_multiple_of(32)).then_some(rb)
+}
+
 fn quant_rows_per_group(chunks: usize) -> usize {
     let mut r = 1;
     while r < 8 && 256 / (2 * r) >= chunks {
@@ -856,6 +889,27 @@ impl RocmBackend {
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
             _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
         };
+        if let Some(ty) = pe.gguf[which] {
+            let stem = gguf_kernel(ty).expect("packed GGUF experts have kernels");
+            let rb = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv: GGUF rows of this size have no kernel"))?;
+            if !x_cols.is_multiple_of(8) {
+                return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
+            }
+            let r = quant_rows_per_group(k / 32);
+            // at most 65535 routes a launch (the grid's y limit)
+            let mut s = 0;
+            while s < routes {
+                let c = (routes - s).min(65535);
+                self.launch(
+                    kernel_name(&format!("{stem}_route")),
+                    (m.div_ceil(r) as u32, c as u32),
+                    256,
+                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.ptr), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(x_cols as i32), Arg::I(r as i32)],
+                )?;
+                s += c;
+            }
+            return Ok(());
+        }
         let q = pe.quant_of(which);
         if q.0 == 0 {
             return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.ptr, st.ptr, m, k, pe.block);
@@ -932,7 +986,32 @@ impl RocmBackend {
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
             LinearWeight::Affine { .. } => Err(Error::backend("MLX affine weights are only supported by the Metal and CPU backends")),
-            LinearWeight::Gguf { .. } => Err(Error::backend("GGUF weights: ROCm kernels not written yet")),
+            LinearWeight::Gguf { w, ty, inp, .. } => {
+                let stem = gguf_kernel(*ty).ok_or_else(|| Error::backend(format!("no ROCm kernel for GGUF {} weights", ty.name())))?;
+                let rb = gguf_row_bytes(*ty, *inp).ok_or_else(|| Error::backend("linear: GGUF rows of this size have no kernel"))?;
+                if *inp != k || !k.is_multiple_of(8) {
+                    return Err(Error::backend("linear: GGUF weight doesn't match the input"));
+                }
+                let r = quant_rows_per_group(k / 32);
+                let wp = self.ptr(w)?;
+                let (e, fused) = Self::epi_args(epi);
+                // up to 8 rows per launch (the prompt: chunks of 8)
+                let mut t = 0;
+                while t < n {
+                    let c = (n - t).min(GEMV_MAX_ROWS);
+                    let name = match c {
+                        1 => "n1",
+                        2 => "n2",
+                        3 | 4 => "n4",
+                        _ => "n8",
+                    };
+                    let mut args = vec![Arg::P(y + (t * m * 2) as u64), Arg::P(x + (t * k * 2) as u64), Arg::P(wp), Arg::I(c as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(r as i32)];
+                    args.extend(e.clone());
+                    self.launch(kernel_name(&format!("{stem}_{name}")), grid2(m.div_ceil(r)), 256, &args)?;
+                    t += c;
+                }
+                Ok(fused)
+            }
             LinearWeight::Bf16(t) if n <= GEMV_MAX_ROWS && k.is_multiple_of(8) => {
                 let name = match n {
                     1 => "gemv_n1",
@@ -1100,7 +1179,7 @@ impl Backend for RocmBackend {
         let _g = self.enter()?;
         let v = &w.view;
         let bytes: std::borrow::Cow<[u8]> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
             (StDtype::BF16, DType::F32) => std::borrow::Cow::Owned(v.to_f32()?.iter().flat_map(|x| x.to_le_bytes()).collect()),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };
@@ -1161,6 +1240,8 @@ impl Backend for RocmBackend {
         let mut kind: [Option<(u32, usize)>; 2] = [None, None];
         let mut fp8_block: Option<[usize; 2]> = None;
         let mut packable = true;
+        let mut gguf: [Option<GgmlType>; 3] = [None, None, None];
+        let mut gguf_seen = false;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
                 let (k, wt, sc) = match lw {
@@ -1179,6 +1260,17 @@ impl Backend for RocmBackend {
                         }
                         ((4, *group), w, scale)
                     }
+                    LinearWeight::Gguf { w, ty, out, inp } if gguf_kernel(*ty).is_some() => {
+                        if i == 0 && meta.is_none() {
+                            meta = Some((*out, *inp, [1, 1]));
+                        }
+                        gguf_seen = true;
+                        if *gguf[i].get_or_insert(*ty) != *ty {
+                            packable = false;
+                        }
+                        // the weight pointer stands in for the scale table
+                        ((0, 0), w, w)
+                    }
                     _ => {
                         packable = false;
                         continue;
@@ -1194,8 +1286,19 @@ impl Backend for RocmBackend {
         let quant = kind[0].unwrap_or((0, 0));
         let down_quant = kind[1].unwrap_or((0, 0));
         let meta = meta.map(|(i, h, b)| (i, h, fp8_block.unwrap_or(b)));
+        // all GGUF or none (and a GGUF set has all three types)
+        let all_gguf = gguf.iter().all(Option::is_some);
+        if gguf_seen && (!all_gguf || experts.iter().any(|e| [&e.gate, &e.up, &e.down].iter().any(|w| !matches!(w, LinearWeight::Gguf { .. })))) {
+            packable = false;
+        }
+        if all_gguf && packable {
+            let (i, h, _) = meta.expect("seen");
+            if gguf_row_bytes(gguf[0].unwrap(), h).is_none() || gguf_row_bytes(gguf[1].unwrap(), h).is_none() || gguf_row_bytes(gguf[2].unwrap(), i).is_none() {
+                packable = false;
+            }
+        }
         let packed = match (packable, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && ((quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (all_gguf || (quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<RocmBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     self.upload_bytes(&bytes, false)
@@ -1212,6 +1315,7 @@ impl Backend for RocmBackend {
                     block,
                     quant,
                     down_quant,
+                    gguf,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -1646,8 +1750,8 @@ impl Backend for RocmBackend {
         }
         let weights: Vec<f32> = routes.iter().map(|rt| rt.weight).collect();
         let y = self.alloc_raw(r * d * 2, true)?;
-        if r <= ROUTE_GEMV_MAX {
-            // Decoding: read the FP8 experts directly.
+        if r <= ROUTE_GEMV_MAX || pe.gguf[0].is_some() {
+            // Decoding (and any GGUF reading): read the experts directly.
             let rows: Vec<u32> = routes.iter().map(|rt| rt.token).collect();
             let exps: Vec<u32> = routes.iter().map(|rt| rt.expert).collect();
             let rowb = self.upload_u32(&rows)?;
@@ -1765,7 +1869,7 @@ impl Backend for RocmBackend {
         let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
         let r = n * top_k;
         if let Some(pe) = packed.filter(|pe| {
-            gpu_ok && r > ROUTE_GEMV_MAX && use_wmma() && pe.hidden == d && d.is_multiple_of(32) && pe.inter.is_multiple_of(32)
+            gpu_ok && r > ROUTE_GEMV_MAX && use_wmma() && pe.gguf[0].is_none() && pe.hidden == d && d.is_multiple_of(32) && pe.inter.is_multiple_of(32)
         }) {
             return self.moe_prompt_gpu(x, logits, pe, top_k, normalize);
         }

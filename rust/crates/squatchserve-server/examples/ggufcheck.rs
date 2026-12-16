@@ -48,7 +48,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let dir = Path::new(&a[0]);
     let cfg = Qwen4Config::from_dir(dir).unwrap_or_else(|e| panic!("{}", e.message));
-    let first = squatchserve_core::gguf_qwen4::find_gguf(dir).expect("no GGUF in the folder");
+    let first = squatchserve_core::gguf_qwen4::find_gguf(dir).unwrap_or_else(|e| panic!("{}", e.message)).expect("no GGUF in the folder");
     let g = GgufModel::open(&first).unwrap_or_else(|e| panic!("{}", e.message));
     let v = squatchserve_core::gguf_qwen4::checkpoint(&g, &cfg).unwrap_or_else(|e| panic!("{}", e.message));
     let ck = Checkpoint::open_dir(Path::new(&a[1])).unwrap_or_else(|e| panic!("{}", e.message));

@@ -93,10 +93,10 @@ struct PackedExperts {
     quant: (u32, usize),
     /// the same for down (the 4-bit format keeps down in FP8)
     down_quant: (u32, usize),
-    /// GGUF block types of gate/up and of down, when the experts are GGUF
+    /// GGUF block types of gate, up and down, when the experts are GGUF
     /// (then `quant`/`down_quant` are unused and the scale tables hold
     /// copies of the weight pointers)
-    gguf: [Option<GgmlType>; 2],
+    gguf: [Option<GgmlType>; 3],
 }
 
 impl PackedExperts {
@@ -394,19 +394,27 @@ impl VulkanBackend {
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
             _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
         };
-        if let Some(ty) = pe.gguf[(which == 2) as usize] {
+        if let Some(ty) = pe.gguf[which] {
             let stem = gguf_kernel(ty).expect("packed GGUF experts have kernels");
             let rb = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv: GGUF rows of this size have no kernel"))?;
             if !x_cols.is_multiple_of(8) {
                 return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
             }
             let r = quant_rows_per_group(k / 32);
-            return self.gpu.dispatch_ordered(
-                &format!("{stem}_route"),
-                (m.div_ceil(r) as u32, routes as u32, 1),
-                &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
-                ordered,
-            );
+            // at most 65535 routes a dispatch (the grid's y limit); later
+            // chunks write other rows of `out`: no barrier between them
+            let mut s = 0;
+            while s < routes {
+                let c = (routes - s).min(65535);
+                self.gpu.dispatch_ordered(
+                    &format!("{stem}_route"),
+                    (m.div_ceil(r) as u32, c as u32, 1),
+                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+                    ordered && s == 0,
+                )?;
+                s += c;
+            }
+            return Ok(());
         }
         let q = pe.quant_of(which);
         if q.0 == 0 {
@@ -959,7 +967,7 @@ impl Backend for VulkanBackend {
         let mut kind: [Option<(u32, usize)>; 2] = [None, None];
         let mut fp8_block: Option<[usize; 2]> = None;
         let mut packable = true;
-        let mut gguf: [Option<GgmlType>; 2] = [None, None];
+        let mut gguf: [Option<GgmlType>; 3] = [None, None, None];
         let mut gguf_seen = false;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
@@ -984,7 +992,7 @@ impl Backend for VulkanBackend {
                             meta = Some((*out, *inp, [1, 1]));
                         }
                         gguf_seen = true;
-                        if *gguf[(i == 2) as usize].get_or_insert(*ty) != *ty {
+                        if *gguf[i].get_or_insert(*ty) != *ty {
                             packable = false;
                         }
                         // the weight pointer stands in for the scale table
@@ -1005,14 +1013,14 @@ impl Backend for VulkanBackend {
         let quant = kind[0].unwrap_or((0, 0));
         let down_quant = kind[1].unwrap_or((0, 0));
         let meta = meta.map(|(i, h, b)| (i, h, fp8_block.unwrap_or(b)));
-        // all GGUF or none (and a GGUF set has both types)
-        let all_gguf = gguf[0].is_some() && gguf[1].is_some();
+        // all GGUF or none (and a GGUF set has all three types)
+        let all_gguf = gguf.iter().all(Option::is_some);
         if gguf_seen && (!all_gguf || experts.iter().any(|e| [&e.gate, &e.up, &e.down].iter().any(|w| !matches!(w, LinearWeight::Gguf { .. })))) {
             packable = false;
         }
         if all_gguf && packable {
             let (i, h, _) = meta.expect("seen");
-            if gguf_row_bytes(gguf[0].unwrap(), h).is_none() || gguf_row_bytes(gguf[1].unwrap(), i).is_none() {
+            if gguf_row_bytes(gguf[0].unwrap(), h).is_none() || gguf_row_bytes(gguf[1].unwrap(), h).is_none() || gguf_row_bytes(gguf[2].unwrap(), i).is_none() {
                 packable = false;
             }
         }
@@ -1533,7 +1541,7 @@ impl Backend for VulkanBackend {
             (n as u32, 1, 1),
             &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
         )?;
-        let fast = d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && pe.tiled_ok(pe.quant) && pe.tiled_ok(pe.down_quant);
+        let fast = pe.gguf[0].is_none() && d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && pe.tiled_ok(pe.quant) && pe.tiled_ok(pe.down_quant);
         if r > ROUTE_GEMV_MAX && fast && ne <= 1024 {
             // Prompt reading: group the routes by expert on the GPU too.
             return self.moe_prompt_gpu(x, &rt, n, ne, top_k, pe);

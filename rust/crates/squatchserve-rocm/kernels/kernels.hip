@@ -7,6 +7,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 #include <stdint.h>
 
 typedef __hip_bfloat16 bf16;
@@ -741,6 +742,211 @@ QGEMV(qgemv4_n1, 1, 4)
 QGEMV(qgemv4_n2, 2, 4)
 QGEMV(qgemv4_n4, 4, 4)
 QGEMV(qgemv4_n8, 8, 4)
+}  // extern "C"
+
+// ---------------------------------------------------------------- GGUF blocks (LinearWeight::Gguf)
+
+// The block formats of squatchserve-core/src/gguf.rs (T: 0 Q8_0, 1 Q4_K,
+// 2 Q5_K, 3 Q6_K, 4 IQ4_XS); the same formulas as gguf::dequantize and the
+// Vulkan kernels. Each lane decodes one 32-value piece of a row (gdeq) and
+// dots it with x. Rows must start 2-byte aligned (blocks are read as 16-bit
+// words: Q8_0 and Q6_K blocks are 34 and 210 bytes).
+__device__ __forceinline__ float gh2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+__device__ __forceinline__ uint32_t gbyte(const uint16_t* p, uint32_t o) { return (p[o >> 1] >> (8 * (o & 1))) & 255u; }
+template <int N>
+__device__ __forceinline__ void gld(const uint16_t* p, uint32_t o, uint32_t* q) {
+#pragma unroll
+    for (int i = 0; i < N; i++) q[i] = (uint32_t)p[(o >> 1) + 2 * i] | ((uint32_t)p[(o >> 1) + 2 * i + 1] << 16);
+}
+#define GQB(q, b) ((q[(b) >> 2] >> (8 * ((b) & 3))) & 255u)
+__constant__ float GIQ4L[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+template <int T>
+__device__ __forceinline__ void gdeq(const uint16_t* p, uint32_t c, float* w) {
+    if (T == 0) {
+        uint32_t o = c * 34;
+        float d = gh2f(p[o >> 1]);
+        uint32_t q[8];
+        gld<8>(p, o + 2, q);
+#pragma unroll
+        for (int i = 0; i < 32; i++) w[i] = d * (float)((int32_t)(GQB(q, i) << 24) >> 24);
+    } else if (T == 4) {
+        uint32_t sb = c >> 3, ib = c & 7, o = sb * 136;
+        float d = gh2f(p[o >> 1]);
+        uint32_t sh = p[(o >> 1) + 1];
+        uint32_t lo = (gbyte(p, o + 4 + ib / 2) >> (4 * (ib & 1))) & 15, hi = (sh >> (2 * ib)) & 3;
+        float dl = __fmul_rn(d, (float)((int)(lo | (hi << 4)) - 32));
+        uint32_t q[4];
+        gld<4>(p, o + 8 + 16 * ib, q);
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            uint32_t b = GQB(q, j);
+            w[j] = dl * GIQ4L[b & 15];
+            w[j + 16] = dl * GIQ4L[b >> 4];
+        }
+    } else if (T == 1 || T == 2) {
+        constexpr uint32_t BS = T == 1 ? 144 : 176, QS = T == 1 ? 16 : 48;
+        uint32_t sb = c >> 3, j = c & 7, g = j >> 1, hb = j & 1, o = sb * BS;
+        float d = gh2f(p[o >> 1]), dmin = gh2f(p[(o >> 1) + 1]);
+        uint32_t s, m;
+        // the 12 scale bytes start at o + 4: sc[j], sc[j + 4], sc[j - 4]
+        if (j < 4) {
+            s = gbyte(p, o + 4 + j) & 63;
+            m = gbyte(p, o + 8 + j) & 63;
+        } else {
+            uint32_t a = gbyte(p, o + 8 + j);
+            s = (a & 15) | ((gbyte(p, o + j) >> 6) << 4);
+            m = (a >> 4) | ((gbyte(p, o + 4 + j) >> 6) << 4);
+        }
+        float d0 = __fmul_rn(d, (float)s), n0 = __fmul_rn(dmin, (float)m);
+        uint32_t q[8], qh[8];
+        gld<8>(p, o + QS + 32 * g, q);
+        if (T == 2) gld<8>(p, o + 16, qh);
+#pragma unroll
+        for (int l = 0; l < 32; l++) {
+            uint32_t v = (GQB(q, l) >> (4 * hb)) & 15;
+            if (T == 2) v |= ((GQB(qh, l) >> j) & 1) << 4;
+            w[l] = __fsub_rn(__fmul_rn(d0, (float)v), n0);
+        }
+    } else {
+        uint32_t sb = c >> 3, j = c & 7, h = j >> 2, q4 = j & 3, o = sb * 210;
+        float d = gh2f(p[(o + 208) >> 1]);
+        uint32_t ql[8], qh[8];
+        gld<8>(p, o + 64 * h + 32 * (q4 & 1), ql);
+        gld<8>(p, o + 128 + 32 * h, qh);
+        uint32_t s4 = 4 * (q4 >> 1), hs = 2 * q4;
+        float ds0 = __fmul_rn(d, (float)((int32_t)(gbyte(p, o + 192 + 8 * h + 2 * q4) << 24) >> 24));
+        float ds1 = __fmul_rn(d, (float)((int32_t)(gbyte(p, o + 192 + 8 * h + 2 * q4 + 1) << 24) >> 24));
+#pragma unroll
+        for (int l = 0; l < 32; l++) {
+            int v = (int)(((GQB(ql, l) >> s4) & 15) | (((GQB(qh, l) >> hs) & 3) << 4)) - 32;
+            w[l] = (l < 16 ? ds0 : ds1) * (float)v;
+        }
+    }
+}
+
+__device__ __forceinline__ float gdot(const bf16* xr, uint32_t c, const float* w) {
+    const uint4* xv = reinterpret_cast<const uint4*>(xr);
+    float part = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float xf[8];
+        unpack8(xv[c * 4 + i], xf);
+#pragma unroll
+        for (int e = 0; e < 8; e++) part = fmaf(xf[e], w[i * 8 + e], part);
+    }
+    return part;
+}
+
+// y[r, row] = rb(sum_c x[r, c] * w[row, c]) for r < n <= NR, w GGUF blocks
+// of type T (rbytes per row). R output rows per block of 256, the 8/R waves
+// of a row splitting its 32-value pieces. k % 32 == 0. Blocks numbered
+// blockIdx.y * gridDim.x + blockIdx.x. Then the epilogue chain.
+template <int T, int NR>
+__device__ void ggemv_impl(bf16* __restrict__ y, const bf16* __restrict__ x, const uint8_t* __restrict__ w, int n, int m, int k, int rbytes, int R, Epi e) {
+    int S = 8 / R;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int rl = warp / S, part = warp % S;
+    int row0 = (blockIdx.y * gridDim.x + blockIdx.x) * R;
+    int row = row0 + rl;
+    float acc[NR];
+#pragma unroll
+    for (int r = 0; r < NR; r++) acc[r] = 0.0f;
+    if (row < m) {
+        const uint16_t* wr = reinterpret_cast<const uint16_t*>(w + (size_t)row * rbytes);
+        for (int c = part * 32 + lane; c < k / 32; c += 32 * S) {
+            float wv[32];
+            gdeq<T>(wr, c, wv);
+#pragma unroll
+            for (int r = 0; r < NR; r++)
+                if (r < n) acc[r] += gdot(x + (size_t)r * k, c, wv);
+        }
+    }
+    __shared__ float part_s[NR][8];
+#pragma unroll
+    for (int r = 0; r < NR; r++) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0) part_s[r][warp] = v;
+    }
+    __syncthreads();
+    int orl = threadIdx.x / NR, r = threadIdx.x % NR, orow = row0 + orl;
+    if (orl < R && r < n && orow < m) {
+        float sum = 0.0f;
+        for (int p = 0; p < S; p++) sum += part_s[r][orl * S + p];
+        y[(size_t)r * m + orow] = f2b(epi_chain(sum, e));
+    }
+}
+
+// One product per route (blockIdx.y): out[r, row] = rb(sum_c x[rows[r], c] * w)
+// with expert experts[r] (w_ptrs: per-expert [m, rbytes] GGUF blocks).
+template <int T>
+__device__ void ggemv_route_impl(bf16* __restrict__ out, const bf16* __restrict__ x, const uint32_t* __restrict__ rows, const uint32_t* __restrict__ experts,
+                                 const uint64_t* __restrict__ w_ptrs, int m, int k, int rbytes, int x_cols, int R) {
+    int S = 8 / R;
+    int r = blockIdx.y;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int rl = warp / S, part = warp % S;
+    int row = blockIdx.x * R + rl;
+    float acc = 0.0f;
+    if (row < m) {
+        const uint16_t* wr = reinterpret_cast<const uint16_t*>(w_ptrs[experts[r]] + (uint64_t)row * rbytes);
+        const bf16* xr = x + (size_t)rows[r] * x_cols;
+        for (int c = part * 32 + lane; c < k / 32; c += 32 * S) {
+            float wv[32];
+            gdeq<T>(wr, c, wv);
+            acc += gdot(xr, c, wv);
+        }
+    }
+    __shared__ float part_s[8];
+    acc = warp_sum(acc);
+    if (lane == 0) part_s[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x < R) {
+        int orow = blockIdx.x * R + threadIdx.x;
+        if (orow < m) {
+            float sum = 0.0f;
+            for (int p = 0; p < S; p++) sum += part_s[threadIdx.x * S + p];
+            out[(size_t)r * m + orow] = f2b(sum);
+        }
+    }
+}
+
+extern "C" {
+#define GGEMV(NAME, T, NR) \
+    __global__ void __launch_bounds__(256) NAME(bf16* y, const bf16* x, const uint8_t* w, int n, int m, int k, int rbytes, int R, \
+                                            int nops, int op0, float c0, int op1, float c1, int op2, float c2) { \
+        ggemv_impl<T, NR>(y, x, w, n, m, k, rbytes, R, Epi{nops, op0, c0, op1, c1, op2, c2}); \
+    }
+#define GGROUTE(NAME, T) \
+    __global__ void __launch_bounds__(256) NAME(bf16* out, const bf16* x, const uint32_t* rows, const uint32_t* experts, const uint64_t* w_ptrs, \
+                                            int m, int k, int rbytes, int x_cols, int R) { \
+        ggemv_route_impl<T>(out, x, rows, experts, w_ptrs, m, k, rbytes, x_cols, R); \
+    }
+GGEMV(ggq80_n1, 0, 1)
+GGEMV(ggq80_n2, 0, 2)
+GGEMV(ggq80_n4, 0, 4)
+GGEMV(ggq80_n8, 0, 8)
+GGROUTE(ggq80_route, 0)
+GGEMV(ggq4k_n1, 1, 1)
+GGEMV(ggq4k_n2, 1, 2)
+GGEMV(ggq4k_n4, 1, 4)
+GGEMV(ggq4k_n8, 1, 8)
+GGROUTE(ggq4k_route, 1)
+GGEMV(ggq5k_n1, 2, 1)
+GGEMV(ggq5k_n2, 2, 2)
+GGEMV(ggq5k_n4, 2, 4)
+GGEMV(ggq5k_n8, 2, 8)
+GGROUTE(ggq5k_route, 2)
+GGEMV(ggq6k_n1, 3, 1)
+GGEMV(ggq6k_n2, 3, 2)
+GGEMV(ggq6k_n4, 3, 4)
+GGEMV(ggq6k_n8, 3, 8)
+GGROUTE(ggq6k_route, 3)
+GGEMV(ggiq4xs_n1, 4, 1)
+GGEMV(ggiq4xs_n2, 4, 2)
+GGEMV(ggiq4xs_n4, 4, 4)
+GGEMV(ggiq4xs_n8, 4, 8)
+GGROUTE(ggiq4xs_route, 4)
 }  // extern "C"
 
 // ---------------------------------------------------------------- tiled GEMM (prompts)

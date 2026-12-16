@@ -24,19 +24,36 @@ use crate::numerics::f32_to_bf16_bits;
 use crate::safetensors::{Checkpoint, CheckpointBuilder, StDtype};
 use std::path::{Path, PathBuf};
 
-/// The first (or only) part of the GGUF in a model folder, if there is one.
-pub fn find_gguf(dir: &Path) -> Option<PathBuf> {
+/// The first (or only) part of the GGUF in a model folder, if there is one
+/// (vision projectors, `mmproj*.gguf`, are not the model). More than one
+/// candidate is an error naming them.
+pub fn find_gguf(dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(mut v) = gguf_candidates(dir) else { return Ok(None) };
+    match v.len() {
+        0 => Ok(None),
+        1 => Ok(v.pop()),
+        _ => Err(Error::model(format!(
+            "{} has several GGUF models ({}); keep one per folder",
+            dir.display(),
+            v.iter().filter_map(|p| p.file_name()?.to_str().map(String::from)).collect::<Vec<_>>().join(", ")
+        ))),
+    }
+}
+
+fn gguf_candidates(dir: &Path) -> Option<Vec<PathBuf>> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "gguf"))
+        // regular files (or links to them) only: a pipe would block the load
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
         .filter(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            !n.contains("-of-") || n.contains("-00001-of-")
+            !n.starts_with("mmproj") && (!n.contains("-of-") || n.contains("-00001-of-"))
         })
         .collect();
     v.sort();
-    if v.len() == 1 { v.pop() } else { None }
+    Some(v)
 }
 
 fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
@@ -52,6 +69,7 @@ struct B<'a> {
 impl B<'_> {
     fn t(&self, name: &str) -> Result<(usize, &TensorInfo)> {
         let (p, t) = self.g.locate(name).ok_or_else(|| Error::model(format!("the GGUF has no tensor {name}")))?;
+        Self::check_type(name, t.ty)?;
         Ok((self.files[p], t))
     }
     /// `[out, inp]` of a GGUF matrix (stored `[inp, out]`).
@@ -63,8 +81,19 @@ impl B<'_> {
             _ => Err(Error::model(format!("{name} is not a matrix ({:?})", t.dims))),
         }
     }
+    /// A block type kept as stored; only those every backend path can
+    /// decode (`gguf::dequantize`; the GPUs: all but IQ4_NL, which only the
+    /// host-side n-gram table uses). Anything else is refused at load.
     fn is_quant(ty: GgmlType) -> bool {
-        !matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+        matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs | GgmlType::Iq4Nl)
+    }
+    /// The types this loader reads: the block types above and plain floats.
+    fn check_type(name: &str, ty: GgmlType) -> Result<()> {
+        if Self::is_quant(ty) || matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16) {
+            Ok(())
+        } else {
+            Err(Error::model(format!("{name}: GGUF type {} is not supported", ty.name())))
+        }
     }
     /// A matrix as stored: quantized blocks, bf16, or float32/16 made bf16.
     fn matrix(&mut self, hf: &str, gg: &str) -> Result<()> {
@@ -121,8 +150,19 @@ impl B<'_> {
         let (_, t) = self.t(gg)?;
         let ty = t.ty;
         let (bn, bs) = ty.block();
-        if !unit.is_multiple_of(bn) || !inp.is_multiple_of(unit) || src.iter().any(|&u| u >= inp / unit) {
-            return Err(Error::model(format!("{gg}: can't rearrange {inp} inputs of {} in units of {unit}", ty.name())));
+        if unit == 0 || !inp.is_multiple_of(unit) || src.iter().any(|&u| u >= inp / unit) {
+            return Err(Error::model(format!("{gg}: can't rearrange {inp} inputs in units of {unit}")));
+        }
+        if !unit.is_multiple_of(bn) {
+            // the units split blocks: rearrange the decoded values (as bf16)
+            let (_, vals) = self.g.f32(gg)?;
+            let mut v = Vec::with_capacity(out * src.len() * unit);
+            for r in 0..out {
+                for &u in src {
+                    v.extend_from_slice(&vals[r * inp + u * unit..r * inp + (u + 1) * unit]);
+                }
+            }
+            return self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[out, src.len() * unit], &bf16_bytes(&v));
         }
         let row = inp / bn * bs;
         let ub = unit / bn * bs;
@@ -162,6 +202,7 @@ impl B<'_> {
 /// Head order: value head `h` of the official layout is value head
 /// `src[h]` of the GGUF (see the module docs).
 fn v_head_src(k_heads: usize, v_heads: usize) -> Vec<usize> {
+    assert!(k_heads > 0 && v_heads.is_multiple_of(k_heads), "config checks the head counts");
     let ratio = v_heads / k_heads;
     (0..v_heads).map(|h| (h % ratio) * k_heads + h / ratio).collect()
 }
@@ -229,6 +270,9 @@ pub fn checkpoint(g: &GgufModel, c: &Qwen4Config) -> Result<Checkpoint> {
             b.vector(&format!("{h}.hc_norm.weight"), &format!("{gp}.hc_{side}_norm.weight"), 1.0, &[hc], None)?;
             b.matrix(&format!("{h}.input_mix_weight_up"), &format!("{gp}.hc_{side}_up.weight"))?;
             let di = format!("{gp}.hc_{side}_down_inject.weight");
+            if b.dims2(&di)?.0 != c.hc_lowrank + c.hc_count {
+                return Err(Error::model(format!("{di}: expected {} rows", c.hc_lowrank + c.hc_count)));
+            }
             b.matrix_rows(&format!("{h}.input_mix_weight_down"), &di, 0, Some(c.hc_lowrank))?;
             b.matrix_rows(&format!("{h}.block_inject_weight"), &di, c.hc_lowrank, Some(c.hc_lowrank + c.hc_count))?;
         }
@@ -242,6 +286,9 @@ pub fn checkpoint(g: &GgufModel, c: &Qwen4Config) -> Result<Checkpoint> {
                 let hs = v_head_src(kh, vh);
                 // rows of q, k as stored; v and z by head
                 let qkvz = format!("{gp}.attn_qkv_gate.weight");
+                if b.dims2(&qkvz)?.0 != 2 * kd + 2 * vd {
+                    return Err(Error::model(format!("{qkvz}: expected {} rows", 2 * kd + 2 * vd)));
+                }
                 let mut rows: Vec<usize> = (0..2 * kd).collect();
                 for &h in &hs {
                     rows.extend(2 * kd + h * vdim..2 * kd + (h + 1) * vdim);
@@ -325,6 +372,9 @@ pub fn checkpoint(g: &GgufModel, c: &Qwen4Config) -> Result<Checkpoint> {
             let half = inp / 2;
             let (_, t) = b.t(&eh)?;
             let unit = t.ty.block().0.max(1);
+            if inp != 2 * d || !half.is_multiple_of(unit) {
+                return Err(Error::model(format!("{eh}: {inp} inputs, expected 2 x {d} in whole blocks")));
+            }
             let units = half / unit;
             b.matrix_perm_cols("mtp.fc_embedding", &eh, unit, &(0..units).collect::<Vec<_>>())?;
             b.matrix_perm_cols("mtp.fc_hidden", &eh, unit, &(units..2 * units).collect::<Vec<_>>())?;

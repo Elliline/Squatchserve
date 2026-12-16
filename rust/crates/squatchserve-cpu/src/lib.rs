@@ -374,13 +374,18 @@ impl<E: Elem> CpuBackend<E> {
                     return Err(Error::backend("GGUF weight: sizes don't match its shape"));
                 }
                 let ty = *ty;
+                // a type the decoder doesn't know is an error here, not a
+                // panic in a worker
+                if m > 0 {
+                    squatchserve_core::gguf::dequantize(ty, &wb[..row], &mut vec![0f32; k])?;
+                }
                 let cols = self.par_map(m, n * m * k, |r| {
                     let mut by_col = Vec::with_capacity(n * r.len());
                     let mut deq = vec![0f32; k];
                     let mut wrow = vec![E::zero(); k];
                     for j in r {
                         // the block's float32 value, not rounded to bf16
-                        squatchserve_core::gguf::dequantize(ty, &wb[j * row..(j + 1) * row], &mut deq).expect("checked sizes");
+                        squatchserve_core::gguf::dequantize(ty, &wb[j * row..(j + 1) * row], &mut deq).expect("type and sizes checked above");
                         for (wv, &d) in wrow.iter_mut().zip(&deq) {
                             *wv = E::of32(d);
                         }
