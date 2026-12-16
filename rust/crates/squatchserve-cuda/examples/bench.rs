@@ -1,5 +1,6 @@
 //! Baseline speed on CUDA: a short prompt and a 2,048-token prompt.
 //!   cargo run --release -p squatchserve-cuda --example bench -- <model_dir> [decode_tokens]
+//!   SQUATCHSERVE_WEIGHTS=fp8 converts a bf16 checkpoint at load (default: as stored).
 //! Prints time to first token, generation speed and where the time goes.
 
 use squatchserve_core::chat::{self, ChatOptions, ReasoningEffort};
@@ -101,7 +102,13 @@ fn main() {
     let decode: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(128);
     let be = Arc::new(squatchserve_cuda::CudaBackend::new(0).unwrap());
     let t = Instant::now();
-    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false, ..Default::default() }).unwrap();
+    // SQUATCHSERVE_WEIGHTS (bf16, fp8, q8, q4), as the server reads it: how a
+    // bf16 checkpoint's matrices are kept. Unset: as stored (bf16).
+    let weights = match std::env::var("SQUATCHSERVE_WEIGHTS") {
+        Ok(v) if !v.trim().is_empty() => squatchserve_core::model::WeightFormat::parse(&v).expect("SQUATCHSERVE_WEIGHTS must be bf16, fp8, q8 or q4"),
+        _ => squatchserve_core::model::WeightFormat::Bf16,
+    };
+    let model = Model::load(&dir, be.clone(), &LoadOptions { load_mtp: false, weights, ..Default::default() }).unwrap();
     println!("model loaded in {:.1} s ({:.1} min)", t.elapsed().as_secs_f64(), t.elapsed().as_secs_f64() / 60.0);
     let info = squatchserve_core::backend::Backend::info(be.as_ref());
     println!("device: {} ({:.1} GB free of {:.1} GB after loading)", info.device, info.memory_free.unwrap_or(0) as f64 / 1e9, info.memory_total.unwrap_or(0) as f64 / 1e9);
