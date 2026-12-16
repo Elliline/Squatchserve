@@ -432,7 +432,9 @@ impl MetalBackend {
                     gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
                     profile_shapes: std::env::var("SQUATCHSERVE_METAL_PROFILE").is_ok_and(|v| v == "shapes"),
                     wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
-                    gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+                    // 1 row group per threadgroup: fastest on the Mac Studio (studio-speed-5:
+                    // plain 95.0 -> 96.2 tok/s); every row's arithmetic is the same either way
+                    gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
                     writes,
                     concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
                     nax: std::sync::atomic::AtomicBool::new(nax),

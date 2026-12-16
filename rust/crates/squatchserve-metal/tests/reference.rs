@@ -800,7 +800,8 @@ fn wide_delta_rule_agrees_with_the_exact_kernel() {
 /// MoE routing on the GPU: the register version (`moe_route`) picks the same
 /// experts with the same weight bits as the earlier one (`moe_route_scan`),
 /// for random logits, heavy ties, all-equal rows, NaN, -inf and +inf, with
-/// expert counts that do and don't fill the 32 lanes evenly.
+/// expert counts that do and don't fill the 32 lanes evenly; and the same
+/// bits as the host's `fused::route` on the rows it handles the same way.
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
 fn moe_route_matches_the_earlier_kernel() {
@@ -838,7 +839,7 @@ fn moe_route_matches_the_earlier_kernel() {
             assert!(a.to_bits() == b.to_bits(), "{ne} experts, top {k}: weight {i} differs: {a} vs {b}");
         }
         // the host's routing (prompts, big verify passes) gives the same bits on
-        // the rows without NaN or +inf
+        // the rows without NaN, +inf or all -inf
         let lf: Vec<f32> = bits.iter().map(|&b| squatchserve_core::numerics::bf16_to_f32(b)).collect();
         for row in [0usize, 1, 2, 3, 7] {
             let host = squatchserve_core::fused::route(&lf[row * ne..(row + 1) * ne], 1, ne, k, norm);

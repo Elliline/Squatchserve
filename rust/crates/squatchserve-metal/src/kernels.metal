@@ -885,16 +885,17 @@ inline float exp_exact(float x) {
     return ldexp(sh + sl, m);
 }
 
-// MoE routing on the GPU, the same arithmetic as model::route on the host:
+// MoE routing on the GPU, the same arithmetic as fused::route on the host:
 // p = exp(l - max) / Σ exp (sum in expert order), top-k by p with ties to the
 // lower expert, w = p / Σ_topk p (slot order) if normalizing, rounded to bf16.
 // One simdgroup per token. I: experts (<= 1024), k (<= 16), normalize.
-// (NaN and -inf are never chosen.) After the sum each lane only
-// touches its own experts (lane, lane + 32, ...): it divides them, and the
-// lane owning a chosen expert marks it, so the k rounds need no barriers.
-// Every round scans in the same order and reduces with the same shuffles as
-// `moe_route_scan` (the earlier version, kept for the op test), so it picks
-// the same experts with the same weights.
+// A NaN p never wins a round; a -inf logit gets p = 0, after every expert
+// with p > 0; a round with no winner (NaN sum, all -inf or +inf) takes expert s.
+// After the sum each lane only touches its own experts (lane, lane + 32,
+// ...): it divides them, and the lane owning a chosen expert marks it, so the
+// k rounds need no barriers. Every round scans in the same order and reduces
+// with the same shuffles as `moe_route_scan` (the earlier version, kept for
+// the op test), so it picks the same experts with the same weights.
 kernel void moe_route(device uint* oe [[buffer(0)]], device float* ow [[buffer(1)]], device const ushort* logits [[buffer(2)]], IP,
                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     int ne = I[0], k = I[1];
