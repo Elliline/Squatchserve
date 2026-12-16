@@ -405,15 +405,8 @@ pub struct Budget {
 
 /// Opened without blocking, so a pipe or device in place of a part can't
 /// hang the open (it is then refused as not a regular file).
-/// (The value where it is known: Linux on x86-64, ARM64 and RISC-V, and
-/// macOS; elsewhere none, and the regular-file check still refuses a pipe
-/// once it is open.)
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
-#[cfg(not(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")), target_os = "macos")))]
-const O_NONBLOCK: i32 = 0;
+#[cfg(unix)]
+const O_NONBLOCK: i32 = libc::O_NONBLOCK;
 
 impl GgufFile {
     /// Read and check the header of one GGUF file.

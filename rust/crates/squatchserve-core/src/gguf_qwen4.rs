@@ -119,7 +119,7 @@ impl B<'_> {
         }
         if Self::is_quant(ty) {
             // rows the kernels can't take: decoded once, as bf16
-            crate::gguf::check_decode(gg, ((b - a) * inp) as u64)?;
+            crate::gguf::check_decode(gg, (b - a) as u64 * inp as u64)?;
             let mut vals = vec![0f32; (b - a) * inp];
             crate::gguf::dequantize(ty, &self.g.bytes(gg).expect("located")[a * row..b * row], &mut vals)?;
             return self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[b - a, inp], &bf16_bytes(&vals));
@@ -148,7 +148,7 @@ impl B<'_> {
         if Self::is_quant(ty) && Self::gpu_rows(ty, inp) {
             self.b.quant_owned(&format!("{hf}.weight"), ty, src.len(), inp, &v)
         } else {
-            crate::gguf::check_decode(gg, (src.len() * inp) as u64)?;
+            crate::gguf::check_decode(gg, src.len() as u64 * inp as u64)?;
             let mut vals = vec![0f32; src.len() * inp];
             crate::gguf::dequantize(ty, &v, &mut vals)?;
             self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[src.len(), inp], &bf16_bytes(&vals))
@@ -191,7 +191,7 @@ impl B<'_> {
         if Self::is_quant(ty) && Self::gpu_rows(ty, new_inp) {
             self.b.quant_owned(&format!("{hf}.weight"), ty, out, new_inp, &v)
         } else {
-            crate::gguf::check_decode(gg, (out * new_inp) as u64)?;
+            crate::gguf::check_decode(gg, out as u64 * new_inp as u64)?;
             let mut vals = vec![0f32; out * new_inp];
             crate::gguf::dequantize(ty, &v, &mut vals)?;
             self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[out, new_inp], &bf16_bytes(&vals))

@@ -15,23 +15,29 @@ A model folder holds the GGUF parts next to Qwen's `config.json`
         Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf  (link)
         Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf  (link)
 
-`Model::load` takes the GGUF when the folder has exactly one (the first
-part of a split; `mmproj*` files are skipped) and checks its sizes against
+`Model::load` takes the GGUF when the folder's top level has exactly one
+(the first part of a split; `mmproj*` files are skipped; subfolders are not
+searched, so link or move the parts up) and checks its sizes against
 `config.json`. Download with SquatchServe's own pull (approved orgs, every
 file's hash checked against Hugging Face):
 
     SQUATCHSERVE_APPROVED_ORGS=../approved_orgs.json ./target/release/examples/pullfile \
         unsloth/Qwen4-35B-A3B-GGUF <dest> UD-Q4_K_M/<part 1> UD-Q4_K_M/<part 2>
 
-Backends: Vulkan, ROCm and CPU. CUDA and Metal refuse GGUF weights.
+Backends: Vulkan, ROCm and CPU. CUDA and Metal refuse a GGUF folder at load.
 MTP (the file's layer 40, Unsloth's December 7 MTP) and the DFlash2
 drafter both work; the drafter's cut output head is cut from the GGUF rows.
 
 ## How it maps
 
 - `gguf.rs`: the reader (bounded: header budgets across split parts,
-  every part a regular file, every tensor inside its file) and the
+  every part a regular file, every tensor inside its file) and the CPU
   decoders: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS.
+- Accepted for matrices: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS (kept as stored)
+  and F32/F16/BF16. IQ4_NL only for the n-gram table. Experts must be one
+  of the five block types; Q8_0 rows (anywhere) need an even number of
+  32-value blocks for the GPU kernels, else a dense matrix is loaded as
+  bf16 and an expert set is refused.
 - `gguf_qwen4.rs`: the GGUF as a `Checkpoint` under the official names.
   What the converter changed is undone there (norms stored as `1 + w`,
   DeltaNet value heads in another order, `ssm_a = -exp(A_log)`, fused
@@ -56,5 +62,6 @@ drafter both work; the drafter's cut output head is cut from the GGUF rows.
 - Prompt reading is slow (about 170 tokens/s on Vulkan for 512 tokens):
   experts run one product per route and dense layers 8 rows at a time.
   A tiled GGUF kernel is the fix.
-- Only `qwen4exp` and the block types above. Other files of this model
-  (other quant mixes) load if they use those types.
+- Only `qwen4exp`, and only the types accepted above. Another quant mix
+  of this model loads if it keeps to them (an IQ4_NL or IQ2/IQ3 mix
+  would not).

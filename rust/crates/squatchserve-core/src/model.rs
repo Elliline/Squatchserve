@@ -1123,6 +1123,9 @@ impl Model {
         }
         let ck = match crate::gguf_qwen4::find_gguf(dir)? {
             // a GGUF (with Qwen's config.json and tokenizer next to it)
+            Some(_) if matches!(backend.name(), "cuda" | "metal") => {
+                return Err(Error::invalid(format!("GGUF weights are not supported by the {} backend yet", backend.name())));
+            }
             Some(first) => crate::gguf_qwen4::checkpoint(&crate::gguf::GgufModel::open(&first)?, &cfg)?,
             None => Checkpoint::open_dir(dir)?,
         };
