@@ -42,6 +42,9 @@ enum Store {
     /// MLX files: one affine-quantized table per hash head, `(weight, scales,
     /// biases)`; values are `rb(scale · q + bias)` like every MLX weight.
     Affine { heads: Vec<(TensorView, TensorView, TensorView)>, bits: usize, group: usize },
+    /// A GGUF: the whole table as one matrix of quantized rows
+    /// (`[rows, row bytes]`), each row dequantized as stored.
+    Gguf { table: TensorView, ty: crate::gguf::GgmlType },
 }
 
 const MASK64: u128 = (1u128 << 64) - 1;
@@ -214,6 +217,38 @@ impl NgramTable {
         })
     }
 
+    /// The table from a GGUF (`gguf_qwen4`): one matrix of quantized rows;
+    /// the hashing constants come from the reference formulas (as for MLX).
+    pub fn load_gguf(ck: &Checkpoint, cfg: &Qwen4Config, layer: usize, ple_index: usize) -> Result<Self> {
+        let name = format!("model.language_model.layers.{layer}.ple.ple_embedding.gguf_table.weight");
+        let heads = cfg.ngram_heads();
+        let head_dim = cfg.ple_head_dim();
+        let multipliers = layer_multipliers(cfg.vocab_size as u64, cfg.ngram_size, ple_index as u64, cfg.ngram_seed);
+        let head_vocab = head_vocab_sizes(cfg.ngram_vocab_base, heads, ple_index);
+        let mut head_offset = Vec::with_capacity(heads);
+        let mut off = 0i64;
+        for &v in &head_vocab {
+            head_offset.push(off);
+            off += v;
+        }
+        let table = ck.get(&name)?;
+        let (ty, cols) = ck.gguf_type(&name).ok_or_else(|| Error::model(format!("{name} is not a GGUF table")))?;
+        if cols != head_dim || (table.shape[0] as i64) < off {
+            return Err(Error::model(format!("{name}: {} rows of {cols}, expected at least {off} rows of {head_dim}", table.shape[0])));
+        }
+        Ok(NgramTable {
+            ngram_size: cfg.ngram_size,
+            heads_per_ngram: cfg.heads_per_ngram,
+            head_dim,
+            eos: cfg.eos_token_id,
+            multipliers,
+            head_vocab,
+            head_offset,
+            rows_per_shard: 0,
+            store: Store::Gguf { table, ty },
+        })
+    }
+
     pub fn context_len(&self) -> usize {
         self.ngram_size - 1
     }
@@ -264,6 +299,7 @@ impl NgramTable {
         match &self.store {
             Store::Fp8 { shards, .. } => shards.iter().collect(),
             Store::Affine { heads, .. } => heads.iter().flat_map(|(w, s, b)| [w, s, b]).collect(),
+            Store::Gguf { table, .. } => vec![table],
         }
     }
 
@@ -304,6 +340,24 @@ impl NgramTable {
         let mut out = Vec::with_capacity(rows.len() * self.head_dim);
         let (shards, scale) = match &self.store {
             Store::Fp8 { shards, scale } => (shards, *scale),
+            Store::Gguf { table, ty } => {
+                let row = table.shape[1];
+                for &r in rows {
+                    if (r as usize) < table.shape[0] {
+                        table.will_need(r as usize * row, row);
+                    }
+                }
+                let mut vals = vec![0f32; self.head_dim];
+                for &r in rows {
+                    let r = r as usize;
+                    if r >= table.shape[0] {
+                        return Err(Error::model(format!("n-gram row {r} is outside the table")));
+                    }
+                    crate::gguf::dequantize(*ty, &table.bytes()[r * row..(r + 1) * row], &mut vals)?;
+                    out.extend(vals.iter().map(|&v| f32_to_bf16_bits(v)));
+                }
+                return Ok(out);
+            }
             Store::Affine { heads, bits, group } => {
                 for &r in rows {
                     let r = r as i64;

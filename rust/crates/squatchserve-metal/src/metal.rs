@@ -791,7 +791,7 @@ impl MetalBackend {
             // The 8-wide reader also takes each row as whole 32-bit words.
             LinearWeight::Affine { group, bits, .. } => group % 8 == 0 && *bits != 7 && (k * bits) % 32 == 0,
             LinearWeight::Bf16(_) => true,
-            LinearWeight::Nvfp4 { .. } | LinearWeight::Quant { .. } => false,
+            LinearWeight::Nvfp4 { .. } | LinearWeight::Quant { .. } | LinearWeight::Gguf { .. } => false,
         };
         let small = n <= GEMV_MAX_ROWS && vec_ok;
         let grid = if small { (m.div_ceil(8), n.div_ceil(8)) } else { (m.div_ceil(64), n.div_ceil(64)) };
@@ -816,6 +816,7 @@ impl MetalBackend {
         match w {
             LinearWeight::Nvfp4 { .. } => return Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
             LinearWeight::Quant { .. } => return Err(Error::backend("integer (q8/q4) weights are not supported by the Metal backend")),
+            LinearWeight::Gguf { .. } => return Err(Error::backend("GGUF weights are supported by the Vulkan, ROCm and CPU backends, not Metal")),
             LinearWeight::Bf16(t) => {
                 if t.dtype != DType::BF16 {
                     return Err(Error::backend("linear: bf16 weight has the wrong dtype"));

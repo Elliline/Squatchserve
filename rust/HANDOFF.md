@@ -115,8 +115,12 @@ After editing kernels run `shaders/refresh-prebuilt.sh` /
 build on Halo (no nvcc): use `--exclude squatchserve-cuda` for workspace
 commands.
 
-**Run**: `--backend auto` picks ROCm, then Vulkan; `--backend vulkan`
-chooses Vulkan.
+**Run**: `--backend auto` picks Vulkan, then ROCm (since 2026-12-15:
+Vulkan writes faster in every mode); `--backend rocm` chooses ROCm. With
+the DFlash2 folder given (SQUATCHSERVE_DFLASH2) Vulkan drafts with DFlash2
+by default for greedy requests (sampled ones keep MTP unless
+SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED gives a block size), ROCm with MTP;
+SQUATCHSERVE_DRAFTER=mtp|dflash2 overrides.
 
 **Test**
 

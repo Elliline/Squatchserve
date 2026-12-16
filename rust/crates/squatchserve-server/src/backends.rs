@@ -14,11 +14,11 @@ pub fn compiled() -> Vec<&'static str> {
     if cfg!(feature = "cuda") {
         v.push("cuda");
     }
-    if cfg!(feature = "rocm") {
-        v.push("rocm");
-    }
     if cfg!(feature = "vulkan") {
         v.push("vulkan");
+    }
+    if cfg!(feature = "rocm") {
+        v.push("rocm");
     }
     if cfg!(feature = "metal") {
         v.push("metal");
@@ -46,10 +46,12 @@ fn make(name: &str) -> Result<Arc<dyn Backend>, String> {
 }
 
 /// Create the backend the setting asks for. "auto" tries the GPU backends
-/// in the order of `compiled()`: CUDA, then ROCm before Vulkan, measured on
-/// Halo (bf16 weights, one MTP draft): both write at the same speed (35-36
-/// tokens/s after a short prompt) and ROCm reads prompts faster (2,048
-/// tokens in 2.8 s against 3.1 s, 8,192 in 12.9 s against 15.6 s).
+/// in the order of `compiled()`: CUDA, then Vulkan before ROCm. Measured on
+/// Halo (2026-12-15, bf16 weights): Vulkan writes faster than ROCm in every
+/// mode (plain, MTP and DFlash2, chat and code) and uses far less CPU; ROCm
+/// still reads long prompts faster, and `--backend rocm` selects it.
+/// (Before 2026-12-15 ROCm came first: then both wrote at 35-36 tokens/s
+/// with one MTP draft and ROCm read 2,048 tokens in 2.8 s against 3.1 s.)
 pub fn create(setting: &str) -> Result<Arc<dyn Backend>, String> {
     if setting != "auto" {
         return make(setting);

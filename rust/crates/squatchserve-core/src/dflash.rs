@@ -323,6 +323,10 @@ fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usize) -> Resu
             let b0 = block[0];
             LinearWeight::Fp8Block { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n / b0, (vocab - tail) / b0, tail / b0)?, block: *block }
         }
+        // GGUF rows are independent byte rows: cut like any other rows
+        LinearWeight::Gguf { w, ty, out, inp } if *out == vocab && w.rows() == vocab => {
+            LinearWeight::Gguf { w: cut(w, n, vocab - tail, tail)?, ty: *ty, out: n + tail, inp: *inp }
+        }
         _ => return Ok(None),
     };
     Ok(Some((w, map)))

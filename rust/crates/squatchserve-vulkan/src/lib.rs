@@ -22,6 +22,7 @@ use device::{Arg, Gpu, VkBuf};
 use squatchserve_core::backend::*;
 use squatchserve_core::error::{Error, Result};
 use squatchserve_core::numerics::bf16_to_f32;
+use squatchserve_core::gguf::GgmlType;
 use squatchserve_core::safetensors::StDtype;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -39,6 +40,19 @@ pub struct VulkanBackend {
     /// address can't be mistaken for a new one): the row exponents for the
     /// matrix-unit kernel, or None when the weight's rows don't fit f16.
     wexp: Mutex<HashMap<usize, (Weak<dyn std::any::Any + Send + Sync>, Option<WeightExp>)>>,
+    /// An open `independent_linears` run, see `gemv_skip`.
+    indep: Mutex<Option<Indep>>,
+}
+
+/// A run of matrix-vector products on one input (`independent_linears`).
+struct Indep {
+    /// The thread that opened it (others' work is always ordered).
+    thread: std::thread::ThreadId,
+    /// `Gpu::pool_gives` when it opened.
+    gives: u64,
+    /// The last matrix-vector dispatch recorded in the run: its input
+    /// (address, rows) and `Gpu::recordings` just after it.
+    last: Option<((u64, usize), u64)>,
 }
 
 /// How a bf16 weight is held exactly in f16 for the matrix units.
@@ -79,6 +93,10 @@ struct PackedExperts {
     quant: (u32, usize),
     /// the same for down (the 4-bit format keeps down in FP8)
     down_quant: (u32, usize),
+    /// GGUF block types of gate, up and down, when the experts are GGUF
+    /// (then `quant`/`down_quant` are unused and the scale tables hold
+    /// copies of the weight pointers)
+    gguf: [Option<GgmlType>; 3],
 }
 
 impl PackedExperts {
@@ -92,6 +110,9 @@ impl PackedExperts {
     }
     /// sizes fit the tiled kernels (k % 16, FP8 blocks / scale groups of whole steps)
     fn tiled_ok(&self, q: (u32, usize)) -> bool {
+        if self.gguf[0].is_some() {
+            return false;
+        }
         if q.0 == 0 { self.block[1].is_multiple_of(16) } else { q.1.is_multiple_of(16) }
     }
 }
@@ -106,6 +127,37 @@ fn dsize(d: DType) -> usize {
 
 fn shape2(t: &Tensor) -> (usize, usize) {
     (t.rows(), t.cols())
+}
+
+/// Threads per output row of the GGUF kernels: one per 32-value piece up
+/// to a whole workgroup (short rows share subgroups; see kernels.comp).
+fn gguf_threads_per_row(k: usize) -> usize {
+    // SQUATCHSERVE_GGUF_TPR_DIV=d: d pieces per thread (an experiment knob; read once)
+    static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let d = *D.get_or_init(|| std::env::var("SQUATCHSERVE_GGUF_TPR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
+    (k / 32 / d).next_power_of_two().clamp(1, 256)
+}
+
+/// The kernel-name stem of a GGUF block type with GPU kernels.
+fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "ggq80",
+        GgmlType::Q4K => "ggq4k",
+        GgmlType::Q5K => "ggq5k",
+        GgmlType::Q6K => "ggq6k",
+        GgmlType::Iq4Xs => "ggiq4xs",
+        _ => return None,
+    })
+}
+
+/// Bytes per row of `k` values of a GGUF type with kernels; None unless
+/// rows are whole blocks and a whole number of the words the kernels read
+/// (4 bytes for Q8_0, 2 for the others).
+fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
+    gguf_kernel(ty)?;
+    let rb = ty.row_bytes(k as u64)? as usize;
+    // Q8_0 rows are read as 4-byte words
+    (rb.is_multiple_of(if ty == GgmlType::Q8_0 { 4 } else { 2 }) && k.is_multiple_of(32)).then_some(rb)
 }
 
 /// Rows per workgroup of the integer GEMVs: enough that a row's 16-byte
@@ -126,6 +178,29 @@ fn fp8_rows_per_group(m: usize) -> usize {
         512..=1023 => 2,
         1024..=2047 => 4,
         _ => 8,
+    }
+}
+
+/// Output rows per workgroup for the bf16 matrix-vector kernels (`gemv_n*`).
+/// A row's k range is split over the 8 / R subgroups that share it, 32 lanes
+/// each, 8 values (16 bytes) a lane a step. With one row per workgroup a row
+/// of k <= 1024 leaves most subgroups idle (k = 256, the hyper-connection
+/// mixes' up matrix: 7 of 8; Halo read it at 83 GB/s). So short rows get
+/// R = 8 / S, S = the subgroups the row actually fills. Each lane still
+/// reads exactly the same values as with R = 1 (with S * 32 * 8 >= k every
+/// lane does at most one step either way), and the parts are added in the
+/// same order with only the idle parts' +0.0 left out. So every row's
+/// result is what R = 1 gives, bit for bit, except that a result below the
+/// float32 range (|sum| < 2^-126, flushed to zero) may keep a -0.0 that R = 1
+/// turned into +0.0. R depends on k only, never on the number of input
+/// rows, so 1-8 rows still give each row exactly the same bits (what
+/// drafting needs).
+fn gemv_rows_per_group(k: usize) -> usize {
+    match k {
+        0..=256 => 8,
+        257..=512 => 4,
+        513..=1024 => 2,
+        _ => 1,
     }
 }
 
@@ -150,7 +225,7 @@ fn bytes_f32(v: &[f32]) -> Vec<u8> {
 impl VulkanBackend {
     /// Open the first Vulkan 1.3 GPU (or `SQUATCHSERVE_VULKAN_DEVICE=<index>`).
     pub fn new() -> Result<VulkanBackend> {
-        Ok(VulkanBackend { gpu: Gpu::new(SHADERS)?, wexp: Mutex::new(HashMap::new()) })
+        Ok(VulkanBackend { gpu: Gpu::new(SHADERS)?, wexp: Mutex::new(HashMap::new()), indep: Mutex::new(None) })
     }
 
     /// The device and memory in use, for logs.
@@ -198,6 +273,48 @@ impl VulkanBackend {
         self.gpu.dispatch(name, groups, args)
     }
 
+    /// Whether a matrix-vector dispatch reading `x` (`n` rows) and weights,
+    /// and writing only its own output, may go without the barrier before
+    /// it. Only when all of these hold:
+    /// - an `independent_linears` run is open, on this thread;
+    /// - the last thing recorded (nothing else since: `Gpu::recordings`
+    ///   unchanged) was a matrix-vector dispatch of this run reading the
+    ///   same `x` with the same rows;
+    /// - no pooled buffer has been handed back since the run opened.
+    ///
+    /// Then that earlier dispatch's barrier (or its own predecessor's, back
+    /// to the run's first, which always keeps its barrier) already orders
+    /// everything this one reads: `x`, written before that barrier, and the
+    /// weights, never written. Its output is fresh memory or a pooled buffer
+    /// handed back before the run opened, whose last users that barrier also
+    /// orders; the dispatches it may overlap only read `x` and weights and
+    /// write their own outputs. `gemv_recorded` notes a dispatch once it is
+    /// recorded.
+    fn gemv_skip(&self, x: u64, n: usize) -> bool {
+        let Ok(g) = self.indep.lock() else { return false };
+        let Some(r) = g.as_ref() else { return false };
+        r.thread == std::thread::current().id()
+            && self.gpu.pool_gives() == r.gives
+            && r.last == Some(((x, n), self.gpu.recordings()))
+    }
+
+    /// After a matrix-vector dispatch reading `x` was recorded (Ok).
+    fn gemv_recorded(&self, x: u64, n: usize) {
+        let Ok(mut g) = self.indep.lock() else { return };
+        if let Some(r) = g.as_mut().filter(|r| r.thread == std::thread::current().id()) {
+            r.last = Some(((x, n), self.gpu.recordings()));
+        }
+    }
+
+    /// A matrix-vector dispatch reading `x` (`n` rows), with the barrier
+    /// skipped when `gemv_skip` allows.
+    fn dispatch_gemv(&self, name: &str, groups: (u32, u32, u32), args: &[Arg], x: u64, n: usize) -> Result<()> {
+        let skip = self.gemv_skip(x, n);
+        self.gpu.dispatch_ordered(name, groups, args, !skip)?;
+        self.gemv_recorded(x, n);
+        Ok(())
+    }
+
     /// The push constants of an elementwise chain fused into a
     /// matrix-vector kernel (`epi_chain` in kernels.comp): count, then
     /// (op, constant) for 3 slots. None if the chain can't be fused.
@@ -238,12 +355,13 @@ impl VulkanBackend {
                 _ => "gemv_n8",
             };
             // One output row per workgroup, its k range split over all 8
-            // subgroups: measured fastest for every weight shape of the model
-            // (226-239 GB/s from memory on Halo).
+            // subgroups: measured fastest for long rows (226-239 GB/s from
+            // memory on Halo). Short rows pack more rows per workgroup.
+            let r = gemv_rows_per_group(k);
             let (e, fused) = Self::epi_or_none(epi);
-            let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(1)];
+            let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(w), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(r as u32)];
             args.extend(e);
-            self.launch(name, grid2(m), &args)?;
+            self.dispatch_gemv(name, grid2(m.div_ceil(r)), &args, x, n)?;
             return Ok(fused);
         }
         self.gemm(y, x, w, 0, n, m, k, [1, 1], None, false, (0, 0))?;
@@ -253,29 +371,31 @@ impl VulkanBackend {
     /// FP8 matrix-vector products, one per route: `out[r] = W_{experts[r]} · x[rows[r]]`.
     /// `rows`/`experts` are staged u32 arrays; `wtab`/`stab` per-expert pointer tables.
     #[allow(clippy::too_many_arguments)]
-    fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2]) -> Result<()> {
+    fn fp8_gemv(&self, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, wtab: u64, stab: u64, m: usize, k: usize, block: [usize; 2], ordered: bool) -> Result<()> {
         if routes == 0 {
             return Ok(());
         }
         if k.is_multiple_of(16) && block[1].is_multiple_of(16) && x_cols.is_multiple_of(8) {
             let r = fp8_rows_per_group(m);
-            return self.launch(
+            return self.gpu.dispatch_ordered(
                 "fp8_gemv",
                 (m.div_ceil(r) as u32, routes as u32, 1),
                 &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+                ordered,
             );
         }
-        self.launch(
+        self.gpu.dispatch_ordered(
             "fp8_route_gemv",
             (m.div_ceil(8) as u32, routes as u32, 1),
             &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32)],
+            ordered,
         )
     }
 
     /// One matrix-vector product per route with packed experts (FP8 or int4):
     /// `which` 0 gate, 1 up, 2 down.
     #[allow(clippy::too_many_arguments)]
-    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize) -> Result<()> {
+    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, ordered: bool) -> Result<()> {
         if routes == 0 {
             return Ok(());
         }
@@ -284,9 +404,32 @@ impl VulkanBackend {
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
             _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
         };
+        if let Some(ty) = pe.gguf[which] {
+            let stem = gguf_kernel(ty).expect("packed GGUF experts have kernels");
+            let rb = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv: GGUF rows of this size have no kernel"))?;
+            if !x_cols.is_multiple_of(8) {
+                return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
+            }
+            let tpr = gguf_threads_per_row(k);
+            let r = 256 / tpr;
+            // at most 65535 routes a dispatch (the grid's y limit); later
+            // chunks write other rows of `out`: no barrier between them
+            let mut s = 0;
+            while s < routes {
+                let c = (routes - s).min(65535);
+                self.gpu.dispatch_ordered(
+                    &format!("{stem}_route"),
+                    (m.div_ceil(r) as u32, c as u32, 1),
+                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(tpr as u32)],
+                    ordered && s == 0,
+                )?;
+                s += c;
+            }
+            return Ok(());
+        }
         let q = pe.quant_of(which);
         if q.0 == 0 {
-            return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block);
+            return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block, ordered);
         }
         if q.0 != 4 || q.1 != 32 {
             return Err(Error::backend(format!("expert_gemv: no kernel for {}-bit experts with groups of {}", q.0, q.1)));
@@ -295,10 +438,11 @@ impl VulkanBackend {
             return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
         }
         let r = quant_rows_per_group(k / 32);
-        self.launch(
+        self.gpu.dispatch_ordered(
             "qgemv4_route",
             (m.div_ceil(r) as u32, routes as u32, 1),
             &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::P(st.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(q.1 as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+            ordered,
         )
     }
 
@@ -611,6 +755,42 @@ impl VulkanBackend {
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
             LinearWeight::Affine { .. } => Err(Error::backend("MLX affine weights are only supported by the Metal and CPU backends")),
+            LinearWeight::Gguf { w, ty, inp, .. } => {
+                let stem = gguf_kernel(*ty).ok_or_else(|| Error::backend(format!("no Vulkan kernel for GGUF {} weights", ty.name())))?;
+                let rb = gguf_row_bytes(*ty, *inp).ok_or_else(|| Error::backend("linear: GGUF rows of this size have no kernel"))?;
+                if *inp != k || !k.is_multiple_of(8) {
+                    return Err(Error::backend("linear: GGUF weight doesn't match the input"));
+                }
+                let tpr = gguf_threads_per_row(k);
+                let r = 256 / tpr;
+                let wp = self.ptr(w)?;
+                if !wp.is_multiple_of(16) {
+                    return Err(Error::backend("linear: GGUF weight not 16-byte aligned"));
+                }
+                // up to 8 rows per dispatch (the prompt: chunks of 8)
+                let (e, fused) = Self::epi_or_none(epi);
+                let mut t = 0;
+                while t < n {
+                    let c = (n - t).min(GEMV_MAX_ROWS);
+                    let name = match c {
+                        1 => "n1",
+                        2 => "n2",
+                        3 | 4 => "n4",
+                        _ => "n8",
+                    };
+                    let (xc, yc) = (x + (t * k * 2) as u64, y + (t * m * 2) as u64);
+                    let mut args = vec![Arg::P(yc), Arg::P(xc), Arg::P(wp), Arg::U(c as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(tpr as u32)];
+                    args.extend(e);
+                    if n <= GEMV_MAX_ROWS {
+                        self.dispatch_gemv(&format!("{stem}_{name}"), grid2(m.div_ceil(r)), &args, x, n)?;
+                    } else {
+                        // chunks after the first touch other rows: no barrier
+                        self.gpu.dispatch_ordered(&format!("{stem}_{name}"), grid2(m.div_ceil(r)), &args, t == 0)?;
+                    }
+                    t += c;
+                }
+                Ok(fused)
+            }
             LinearWeight::Bf16(t) => {
                 if cm && let Some(we) = self.weight_exp(t)? {
                     let xe = self.row_scale(x, n, k)?;
@@ -638,7 +818,7 @@ impl VulkanBackend {
                     let rows: Vec<u32> = (0..n as u32).collect();
                     let rowb = self.stage(&bytes_u32(&rows))?;
                     let expb = self.stage(&bytes_u32(&vec![0u32; n]))?;
-                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block).map(|_| false);
+                    return self.fp8_gemv(y, x, k, rowb, expb, n, wp, sp, m, k, *block, true).map(|_| false);
                 }
                 self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, *block, None, true, (0, 0)).map(|_| false)
             }
@@ -662,7 +842,7 @@ impl VulkanBackend {
                     let (e, fused) = Self::epi_or_none(epi);
                     let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(*group as u32), Arg::U(r as u32)];
                     args.extend(e);
-                    self.launch(name, grid2(m.div_ceil(r)), &args)?;
+                    self.dispatch_gemv(name, grid2(m.div_ceil(r)), &args, x, n)?;
                     return Ok(fused);
                 }
                 self.gemm(y, x, self.ptr(w)?, self.ptr(scale)?, n, m, k, [1, 1], None, false, (*bits, *group)).map(|_| false)
@@ -672,7 +852,44 @@ impl VulkanBackend {
 }
 
 impl Backend for VulkanBackend {
-    /// 1-4 rows give each row exactly what it gets alone. Checked on the
+    /// Opens or closes a run of matrix-vector products whose barriers may
+    /// be skipped (see `gemv_skip`). Closing always forgets the run.
+    fn independent_linears(&self, on: bool) {
+        let mut g = self.indep.lock().unwrap_or_else(|e| e.into_inner());
+        *g = on.then(|| Indep { thread: std::thread::current().id(), gives: self.gpu.pool_gives(), last: None });
+    }
+
+    /// GPU time inside kernels since the last call (and since the last
+    /// `take_profile`), only while dispatches are timed
+    /// (SQUATCHSERVE_VK_PROFILE=1): for the per-part breakdown. Clears the
+    /// kernel table.
+    fn take_gpu_time(&self) -> Option<f64> {
+        if !self.gpu.profiling() {
+            return None;
+        }
+        Some(self.gpu.take_profile().iter().map(|p| p.2).sum::<f64>() / 1e3)
+    }
+
+    /// 1-8 rows give each row exactly what it gets alone (8 since
+    /// 2026-12-15, for DFlash2 blocks of 6 and 8; before that 4).
+    /// 5-8 rows, checked on the Halo on 2026-12-15: the linears use the
+    /// 8-row kernels (`gemv_n8`, `qgemv8_n8`/`qgemv4_n8`), the experts one
+    /// route per row (8 rows x top_k 8 = ROUTE_GEMV_MAX), and
+    /// `small_batches_are_batch_invariant` is bit for bit for 2-8 rows;
+    /// DFlash2 greedy text at blocks 3, 4, 6 and 8 is token-identical to
+    /// plain (dflash2_drafting_matches_plain_greedy). MTP is still checked
+    /// for 1-3 drafts only (its defaults draft 1); asking for 4-7 MTP drafts
+    /// now runs them (before, they were capped at 3).
+    ///
+    /// The 8-row promise assumes top_k <= 8 (8 rows x 8 routes =
+    /// ROUTE_GEMV_MAX; more routes take the grouped prompt path, which is
+    /// not row-invariant) and k % 8 == 0 for bf16 weights (else the tiled
+    /// GEMM). Qwen4-35B-A3B has top_k 8 (checked bit for bit with FP8
+    /// experts by `batch_invariance_moe` in small_batches_are_batch_invariant;
+    /// q8/q4 experts at 64 routes by the DFlash2 text test only); a model
+    /// with more experts per token needs this lowered to 64 / top_k.
+    ///
+    /// Earlier, 1-4 rows: Checked on the
     /// Halo (merge-dec6, 2026-12-06): greedy text with 1, 2 and 3 MTP
     /// drafts was token-identical to plain decoding with bf16 and q4
     /// weights (server bench `--mtp 1,2,3`; `mtp_drafting_matches_plain_greedy`
@@ -681,10 +898,9 @@ impl Backend for VulkanBackend {
     /// 4-row kernels (`gemv_n4` for bf16, `qgemv8_n4`/`qgemv4_n4` for q8/q4),
     /// fp8 and the experts one route per row (checked bit for bit by
     /// `small_batches_are_batch_invariant`); q8 and fp8 match by reading
-    /// the kernels, not by a run. It relies on top_k * 4 <= ROUTE_GEMV_MAX
-    /// and k % 8 == 0 (true for Qwen4-35B-A3B).
+    /// the kernels, not by a run (then: top_k * 4 <= ROUTE_GEMV_MAX).
     fn invariant_rows(&self) -> usize {
-        4
+        8
     }
 
     fn name(&self) -> &'static str {
@@ -717,7 +933,7 @@ impl Backend for VulkanBackend {
     fn load_weight(&self, w: &MappedWeight, dtype: DType) -> Result<Tensor> {
         let v = &w.view;
         let bytes: std::borrow::Cow<[u8]> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
             (StDtype::BF16, DType::F32) => std::borrow::Cow::Owned(bytes_f32(&v.to_f32()?)),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };
@@ -766,6 +982,8 @@ impl Backend for VulkanBackend {
         let mut kind: [Option<(u32, usize)>; 2] = [None, None];
         let mut fp8_block: Option<[usize; 2]> = None;
         let mut packable = true;
+        let mut gguf: [Option<GgmlType>; 3] = [None, None, None];
+        let mut gguf_seen = false;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
                 let (k, wt, sc) = match lw {
@@ -784,6 +1002,18 @@ impl Backend for VulkanBackend {
                         }
                         ((4, *group), w, scale)
                     }
+                    LinearWeight::Gguf { w, ty, out, inp } if gguf_kernel(*ty).is_some() => {
+                        if i == 0 && meta.is_none() {
+                            meta = Some((*out, *inp, [1, 1]));
+                        }
+                        gguf_seen = true;
+                        // the kernels read Q4_K/Q5_K/IQ4_XS rows in 16- and 8-byte pieces
+                        if *gguf[i].get_or_insert(*ty) != *ty || !self.ptr(w)?.is_multiple_of(16) {
+                            packable = false;
+                        }
+                        // the weight pointer stands in for the scale table
+                        ((0, 0), w, w)
+                    }
                     _ => {
                         packable = false;
                         continue;
@@ -799,8 +1029,19 @@ impl Backend for VulkanBackend {
         let quant = kind[0].unwrap_or((0, 0));
         let down_quant = kind[1].unwrap_or((0, 0));
         let meta = meta.map(|(i, h, b)| (i, h, fp8_block.unwrap_or(b)));
+        // all GGUF or none (and a GGUF set has all three types)
+        let all_gguf = gguf.iter().all(Option::is_some);
+        if gguf_seen && (!all_gguf || experts.iter().any(|e| [&e.gate, &e.up, &e.down].iter().any(|w| !matches!(w, LinearWeight::Gguf { .. })))) {
+            packable = false;
+        }
+        if all_gguf && packable {
+            let (i, h, _) = meta.expect("seen");
+            if gguf_row_bytes(gguf[0].unwrap(), h).is_none() || gguf_row_bytes(gguf[1].unwrap(), h).is_none() || gguf_row_bytes(gguf[2].unwrap(), i).is_none() {
+                packable = false;
+            }
+        }
         let packed = match (packable, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && ((quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (all_gguf || (quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<VkBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     let b = self.gpu.alloc(bytes.len(), false)?;
@@ -821,6 +1062,7 @@ impl Backend for VulkanBackend {
                     block,
                     quant,
                     down_quant,
+                    gguf,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -1234,18 +1476,19 @@ impl Backend for VulkanBackend {
         let g = self.gpu.alloc(r * inter * 2, true)?;
         let u = self.gpu.alloc(r * inter * 2, true)?;
         let a = self.gpu.alloc(r * inter * 2, true)?;
-        if r <= ROUTE_GEMV_MAX {
-            // Decoding: read the FP8 experts directly, one subgroup per output row.
+        if r <= ROUTE_GEMV_MAX || pe.gguf[0].is_some() {
+            // Decoding (and any GGUF reading): read the experts directly,
+            // one product per route.
             let rows: Vec<u32> = routes.iter().map(|rt| rt.token).collect();
             let exps: Vec<u32> = routes.iter().map(|rt| rt.expert).collect();
             let rowb = self.stage(&bytes_u32(&rows))?;
             let expb = self.stage(&bytes_u32(&exps))?;
             let ident: Vec<u32> = (0..r as u32).collect();
             let identb = self.stage(&bytes_u32(&ident))?;
-            self.expert_gemv(pe, 0, g.addr(), self.ptr(x)?, d, rowb, expb, r)?;
-            self.expert_gemv(pe, 1, u.addr(), self.ptr(x)?, d, rowb, expb, r)?;
+            self.expert_gemv(pe, 0, g.addr(), self.ptr(x)?, d, rowb, expb, r, true)?;
+            self.expert_gemv(pe, 1, u.addr(), self.ptr(x)?, d, rowb, expb, r, true)?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-            self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, expb, r)?;
+            self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, expb, r, true)?;
         } else {
             // Prompt reading, grouped: sort the routes by expert; one tiled
             // GEMM dispatch per projection covers every used expert.
@@ -1314,7 +1557,7 @@ impl Backend for VulkanBackend {
             (n as u32, 1, 1),
             &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
         )?;
-        let fast = d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && pe.tiled_ok(pe.quant) && pe.tiled_ok(pe.down_quant);
+        let fast = pe.gguf[0].is_none() && d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && pe.tiled_ok(pe.quant) && pe.tiled_ok(pe.down_quant);
         if r > ROUTE_GEMV_MAX && fast && ne <= 1024 {
             // Prompt reading: group the routes by expert on the GPU too.
             return self.moe_prompt_gpu(x, &rt, n, ne, top_k, pe);
@@ -1339,10 +1582,18 @@ impl Backend for VulkanBackend {
         let ident: Vec<u32> = (0..r as u32).collect();
         let identb = self.stage(&bytes_u32(&ident))?;
         let xp = self.ptr(x)?;
-        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r)?;
-        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r)?;
+        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r, true)?;
+        // No barrier before up: it reads what gate reads (x and the route
+        // table, both written before gate's barrier; the weights) and writes
+        // only u, allocated before gate's barrier; gate writes only g. Its
+        // safety rests on gate's barrier and on nothing between these two
+        // lines writing u, x or rt (keep it so: no fill of u, no route
+        // fix-up here, and gate and up on the same kernel path).
+        // (Another thread's work recorded in between is ordered by its own
+        // barrier and touches none of these.)
+        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, false)?;
         self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r)?;
+        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r, true)?;
         let out = self.act(&[n, d])?;
         self.launch(
             "moe_combine_fixed",

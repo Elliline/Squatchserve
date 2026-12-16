@@ -62,6 +62,8 @@ fn main() {
     let be = squatchserve_server::backends::create(&backend).unwrap_or_else(|e| panic!("backend {backend}: {e}"));
     let t = Instant::now();
     let mut engine = Engine::load(&dir, be, &LoadOptions { load_mtp: true, weights, ..Default::default() }).unwrap();
+    // measures MTP, whatever SQUATCHSERVE_DFLASH2 / _DRAFTER say
+    engine.drafter = squatchserve_core::engine::DrafterKind::Mtp;
     println!("# {backend}, weights {weights:?}, loaded in {:.1} s; invariant_rows {}", t.elapsed().as_secs_f64(), engine.model.backend.invariant_rows());
     let cancel = AtomicBool::new(false);
 

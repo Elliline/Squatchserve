@@ -654,6 +654,12 @@ impl Loader<'_> {
         let wname = format!("{prefix}.weight");
         let sname = format!("{}.weight_scale_inv", self.name(prefix));
         let v = self.ck.get(&self.name(&wname))?;
+        if let Some((ty, cols)) = self.ck.gguf_type(&self.name(&wname)) {
+            if cols != inp || v.shape.first() != Some(&out) {
+                return Err(Error::model(format!("{wname} is a GGUF {} [{}, {cols}], expected [{out}, {inp}]", ty.name(), v.shape[0])));
+            }
+            return Ok(LinearWeight::Gguf { w: self.be.load_weight(&MappedWeight { view: v }, DType::U8)?, ty, out, inp });
+        }
         if v.dtype == StDtype::U8 {
             return self.nvfp4(prefix, out, inp);
         }
@@ -926,7 +932,13 @@ impl Loader<'_> {
         let p = format!("model.language_model.layers.{layer}.ple");
         let hc = c.hc_hidden();
         Ok(PleWeights {
-            table: if self.mlx { NgramTable::load_mlx(self.ck, c, layer, ple_index)? } else { NgramTable::load(self.ck, c, layer, ple_index)? },
+            table: if self.mlx {
+                NgramTable::load_mlx(self.ck, c, layer, ple_index)?
+            } else if self.ck.is_gguf() {
+                NgramTable::load_gguf(self.ck, c, layer, ple_index)?
+            } else {
+                NgramTable::load(self.ck, c, layer, ple_index)?
+            },
             key: self.linear(&format!("{p}.key_proj"), hc, c.ple_embed_dim)?,
             value: self.linear(&format!("{p}.value_proj"), c.hidden_size, c.ple_embed_dim)?,
             norm_key: self.norm_unit(&format!("{p}.norm_key"), hc)?,
@@ -1109,7 +1121,14 @@ impl Model {
         if opts.weights.quant().is_some() && matches!(backend.name(), "cuda" | "metal") {
             return Err(Error::invalid(format!("--weights {} is not supported by the {} backend yet; use bf16 or fp8", opts.weights.name(), backend.name())));
         }
-        let ck = Checkpoint::open_dir(dir)?;
+        let ck = match crate::gguf_qwen4::find_gguf(dir)? {
+            // a GGUF (with Qwen's config.json and tokenizer next to it)
+            Some(_) if matches!(backend.name(), "cuda" | "metal") => {
+                return Err(Error::invalid(format!("GGUF weights are not supported by the {} backend yet", backend.name())));
+            }
+            Some(first) => crate::gguf_qwen4::checkpoint(&crate::gguf::GgufModel::open(&first)?, &cfg)?,
+            None => Checkpoint::open_dir(dir)?,
+        };
         let be: &dyn Backend = backend.as_ref();
         let mlx = !ck.contains("model.language_model.embed_tokens.weight") && ck.contains("model.embed_tokens.weight");
         // the cache of converted weights (lossy formats only)

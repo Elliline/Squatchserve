@@ -151,6 +151,8 @@ impl Drop for VkBuf {
 
 pub struct Pool {
     free: Mutex<(HashMap<u64, Vec<(Arc<Chunk>, u64)>>, u64)>,
+    /// Buffers handed back so far (see `Gpu::pool_gives`).
+    gives: std::sync::atomic::AtomicU64,
 }
 
 impl Pool {
@@ -161,6 +163,7 @@ impl Pool {
         Some(r)
     }
     fn give(&self, chunk: Arc<Chunk>, off: u64, bytes: u64) {
+        self.gives.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut f) = self.free.lock()
             && f.1 + bytes <= POOL_LIMIT {
                 f.1 += bytes;
@@ -216,6 +219,8 @@ struct Stream {
     stage_busy: Vec<Arc<Chunk>>,
     /// Kernel launches recorded so far.
     pub launches: u64,
+    /// Commands of any kind recorded so far (see `Gpu::recordings`).
+    recordings: u64,
     /// GPU timestamps around every dispatch (SQUATCHSERVE_VK_PROFILE=1).
     prof: Option<Profiler>,
 }
@@ -464,7 +469,7 @@ impl Gpu {
             }
             Ok(Gpu {
                 sh: sh.clone(),
-                pool: Arc::new(Pool { free: Mutex::new((HashMap::new(), 0)) }),
+                pool: Arc::new(Pool { free: Mutex::new((HashMap::new(), 0)), gives: std::sync::atomic::AtomicU64::new(0) }),
                 bump: Mutex::new(None),
                 stream: Mutex::new(Stream {
                     pool: cpool,
@@ -477,6 +482,7 @@ impl Gpu {
                     stage_used: 0,
                     stage_busy: Vec::new(),
                     launches: 0,
+                    recordings: 0,
                     prof,
                 }),
                 pipes,
@@ -573,6 +579,8 @@ impl Gpu {
     // ------------------------------------------------------------ recording
 
     fn begin(&self, s: &mut Stream) -> Result<vk::CommandBuffer> {
+        // every recording (dispatch, copy, fill, upload) starts here
+        s.recordings += 1;
         if let Some(c) = s.cur {
             return Ok(c);
         }
@@ -710,12 +718,38 @@ impl Gpu {
         v
     }
 
+    /// Whether dispatches are being timed (SQUATCHSERVE_VK_PROFILE=1 on a
+    /// queue with timestamps).
+    pub fn profiling(&self) -> bool {
+        self.stream.lock().map(|s| s.prof.is_some()).unwrap_or(false)
+    }
+
+    /// Commands of any kind recorded so far: unchanged between two calls
+    /// means nothing was recorded in between.
+    pub fn recordings(&self) -> u64 {
+        self.stream.lock().map(|s| s.recordings).unwrap_or(u64::MAX)
+    }
+
     pub fn launches(&self) -> u64 {
         self.stream.lock().map(|s| s.launches).unwrap_or(0)
     }
 
+    /// Pooled buffers handed back so far. While this hasn't moved, no buffer
+    /// that recorded work may still read has been handed out again.
+    pub fn pool_gives(&self) -> u64 {
+        self.pool.gives.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Record one dispatch of `name` with `groups` workgroups.
     pub fn dispatch(&self, name: &str, groups: (u32, u32, u32), args: &[Arg]) -> Result<()> {
+        self.dispatch_ordered(name, groups, args, true)
+    }
+
+    /// `dispatch`, with `ordered` false: no barrier before it, so it may run
+    /// alongside the dispatches recorded just before it (since their last
+    /// barrier). Only for a dispatch that reads nothing those wrote and
+    /// writes nothing they read or write (see `VulkanBackend::gemv_skip`).
+    pub fn dispatch_ordered(&self, name: &str, groups: (u32, u32, u32), args: &[Arg], ordered: bool) -> Result<()> {
         let (&kname, &(pipe, layout)) = self.pipes.get_key_value(name).ok_or_else(|| Error::backend(format!("no shader {name}")))?;
         let mg = self.sh.max_groups;
         if groups.0 > mg[0] || groups.1 > mg[1] || groups.2 > mg[2] {
@@ -738,7 +772,9 @@ impl Gpu {
         // the middle of an op, would free staging memory the op still uses;
         // dispatches past the pool's size are simply not timed)
         let cmd = self.begin(&mut s)?;
-        self.barrier(cmd);
+        if ordered {
+            self.barrier(cmd);
+        }
         // SAFETY: recording under the lock; the push-constant range covers PUSH_BYTES;
         // query indices are below the pool size.
         unsafe {

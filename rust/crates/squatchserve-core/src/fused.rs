@@ -36,16 +36,35 @@ pub struct HcParams<'a> {
 ///   `m = rb(silu(rb(rb(normed·downᵀ) / S)))` (the division is `Scale(1/S)`),
 ///   `u = rb(sigmoid(rb(m·upᵀ)))`, `x = hc_mix(normed, u)`;
 /// - `iw [n, S]` (if `inject`): `rb(2 · rb(sigmoid(rb(rb(normed·injectᵀ) / S))))`.
+/// Runs `f`, a run of linears on one shared input, between
+/// `Backend::independent_linears(true)` and `(false)` (switched off again
+/// whatever `f` returns). The linears are issued in the same order as
+/// written; only the backend's ordering between them may relax.
+fn independent<B: Backend + ?Sized, T>(be: &B, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// Closes the run however `f` ends (also on a panic).
+    struct Close<'a, B: Backend + ?Sized>(&'a B);
+    impl<B: Backend + ?Sized> Drop for Close<'_, B> {
+        fn drop(&mut self) {
+            self.0.independent_linears(false);
+        }
+    }
+    be.independent_linears(true);
+    let _close = Close(be);
+    f()
+}
+
 pub fn hc_read<B: Backend + ?Sized>(be: &B, hs: &Tensor, p: &HcParams) -> Result<(Tensor, Option<Tensor>)> {
     let s = p.streams as f32;
     let normed = be.rms_norm(hs, p.norm, p.dim, p.eps, true)?;
     // inject weights next to `down` (both read only `normed`, so a device
     // that overlaps independent work runs them together)
-    let iw = match p.inject {
-        Some(inj) => Some(be.linear_unary(&normed, inj, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?),
-        None => None,
-    };
-    let m = be.linear_unary(&normed, p.down, &[Unary::Scale(1.0 / s), Unary::Silu])?;
+    let (iw, m) = independent(be, || {
+        let iw = match p.inject {
+            Some(inj) => Some(be.linear_unary(&normed, inj, &[Unary::Scale(1.0 / s), Unary::Sigmoid, Unary::Scale(2.0)])?),
+            None => None,
+        };
+        Ok((iw, be.linear_unary(&normed, p.down, &[Unary::Scale(1.0 / s), Unary::Silu])?))
+    })?;
     let u = be.linear_unary(&m, p.up, &[Unary::Sigmoid])?;
     let x = be.hc_mix(&normed, &u, p.streams)?;
     Ok((x, iw))
@@ -75,10 +94,7 @@ pub struct DeltaNetParams<'a> {
 /// `x·in_aᵀ`, `x·in_bᵀ`, the delta rule over the recurrent state, the gated
 /// norm with `z = x·in_zᵀ`, then `out`. Updates both states.
 pub fn deltanet<B: Backend + ?Sized>(be: &B, x: &Tensor, p: &DeltaNetParams, conv_state: &Tensor, rec: &Tensor) -> Result<Tensor> {
-    let qkv = be.linear(x, p.in_qkv)?;
-    let z = be.linear(x, p.in_z)?;
-    let b = be.linear(x, p.in_b)?;
-    let a = be.linear(x, p.in_a)?;
+    let (qkv, z, b, a) = independent(be, || Ok((be.linear(x, p.in_qkv)?, be.linear(x, p.in_z)?, be.linear(x, p.in_b)?, be.linear(x, p.in_a)?)))?;
     let (g, beta) = be.deltanet_gates(&a, &b, p.a_log, p.dt_bias)?;
     let qkv = be.conv1d_causal(&qkv, p.conv, conv_state, 1, true)?;
     let o = be.delta_rule(&qkv, &g, &beta, rec, p.hk, p.hv, p.dk, p.dv)?;
@@ -145,11 +161,10 @@ pub struct MoeParams<'a> {
 pub fn moe<B: Backend + ?Sized>(be: &B, x: &Tensor, p: &MoeParams) -> Result<Tensor> {
     // the shared expert's input projections first, next to the router (all
     // read only x; a device that overlaps independent work runs them together)
-    let sg = be.linear_unary(x, p.sh_gate_w, &[Unary::Sigmoid])?;
-    let sh_g = be.linear(x, p.sh_gate)?;
-    let sh_u = be.linear(x, p.sh_up)?;
+    let (sg, sh_g, sh_u, logits) = independent(be, || {
+        Ok((be.linear_unary(x, p.sh_gate_w, &[Unary::Sigmoid])?, be.linear(x, p.sh_gate)?, be.linear(x, p.sh_up)?, be.linear(x, p.router)?))
+    })?;
     // routing on the host or the device (`Backend::moe_routed`), then the experts
-    let logits = be.linear(x, p.router)?;
     if logits.rows() != x.rows() {
         return Err(crate::error::Error::backend("router output has the wrong shape"));
     }
@@ -236,10 +251,7 @@ pub fn attn_project<B: Backend + ?Sized>(
     let n = positions.len();
     // all four projections first: they only read x, so a device that
     // overlaps independent work runs them together
-    let qg = be.linear(x, p.q)?;
-    let kl = be.linear(x, p.k)?;
-    let v = be.linear(x, p.v)?;
-    let qk = be.linear(x, p.idx_qk)?;
+    let (qg, kl, v, qk) = independent(be, || Ok((be.linear(x, p.q)?, be.linear(x, p.k)?, be.linear(x, p.v)?, be.linear(x, p.idx_qk)?)))?;
     let q = be.strided_cols(&qg, h, 2 * hd, 0, hd)?;
     let gate = be.strided_cols(&qg, h, 2 * hd, hd, hd)?;
     let q = be.rms_norm(&q, p.q_norm, hd, eps, true)?;

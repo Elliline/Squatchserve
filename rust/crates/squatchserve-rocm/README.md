@@ -28,7 +28,8 @@ Every `Backend` op is implemented. On Halo:
   are the CUDA backend's (`crates/squatchserve-cuda/kernels/kernels.cu`),
   ported to HIP; the decoding kernels below are ports of the Vulkan ones.
 - **Decoding** (up to 8 rows): `gemv_n{1,2,4,8}` (one output row per
-  block of 256, its k range split over all 8 waves, 16-byte loads),
+  block of 256, its k range split over all 8 waves, 16-byte loads; rows of
+  1,024 values or fewer pack 2, 4 or 8 rows per block),
   `fp8_gemv` for the experts (16 FP8 weights per load, each turned into its
   exact bf16 `rb(fp8 × scale)`), and routing on the GPU (`moe_route`, an
   override of `Backend::moe_routed`) so decoding never reads the router

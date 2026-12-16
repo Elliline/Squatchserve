@@ -17,6 +17,7 @@ pub const KERNELS: &[&str] = &[
     "qgemv8_n1", "qgemv8_n2", "qgemv8_n4", "qgemv8_n8", "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "qgemv4_route",
     "gemm_t64d", "moe_count", "moe_plan", "moe_scatter", "flash_attn",
     "gemm_cm", "gemm_cmq", "gemm_cmg", "gemm_cmd", "row_scale", "block_scale",
+    "ggq80_n1", "ggq80_n2", "ggq80_n4", "ggq80_n8", "ggq4k_n1", "ggq4k_n2", "ggq4k_n4", "ggq4k_n8", "ggq5k_n1", "ggq5k_n2", "ggq5k_n4", "ggq5k_n8", "ggq6k_n1", "ggq6k_n2", "ggq6k_n4", "ggq6k_n8", "ggiq4xs_n1", "ggiq4xs_n2", "ggiq4xs_n4", "ggiq4xs_n8", "ggq80_route", "ggq4k_route", "ggq5k_route", "ggq6k_route", "ggiq4xs_route",
 ];
 
 fn main() {

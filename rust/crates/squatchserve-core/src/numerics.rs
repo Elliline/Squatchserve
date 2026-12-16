@@ -28,6 +28,25 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
     ((bits.wrapping_add(rounding_bias)) >> 16) as u16
 }
 
+/// An IEEE half (binary16) bit pattern as float32 (exact, subnormals included).
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let man = (h & 0x3FF) as u32;
+    let bits = match (exp, man) {
+        (0, 0) => sign,
+        (0, m) => {
+            // subnormal: m * 2^-24, exact in float32
+            let v = m as f32 * f32::from_bits(0x3380_0000);
+            return if sign != 0 { -v } else { v };
+        }
+        (31, 0) => sign | 0x7F80_0000,
+        (31, m) => sign | 0x7FC0_0000 | (m << 13),
+        (e, m) => sign | ((e + 112) << 23) | (m << 13),
+    };
+    f32::from_bits(bits)
+}
+
 /// bfloat16 bits -> float32 (exact).
 #[inline(always)]
 pub fn bf16_to_f32(b: u16) -> f32 {

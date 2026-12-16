@@ -22,6 +22,7 @@ use ffi::*;
 use squatchserve_core::backend::*;
 use squatchserve_core::error::{Error, Result};
 use squatchserve_core::numerics::bf16_to_f32;
+use squatchserve_core::gguf::GgmlType;
 use squatchserve_core::safetensors::StDtype;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
@@ -155,6 +156,10 @@ struct PackedExperts {
     quant: (u32, usize),
     /// the same for down (the 4-bit format keeps down in FP8)
     down_quant: (u32, usize),
+    /// GGUF block types of gate, up and down, when the experts are GGUF
+    /// (then `quant`/`down_quant` are unused and the scale tables hold
+    /// copies of the weight pointers)
+    gguf: [Option<GgmlType>; 3],
 }
 
 impl PackedExperts {
@@ -194,7 +199,33 @@ pub struct RocmBackend {
     device_name: String,
     /// Per-kernel times (SQUATCHSERVE_ROCM_PROFILE=1), see `take_profile`.
     profile: Option<Mutex<HashMap<&'static str, (u64, f64)>>>,
+    /// GPU-side kernel times from HIP events (SQUATCHSERVE_ROCM_PROFILE=gpu),
+    /// see `take_profile`. For speed work only.
+    events: Option<Mutex<EventProf>>,
 }
+
+/// Start and stop events stamped by every launch (hipExtModuleLaunchKernel), read
+/// back in `take_profile`: nothing waits between launches, so the times are
+/// the kernels' own and the gaps between them.
+#[derive(Default)]
+struct EventProf {
+    /// Created events, reused across `take_profile` calls (two per launch).
+    pool: Vec<hipEvent_t>,
+    /// Kernels launched since the last `take_profile`, in order.
+    names: Vec<&'static str>,
+    /// The event calls (always Some once created).
+    api: Option<&'static ProfApi>,
+    /// Launches past `EVENT_LAUNCHES_MAX` since the last `take_profile` (untimed).
+    skipped: u64,
+}
+
+/// Launches timed between two `take_profile` calls at most (two events
+/// each); later ones run untimed, so a long run can't grow the pool forever.
+const EVENT_LAUNCHES_MAX: usize = 1 << 18;
+
+// SAFETY: HIP events are process-wide handles, usable from any thread; the
+// pool is only touched under its Mutex.
+unsafe impl Send for EventProf {}
 
 #[derive(Clone, Copy)]
 enum Arg {
@@ -220,6 +251,7 @@ const FUNCS: &[&str] = &[
     "qgemv4_n1", "qgemv4_n2", "qgemv4_n4", "qgemv4_n8", "gemm_t128", "gemm_t64", "qgemv4_route",
     "wmma_bf16", "wmma_fp8", "wmma_q8", "wmma_q4", "wmma_fp8_dual", "wmma_q4_dual",
     "moe_count", "moe_plan", "moe_scatter", "flash_attn", "dn_qk_norm", "dn_scan",
+    "ggq80_n1", "ggq80_n2", "ggq80_n4", "ggq80_n8", "ggq4k_n1", "ggq4k_n2", "ggq4k_n4", "ggq4k_n8", "ggq5k_n1", "ggq5k_n2", "ggq5k_n4", "ggq5k_n8", "ggq6k_n1", "ggq6k_n2", "ggq6k_n4", "ggq6k_n8", "ggiq4xs_n1", "ggiq4xs_n2", "ggiq4xs_n4", "ggiq4xs_n8", "ggq80_route", "ggq4k_route", "ggq5k_route", "ggq6k_route", "ggiq4xs_route",
 ];
 
 /// The matrix-core (WMMA) kernels exist for RDNA3 targets (gfx11xx; Halo is
@@ -239,9 +271,63 @@ const FLASH_MIN_ROWS: usize = 16;
 /// Largest number of routes the FP8 GEMV path handles (more: grouped by expert).
 const ROUTE_GEMV_MAX: usize = 64;
 
+/// Output rows per block for the bf16 matrix-vector kernels (`gemv_n*`).
+/// A row's k range is split over the 8 / R warps that share it, 32 lanes
+/// each, 8 values a lane a step. With one row per block, a row of k <= 1024
+/// leaves most warps idle (k = 256, the hyper-connection mixes' up matrix: 7
+/// of 8; Halo read it at 67 GB/s). So short rows get R = 8 / S, S = the warps
+/// the row actually fills. Each thread still reads exactly the values it
+/// reads with R = 1 (every lane does at most one step either way), and the
+/// warps' parts are added in the same order with only the idle warps' +0.0
+/// left out: every row's result is bit for bit what R = 1 gives (HIP keeps
+/// IEEE denormals here, so no part can be a flushed -0.0). R depends on k
+/// only, so 1-8 rows still give each row the same bits.
+fn gemv_rows_per_block(k: usize) -> usize {
+    match k {
+        0..=256 => 8,
+        257..=512 => 4,
+        513..=1024 => 2,
+        _ => 1,
+    }
+}
+
 /// `n` blocks as a 2-D grid (the kernels number them `y * width + x`).
 fn grid2(n: usize) -> (u32, u32) {
     if n <= 65535 { (n.max(1) as u32, 1) } else { (65535, n.div_ceil(65535) as u32) }
+}
+
+/// `name` as the kernel table's own (static) string; "" (no such kernel:
+/// the launch then fails with "no kernel") if it isn't there.
+fn kernel_name(name: &str) -> &'static str {
+    FUNCS.iter().copied().find(|f| *f == name).unwrap_or("")
+}
+
+/// The kernel-name stem of a GGUF block type with GPU kernels.
+fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "ggq80",
+        GgmlType::Q4K => "ggq4k",
+        GgmlType::Q5K => "ggq5k",
+        GgmlType::Q6K => "ggq6k",
+        GgmlType::Iq4Xs => "ggiq4xs",
+        _ => return None,
+    })
+}
+
+/// Bytes per row of `k` values of a GGUF type with kernels; None unless
+/// rows are whole blocks and a whole number of the words the kernels read
+/// (4 bytes for Q8_0, 2 for the others).
+fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
+    gguf_kernel(ty)?;
+    let rb = ty.row_bytes(k as u64)? as usize;
+    // Q8_0 rows are read as 4-byte words
+    (rb.is_multiple_of(if ty == GgmlType::Q8_0 { 4 } else { 2 }) && k.is_multiple_of(32)).then_some(rb)
+}
+
+/// Threads per output row of the GGUF kernels: one per 32-value piece up
+/// to a whole block (short rows share waves; see kernels.hip).
+fn gguf_threads_per_row(k: usize) -> usize {
+    (k / 32).next_power_of_two().clamp(1, 256)
 }
 
 /// Rows per block of the integer GEMVs: enough that a row's 16-byte chunks
@@ -307,7 +393,15 @@ impl RocmBackend {
             let mut ring: *mut c_void = std::ptr::null_mut();
             check(hipHostMalloc(&mut ring, STAGING_BYTES, 0), "pinned staging memory")?;
             let staging = Mutex::new(Staging { base: ring as usize, cap: STAGING_BYTES, off: 0 });
-            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())) })
+            Ok(RocmBackend { staging, h: Handles { ordinal, _module: module, blas, funcs }, pool, lock: Mutex::new(()), device_name, profile: std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(HashMap::new())), events: (std::env::var("SQUATCHSERVE_ROCM_PROFILE").is_ok_and(|v| v == "gpu"))
+                .then(|| match profile_api() {
+                    Some(api) => Some(Mutex::new(EventProf { api: Some(api), ..Default::default() })),
+                    None => {
+                        eprintln!("SQUATCHSERVE_ROCM_PROFILE=gpu: this HIP runtime has no event timing calls; not timing");
+                        None
+                    }
+                })
+                .flatten() })
         }
     }
 
@@ -421,6 +515,31 @@ impl RocmBackend {
             unsafe { hipDeviceSynchronize() };
             std::time::Instant::now()
         });
+        if let Some(mut ep) = self.events.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).filter(|ep| {
+            ep.names.len() < EVENT_LAUNCHES_MAX
+        }) {
+            let api = ep.api.ok_or_else(|| Error::backend("profile events without the HIP event calls"))?;
+            let i = 2 * ep.names.len();
+            while ep.pool.len() < i + 2 {
+                let mut e = std::ptr::null_mut();
+                // SAFETY: creates an event into a local out-pointer.
+                check(unsafe { (api.hipEventCreate)(&mut e) }, "profile event")?;
+                ep.pool.push(e);
+            }
+            let gx = grid.0.max(1).checked_mul(block).ok_or_else(|| Error::backend(format!("{name}: grid too large to time")))?;
+            // SAFETY: as for hipModuleLaunchKernel below (same function and
+            // arguments; the work size is in threads); the two events are
+            // live pool events, stamped by the dispatch itself.
+            check(
+                unsafe { (api.hipExtModuleLaunchKernel)(f, gx, grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut(), ep.pool[i], ep.pool[i + 1], 0) },
+                name,
+            )?;
+            ep.names.push(name);
+            return Ok(());
+        }
+        if let Some(m) = &self.events {
+            m.lock().unwrap_or_else(|e| e.into_inner()).skipped += 1;
+        }
         check(
             unsafe { hipModuleLaunchKernel(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
             name,
@@ -439,7 +558,55 @@ impl RocmBackend {
     /// GPU time per kernel since the last call (needs
     /// `SQUATCHSERVE_ROCM_PROFILE=1`, which waits after every launch):
     /// (kernel, launches, seconds), largest first.
+    ///
+    /// With `SQUATCHSERVE_ROCM_PROFILE=gpu` the times come from HIP events
+    /// instead (nothing waits between launches), and one extra line is
+    /// added: `(gap between kernels)`, the GPU-side time from one kernel's
+    /// end to the next one's start. That includes any copy, fill or rocBLAS
+    /// call queued in between (those are not launches, so not timed apart).
     pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
+        if let Some(m) = &self.events {
+            let mut ep = m.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tab: HashMap<&'static str, (u64, f64)> = HashMap::new();
+            let n = ep.names.len();
+            let Some(api) = ep.api else { return Vec::new() };
+            if n > 0 {
+                // SAFETY: the last recorded event; waits for every launch before it.
+                unsafe { (api.hipEventSynchronize)(ep.pool[2 * n - 1]) };
+            }
+            let mut failed = 0u64;
+            let mut secs = |a: hipEvent_t, b: hipEvent_t| {
+                let mut t = 0f32;
+                // SAFETY: two recorded, completed events from the pool.
+                if unsafe { (api.hipEventElapsedTime)(&mut t, a, b) } != 0 {
+                    failed += 1;
+                }
+                t as f64 / 1e3
+            };
+            for i in 0..n {
+                let k = secs(ep.pool[2 * i], ep.pool[2 * i + 1]);
+                let e = tab.entry(ep.names[i]).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += k;
+                if i > 0 {
+                    let g = secs(ep.pool[2 * i - 1], ep.pool[2 * i]);
+                    let e = tab.entry("(gap between kernels)").or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += g;
+                }
+            }
+            if ep.skipped > 0 {
+                tab.insert("(launches not timed: over the cap)", (ep.skipped, 0.0));
+            }
+            if failed > 0 {
+                tab.insert("(event reads failed, counted as 0)", (failed, 0.0));
+            }
+            ep.names.clear();
+            ep.skipped = 0;
+            let mut v: Vec<_> = tab.into_iter().map(|(k, (c, s))| (k, c, s)).collect();
+            v.sort_by(|a, b| b.2.total_cmp(&a.2));
+            return v;
+        }
         let Some(p) = &self.profile else { return Vec::new() };
         let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<_> = p.drain().map(|(k, (n, s))| (k, n, s)).collect();
@@ -729,6 +896,28 @@ impl RocmBackend {
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
             _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
         };
+        if let Some(ty) = pe.gguf[which] {
+            let stem = gguf_kernel(ty).expect("packed GGUF experts have kernels");
+            let rb = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv: GGUF rows of this size have no kernel"))?;
+            if !x_cols.is_multiple_of(8) {
+                return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
+            }
+            let tpr = gguf_threads_per_row(k);
+            let r = 256 / tpr;
+            // at most 65535 routes a launch (the grid's y limit)
+            let mut s = 0;
+            while s < routes {
+                let c = (routes - s).min(65535);
+                self.launch(
+                    kernel_name(&format!("{stem}_route")),
+                    (m.div_ceil(r) as u32, c as u32),
+                    256,
+                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.ptr), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(x_cols as i32), Arg::I(tpr as i32)],
+                )?;
+                s += c;
+            }
+            return Ok(());
+        }
         let q = pe.quant_of(which);
         if q.0 == 0 {
             return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.ptr, st.ptr, m, k, pe.block);
@@ -805,6 +994,36 @@ impl RocmBackend {
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
             LinearWeight::Affine { .. } => Err(Error::backend("MLX affine weights are only supported by the Metal and CPU backends")),
+            LinearWeight::Gguf { w, ty, inp, .. } => {
+                let stem = gguf_kernel(*ty).ok_or_else(|| Error::backend(format!("no ROCm kernel for GGUF {} weights", ty.name())))?;
+                let rb = gguf_row_bytes(*ty, *inp).ok_or_else(|| Error::backend("linear: GGUF rows of this size have no kernel"))?;
+                if *inp != k || !k.is_multiple_of(8) {
+                    return Err(Error::backend("linear: GGUF weight doesn't match the input"));
+                }
+                let tpr = gguf_threads_per_row(k);
+                let r = 256 / tpr;
+                let wp = self.ptr(w)?;
+                if !wp.is_multiple_of(16) {
+                    return Err(Error::backend("linear: GGUF weight not 16-byte aligned"));
+                }
+                let (e, fused) = Self::epi_args(epi);
+                // up to 8 rows per launch (the prompt: chunks of 8)
+                let mut t = 0;
+                while t < n {
+                    let c = (n - t).min(GEMV_MAX_ROWS);
+                    let name = match c {
+                        1 => "n1",
+                        2 => "n2",
+                        3 | 4 => "n4",
+                        _ => "n8",
+                    };
+                    let mut args = vec![Arg::P(y + (t * m * 2) as u64), Arg::P(x + (t * k * 2) as u64), Arg::P(wp), Arg::I(c as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(tpr as i32)];
+                    args.extend(e.clone());
+                    self.launch(kernel_name(&format!("{stem}_{name}")), grid2(m.div_ceil(r)), 256, &args)?;
+                    t += c;
+                }
+                Ok(fused)
+            }
             LinearWeight::Bf16(t) if n <= GEMV_MAX_ROWS && k.is_multiple_of(8) => {
                 let name = match n {
                     1 => "gemv_n1",
@@ -813,9 +1032,11 @@ impl RocmBackend {
                     _ => "gemv_n8",
                 };
                 let (e, fused) = Self::epi_args(epi);
+                let r = gemv_rows_per_block(k);
                 let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(self.ptr(t)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)];
                 args.extend(e);
-                self.launch(name, grid2(m), 256, &args)?;
+                args.push(Arg::I(r as i32));
+                self.launch(name, grid2(m.div_ceil(r)), 256, &args)?;
                 Ok(fused)
             }
             LinearWeight::Bf16(t) => self.gemm(x, n, k, self.ptr(t)?, m, y).map(|_| false),
@@ -873,6 +1094,14 @@ impl Drop for RocmBackend {
         unsafe {
             hipSetDevice(self.h.ordinal);
             hipDeviceSynchronize();
+            if let Some(m) = &self.events {
+                let ep = m.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(api) = ep.api {
+                    for &e in &ep.pool {
+                        (api.hipEventDestroy)(e);
+                    }
+                }
+            }
             rocblas_destroy_handle(self.h.blas);
             if let Ok(st) = self.staging.lock() {
                 hipHostFree(st.base as *mut c_void);
@@ -886,7 +1115,34 @@ fn shape2(t: &Tensor) -> (usize, usize) {
 }
 
 impl Backend for RocmBackend {
-    /// 1-4 rows give each row exactly what it gets alone. Checked on the
+    /// GPU time inside kernels since the last call (and since the last
+    /// `take_profile`), only with SQUATCHSERVE_ROCM_PROFILE=gpu: for the
+    /// per-part breakdown. Clears the kernel table.
+    fn take_gpu_time(&self) -> Option<f64> {
+        self.events.as_ref()?;
+        Some(self.take_profile().iter().filter(|e| !e.0.starts_with('(')).map(|e| e.2).sum())
+    }
+
+    /// 1-8 rows give each row exactly what it gets alone (8 since
+    /// 2026-12-15, for DFlash2 blocks of 6 and 8; before that 4).
+    /// 5-8 rows, checked on the Halo on 2026-12-15: the linears use the
+    /// 8-row kernels (`gemv_n8`, `qgemv8_n8`/`qgemv4_n8`), the experts one
+    /// route per row (8 rows x top_k 8 = ROUTE_GEMV_MAX), and
+    /// `small_batches_are_batch_invariant` is bit for bit for 2-8 rows;
+    /// DFlash2 greedy text at blocks 3, 4, 6 and 8 is token-identical to
+    /// plain (dflash2_drafting_matches_plain_greedy). MTP is still checked
+    /// for 1-3 drafts only (its defaults draft 1); asking for 4-7 MTP drafts
+    /// now runs them (before, they were capped at 3).
+    ///
+    /// The 8-row promise assumes top_k <= 8 (8 rows x 8 routes =
+    /// ROUTE_GEMV_MAX; more routes take the grouped prompt path, which is
+    /// not row-invariant) and k % 8 == 0 for bf16 weights (else rocBLAS /
+    /// GEMM). Qwen4-35B-A3B has top_k 8 (checked bit for bit with FP8
+    /// experts by `batch_invariance_moe` in small_batches_are_batch_invariant;
+    /// q8/q4 experts at 64 routes by the DFlash2 text test only); a model
+    /// with more experts per token needs this lowered to 64 / top_k.
+    ///
+    /// Earlier, 1-4 rows: Checked on the
     /// Halo (merge-dec6, 2026-12-06): greedy text with 1, 2 and 3 MTP
     /// drafts was token-identical to plain decoding with bf16 and q4
     /// weights (server bench `--mtp 1,2,3`; `mtp_drafting_matches_plain_greedy`
@@ -895,10 +1151,9 @@ impl Backend for RocmBackend {
     /// 4-row kernels (`gemv_n4` for bf16, `qgemv8_n4`/`qgemv4_n4` for q8/q4),
     /// fp8 and the experts one route per row (checked bit for bit by
     /// `small_batches_are_batch_invariant`); q8 and fp8 match by reading
-    /// the kernels, not by a run. It relies on top_k * 4 <= ROUTE_GEMV_MAX
-    /// and k % 8 == 0 (true for Qwen4-35B-A3B).
+    /// the kernels, not by a run (then: top_k * 4 <= ROUTE_GEMV_MAX).
     fn invariant_rows(&self) -> usize {
-        4
+        8
     }
 
     fn name(&self) -> &'static str {
@@ -936,7 +1191,7 @@ impl Backend for RocmBackend {
         let _g = self.enter()?;
         let v = &w.view;
         let bytes: std::borrow::Cow<[u8]> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
             (StDtype::BF16, DType::F32) => std::borrow::Cow::Owned(v.to_f32()?.iter().flat_map(|x| x.to_le_bytes()).collect()),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };
@@ -997,6 +1252,8 @@ impl Backend for RocmBackend {
         let mut kind: [Option<(u32, usize)>; 2] = [None, None];
         let mut fp8_block: Option<[usize; 2]> = None;
         let mut packable = true;
+        let mut gguf: [Option<GgmlType>; 3] = [None, None, None];
+        let mut gguf_seen = false;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
                 let (k, wt, sc) = match lw {
@@ -1015,6 +1272,18 @@ impl Backend for RocmBackend {
                         }
                         ((4, *group), w, scale)
                     }
+                    LinearWeight::Gguf { w, ty, out, inp } if gguf_kernel(*ty).is_some() => {
+                        if i == 0 && meta.is_none() {
+                            meta = Some((*out, *inp, [1, 1]));
+                        }
+                        gguf_seen = true;
+                        // the kernels read rows in 16-, 8- and 4-byte pieces
+                        if *gguf[i].get_or_insert(*ty) != *ty || !self.ptr(w)?.is_multiple_of(16) {
+                            packable = false;
+                        }
+                        // the weight pointer stands in for the scale table
+                        ((0, 0), w, w)
+                    }
                     _ => {
                         packable = false;
                         continue;
@@ -1030,8 +1299,19 @@ impl Backend for RocmBackend {
         let quant = kind[0].unwrap_or((0, 0));
         let down_quant = kind[1].unwrap_or((0, 0));
         let meta = meta.map(|(i, h, b)| (i, h, fp8_block.unwrap_or(b)));
+        // all GGUF or none (and a GGUF set has all three types)
+        let all_gguf = gguf.iter().all(Option::is_some);
+        if gguf_seen && (!all_gguf || experts.iter().any(|e| [&e.gate, &e.up, &e.down].iter().any(|w| !matches!(w, LinearWeight::Gguf { .. })))) {
+            packable = false;
+        }
+        if all_gguf && packable {
+            let (i, h, _) = meta.expect("seen");
+            if gguf_row_bytes(gguf[0].unwrap(), h).is_none() || gguf_row_bytes(gguf[1].unwrap(), h).is_none() || gguf_row_bytes(gguf[2].unwrap(), i).is_none() {
+                packable = false;
+            }
+        }
         let packed = match (packable, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && ((quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (all_gguf || (quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<RocmBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     self.upload_bytes(&bytes, false)
@@ -1048,6 +1328,7 @@ impl Backend for RocmBackend {
                     block,
                     quant,
                     down_quant,
+                    gguf,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -1482,8 +1763,8 @@ impl Backend for RocmBackend {
         }
         let weights: Vec<f32> = routes.iter().map(|rt| rt.weight).collect();
         let y = self.alloc_raw(r * d * 2, true)?;
-        if r <= ROUTE_GEMV_MAX {
-            // Decoding: read the FP8 experts directly.
+        if r <= ROUTE_GEMV_MAX || pe.gguf[0].is_some() {
+            // Decoding (and any GGUF reading): read the experts directly.
             let rows: Vec<u32> = routes.iter().map(|rt| rt.token).collect();
             let exps: Vec<u32> = routes.iter().map(|rt| rt.expert).collect();
             let rowb = self.upload_u32(&rows)?;
@@ -1601,7 +1882,7 @@ impl Backend for RocmBackend {
         let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
         let r = n * top_k;
         if let Some(pe) = packed.filter(|pe| {
-            gpu_ok && r > ROUTE_GEMV_MAX && use_wmma() && pe.hidden == d && d.is_multiple_of(32) && pe.inter.is_multiple_of(32)
+            gpu_ok && r > ROUTE_GEMV_MAX && use_wmma() && pe.gguf[0].is_none() && pe.hidden == d && d.is_multiple_of(32) && pe.inter.is_multiple_of(32)
         }) {
             return self.moe_prompt_gpu(x, logits, pe, top_k, normalize);
         }

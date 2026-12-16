@@ -61,7 +61,7 @@ fn mtp_rollback_restores_state() {
 
 /// MTP drafting through the engine (`Generator`) gives exactly the plain
 /// greedy tokens, on a short and a 3,500-token prompt, for every draft
-/// count this backend allows (`Backend::invariant_rows`). Run alone
+/// count 1-3 this backend allows (`spec_check::draft_counts`). Run alone
 /// (--test-threads=1): it loads the model.
 #[test]
 #[ignore = "needs the GPU and the model (SQUATCHSERVE_MODEL_DIR)"]
@@ -167,6 +167,10 @@ fn small_batches_are_batch_invariant() {
         let results = squatchserve_core::conformance::batch_invariance(gpu.clone(), rows).unwrap();
         eprintln!("{rows} rows:\n{}", squatchserve_core::conformance::report(&results));
         assert!(results.iter().all(|r| r.ok), "{rows} rows at once give different bits than one at a time");
+        // the model's 8 experts per token: up to 64 routes (ROUTE_GEMV_MAX)
+        let m = squatchserve_core::conformance::batch_invariance_moe(gpu.clone(), rows, 8).unwrap();
+        eprintln!("{}: {} of {} values differ", m.op, m.off, m.elements);
+        assert!(m.ok, "{}: rows at once give different bits than one at a time", m.op);
     }
     // an FP8 linear runs one "route" per row, all on one weight: 8 rows at
     // once, each row summed exactly as alone
@@ -184,4 +188,86 @@ fn small_batches_are_batch_invariant() {
         assert!(one.iter().zip(&all[r * m..(r + 1) * m]).all(|(a, b)| a.to_bits() == b.to_bits()), "fp8 linear, 8 rows: row {r} differs from the row alone");
     }
     eprintln!("fp8 linear, 8 rows at once: every row bit for bit as alone");
+}
+
+/// The engine with the DFlash2 drafter (SQUATCHSERVE_DFLASH2_DIR) loaded
+/// next to the model, and the drafter's three test prompts (as on CUDA): a
+/// short chat prompt, a code prompt and a ~2,000-token one.
+fn dflash2_engine() -> (squatchserve_core::engine::Engine, Vec<(&'static str, Vec<u32>)>) {
+    use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
+    use squatchserve_core::engine::{Engine, GenRequest};
+    use squatchserve_core::json::Value;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
+    let ddir = std::env::var_os("SQUATCHSERVE_DFLASH2_DIR").expect("set SQUATCHSERVE_DFLASH2_DIR to the DFlash2 drafter's folder");
+    let be = Arc::new(squatchserve_rocm::RocmBackend::new().expect("open the ROCm device"));
+    let mut engine = Engine::load(dir.as_ref(), be, &LoadOptions { load_mtp: true, ..Default::default() }).unwrap();
+    let tap = squatchserve_core::dflash::tap_from_env().unwrap();
+    engine.dflash = Some(squatchserve_core::dflash::DFlash2::load(std::path::Path::new(&ddir), &engine.model, tap).unwrap());
+    let chat = |msg: &str| {
+        let req = GenRequest {
+            messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str(msg))])],
+            tools: None,
+            chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        };
+        engine.prompt_ids(&req).unwrap().0
+    };
+    let short = chat("A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.");
+    let code = chat("Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.");
+    let r = Reference::load(&reference_dir()).expect("reference");
+    assert!(r.prompts.iter().any(|p| !p.prompt_ids.is_empty() || !p.output_ids.is_empty()), "the reference has no tokens to build the long prompt from");
+    let mut long = Vec::new();
+    while long.len() < 2000 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(2000);
+    (engine, vec![("chat", short), ("code", code), ("2,000 tokens", long)])
+}
+
+/// DFlash2 drafting gives exactly the plain greedy tokens on a chat, a code
+/// and a ~2,000-token prompt, for block sizes 3, 4, 6 and 8
+/// (SQUATCHSERVE_DFLASH2_BLOCKS, comma-separated, to check fewer), with the
+/// drafter as loaded and with whole blocks and the whole head. A block the
+/// backend can't check row-invariantly is an error, not a skip. Run alone
+/// (--test-threads=1): it loads the model.
+#[test]
+#[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_drafting_matches_plain_greedy() {
+    let (mut engine, prompts) = dflash2_engine();
+    let n: usize = std::env::var("SQUATCHSERVE_DFLASH2_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+    let blocks: Vec<usize> = std::env::var("SQUATCHSERVE_DFLASH2_BLOCKS")
+        .unwrap_or_else(|_| "3,4,6,8".into())
+        .split(',')
+        .map(|b| b.trim().parse().expect("SQUATCHSERVE_DFLASH2_BLOCKS: block sizes, e.g. 3,4,6,8"))
+        .collect();
+    // read prompts in pieces (the drafter's context grows chunk by chunk),
+    // and the 2,000-token prompt runs past the 2,048-token window
+    engine.prefill_chunk = 768;
+    squatchserve_core::spec_check::dflash_greedy_matches_plain(&mut engine, &prompts, n, &blocks).unwrap();
+}
+
+/// Sampled DFlash2 drafting has exactly the plain sampling distribution:
+/// the same chi-square test as MTP's. SQUATCHSERVE_SPEC_RUNS replies per
+/// setting (default 600). Run alone (--test-threads=1): it loads the model.
+#[test]
+#[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_sampled_drafting_matches_plain_sampling() {
+    let (mut engine, _) = dflash2_engine();
+    engine.drafter = squatchserve_core::engine::DrafterKind::DFlash2;
+    let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
+}
+
+/// The GGUF block kernels against the CPU backend (synthetic blocks).
+#[test]
+fn gguf_kernels_match_cpu() {
+    let gpu = squatchserve_rocm::RocmBackend::new().expect("open the ROCm device");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    squatchserve_core::gguf_check::check(&gpu, &cpu).unwrap();
 }

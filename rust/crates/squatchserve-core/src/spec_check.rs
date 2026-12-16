@@ -150,6 +150,7 @@ pub fn dflash_greedy_matches_plain(engine: &mut Engine, prompts: &[(&str, Vec<u3
 pub fn sampled_drafting_matches_plain(engine: &Engine, runs: u64) -> Result<f64, String> {
     match engine.drafter {
         crate::engine::DrafterKind::DFlash2 if engine.dflash.is_none() => return Err("no DFlash2 drafter loaded".into()),
+        crate::engine::DrafterKind::DFlash2 if engine.dflash_sampled_by_mtp => return Err("sampled requests draft with MTP on this engine (dflash_sampled_by_mtp): clear it to check DFlash2".into()),
         crate::engine::DrafterKind::DFlash2 => {}
         _ if engine.model.mtp.is_none() => return Err("no MTP head loaded".into()),
         _ => {}

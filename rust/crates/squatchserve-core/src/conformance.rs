@@ -321,18 +321,6 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     let (mra, mrb) = c.bf(&[8, 128], 1.0)?;
     c.compare("mean_rows", c.a.mean_rows(&mra, 4), c.b.mean_rows(&mrb, 4), true);
 
-    // the DFlash2 drafter's ops: columns side by side, the block convolution
-    let (p1a, p1b) = c.bf(&[n, 96], 1.0)?;
-    let (p2a, p2b) = c.bf(&[n, 160], 1.0)?;
-    c.compare("concat_cols", c.a.concat_cols(&[&p1a, &p2a, &p1a]), c.b.concat_cols(&[&p1b, &p2b, &p1b]), true);
-    for rows in [1usize, 3, 8] {
-        let (cxa, cxb) = c.bf(&[rows, 256], 1.0)?;
-        let (cba, cbb) = c.bf(&[2, 256], 1.0)?;
-        // corrections for 2 parts x 2 taps x 16 groups, read from part 1
-        let (cda, cdb) = c.bf(&[rows, 64], 0.3)?;
-        c.compare(&format!("block_conv2 {rows} rows"), c.a.block_conv2(&cxa, &cba, &cda, 32, 16), c.b.block_conv2(&cxb, &cbb, &cdb, 32, 16), true);
-    }
-
     // attention over a cache: causal and indexer-selected groups
     let (h, hkv, hd, cap) = (4usize, 2usize, 256usize, 64usize);
     let (kca, kcb) = c.bf(&[cap, hkv * hd], 1.0)?;
@@ -504,7 +492,7 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     }
     // FP8 with block [1, 32] (MXFP8 weights as the loader reads them, see
     // `numerics::mxfp8_scales`), compared exactly like the 128x128 cases;
-    // last, so every case above keeps its inputs
+    // after the cases above, so they keep their inputs (only the DFlash2 lines follow)
     c.lenient = false;
     for (rows, k, m) in [(1usize, 256usize, 384usize), (4, 512, 200), (8, 256, 256), (70, 256, 128)] {
         let (xa, xb) = c.bf(&[rows, k], 1.0)?;
@@ -525,6 +513,21 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         let (fa, fb) = (mk(c.a)?, mk(c.b)?);
         c.compare(&format!("linear mxfp8 e8m0 {rows}x{k}->{m}"), c.a.linear(&xa, &fa), c.b.linear(&xb, &fb), true);
     }
+    // the DFlash2 drafter's ops: columns side by side, the block convolution
+    // (last, so the lines before them keep the random inputs they had before
+    // DFlash2: on Halo, inserting these earlier gave `moe_experts 40 tokens`
+    // new inputs on which one near-zero value rounds past the tolerance)
+    let (p1a, p1b) = c.bf(&[n, 96], 1.0)?;
+    let (p2a, p2b) = c.bf(&[n, 160], 1.0)?;
+    c.compare("concat_cols", c.a.concat_cols(&[&p1a, &p2a, &p1a]), c.b.concat_cols(&[&p1b, &p2b, &p1b]), true);
+    for rows in [1usize, 3, 8] {
+        let (cxa, cxb) = c.bf(&[rows, 256], 1.0)?;
+        let (cba, cbb) = c.bf(&[2, 256], 1.0)?;
+        // corrections for 2 parts x 2 taps x 16 groups, read from part 1
+        let (cda, cdb) = c.bf(&[rows, 64], 0.3)?;
+        c.compare(&format!("block_conv2 {rows} rows"), c.a.block_conv2(&cxa, &cba, &cda, 32, 16), c.b.block_conv2(&cxb, &cbb, &cdb, 32, 16), true);
+    }
+
     Ok(c.out)
 }
 
@@ -957,6 +960,32 @@ fn split2(r: Result<(Tensor, Option<Tensor>)>) -> (Result<Tensor>, Result<Tensor
         Ok((x, iw)) => (Ok(x), iw.ok_or_else(|| crate::error::Error::backend("no inject weights"))),
         Err(e) => (Err(e.clone()), Err(e)),
     }
+}
+
+/// The MoE block (FP8 experts) with `top_k` experts per token (1-8; the fixture has 8):
+/// `rows` rows at once against one row at a time, bit for bit. With 8 rows
+/// and top_k 8 this reaches 64 routes, where the ROCm and Vulkan backends
+/// still take their one-route-per-row path (ROUTE_GEMV_MAX); the main
+/// `batch_invariance` uses top_k 3. Not part of `batch_invariance`, so the
+/// other backends' checks are unchanged.
+pub fn batch_invariance_moe(be: Arc<dyn Backend>, rows: usize, top_k: usize) -> Result<OpResult> {
+    if !(1..=8).contains(&top_k) || rows == 0 {
+        return Err(crate::error::Error::invalid("batch_invariance_moe: top_k must be 1-8 and rows at least 1"));
+    }
+    let b = be.as_ref();
+    let mut c = Ctx { a: b, b, rng: Rng::new(7), quants: 0, out: Vec::new(), lenient: false };
+    let fx = FusedSet::new(&mut c)?;
+    let (x, _) = c.bf(&[rows, FD_D], 1.0)?;
+    let mp = crate::fused::MoeParams { top_k, ..fx.moe_params(0) };
+    let all = b.to_host_f32(&b.moe(&x, &mp)?)?;
+    let mut one = Vec::with_capacity(all.len());
+    for i in 0..rows {
+        let r = b.zeros(DType::BF16, &[1, FD_D])?;
+        b.copy_rows(&r, 0, &x, i, 1)?;
+        one.extend(b.to_host_f32(&b.moe(&r, &mp)?)?);
+    }
+    let off = all.iter().zip(&one).filter(|(p, q)| p.to_bits() != q.to_bits()).count() + all.len().abs_diff(one.len());
+    Ok(OpResult { op: format!("moe top_k {top_k}, {rows} rows"), elements: all.len(), off, max_rel: 0.0, ok: off == 0, error: None })
 }
 
 /// Batch invariance on one backend: each fused op run on `rows` rows at

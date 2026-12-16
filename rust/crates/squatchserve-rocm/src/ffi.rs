@@ -17,6 +17,7 @@ pub type hipModule_t = *mut c_void;
 pub type hipFunction_t = *mut c_void;
 pub type hipStream_t = *mut c_void;
 pub type hipDeviceptr_t = u64;
+pub type hipEvent_t = *mut c_void;
 
 pub const HIP_SUCCESS: hipError_t = 0;
 /// Returned by the wrappers when the library isn't loaded.
@@ -103,6 +104,47 @@ api! {
     ) -> rocblas_status;
 }
 
+/// The HIP event calls the opt-in GPU timer uses
+/// (SQUATCHSERVE_ROCM_PROFILE=gpu). Resolved separately and optional, so a
+/// runtime without them still loads; `profile_api()` is None then.
+pub struct ProfApi {
+    pub hipEventCreate: unsafe extern "C" fn(*mut hipEvent_t) -> hipError_t,
+    pub hipEventSynchronize: unsafe extern "C" fn(hipEvent_t) -> hipError_t,
+    pub hipEventElapsedTime: unsafe extern "C" fn(*mut f32, hipEvent_t, hipEvent_t) -> hipError_t,
+    pub hipEventDestroy: unsafe extern "C" fn(hipEvent_t) -> hipError_t,
+    #[allow(clippy::type_complexity)]
+    pub hipExtModuleLaunchKernel: unsafe extern "C" fn(
+        hipFunction_t, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
+        usize, hipStream_t, *mut *mut c_void, *mut *mut c_void, hipEvent_t, hipEvent_t, c_uint,
+    ) -> hipError_t,
+}
+
+static PROF: OnceLock<Option<ProfApi>> = OnceLock::new();
+
+/// The GPU timer's calls, if this HIP runtime has them (after `load`).
+pub fn profile_api() -> Option<&'static ProfApi> {
+    PROF.get().and_then(|p| p.as_ref())
+}
+
+fn resolve_prof(hip: *mut c_void) -> Option<ProfApi> {
+    let sym = |n: &str| {
+        let c = CString::new(n).unwrap();
+        // SAFETY: dlsym on a handle from dlopen with a NUL-terminated name.
+        let p = unsafe { libc::dlsym(hip, c.as_ptr()) };
+        (!p.is_null()).then_some(p)
+    };
+    // SAFETY (each transmute): the symbols have these C signatures (hip_runtime_api.h, hip_ext.h).
+    unsafe {
+        Some(ProfApi {
+            hipEventCreate: std::mem::transmute::<*mut c_void, _>(sym("hipEventCreate")?),
+            hipEventSynchronize: std::mem::transmute::<*mut c_void, _>(sym("hipEventSynchronize")?),
+            hipEventElapsedTime: std::mem::transmute::<*mut c_void, _>(sym("hipEventElapsedTime")?),
+            hipEventDestroy: std::mem::transmute::<*mut c_void, _>(sym("hipEventDestroy")?),
+            hipExtModuleLaunchKernel: std::mem::transmute::<*mut c_void, _>(sym("hipExtModuleLaunchKernel")?),
+        })
+    }
+}
+
 /// hipGetErrorString returns a pointer, so it is resolved separately.
 static ERR_STR: OnceLock<Option<unsafe extern "C" fn(hipError_t) -> *const c_char>> = OnceLock::new();
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -133,6 +175,7 @@ pub fn load() -> Result<&'static Api, String> {
             // SAFETY: hipGetErrorString has this signature.
             Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(hipError_t) -> *const c_char>(p) })
         });
+        let _ = PROF.set(resolve_prof(hip));
         Api::resolve(hip, blas)
     });
     r.as_ref().map_err(|e| e.clone())

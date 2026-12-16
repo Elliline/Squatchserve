@@ -6,8 +6,12 @@
 //!
 //! Prints GB/s of weight bytes read, and microseconds per call, for bf16
 //! (2 bytes per value), FP8 and int8 (1 byte, the q4 mix's dense layers)
-//! weights, for the shapes decoding uses.
+//! weights, for the shapes decoding uses. `--only <text>` keeps the shapes
+//! whose name contains the text. For the smallest shapes (32 or 4 rows)
+//! the time is mostly launch cost: read "us per call", not GB/s. int8 GB/s
+//! leaves out the scales (about 3% more).
 
+use squatchserve_core::gguf::GgmlType;
 use squatchserve_core::backend::{HostData, LinearWeight};
 use std::time::Instant;
 
@@ -23,20 +27,50 @@ fn main() {
         (512, 2048, "expert gate/up 512x2048"),
         (2048, 512, "expert down 2048x512"),
         (2048, 2048, "2048x2048"),
+        (4, 8192, "hc inject 4x8192"),
+        (256, 8192, "hc mix down 256x8192"),
+        (8192, 256, "hc mix up 8192x256"),
         (4096, 2048, "deltanet z 4096x2048"),
         (2048, 4096, "deltanet out 2048x4096"),
         (8192, 2048, "qkv 8192x2048"),
         (248320, 2048, "lm_head 248320x2048"),
     ];
-    for &(m, k, what) in &shapes {
-        for kind in ["bf16", "fp8", "int8"] {
+    let only = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).cloned();
+    for &(m, k, what) in shapes.iter().filter(|s| only.as_deref().is_none_or(|o| s.2.contains(o))) {
+        let kinds: Vec<String> = args
+            .iter()
+            .position(|a| a == "--kinds")
+            .and_then(|i| args.get(i + 1))
+            .map(|v| v.split(',').map(String::from).collect())
+            .unwrap_or(vec!["bf16".into(), "fp8".into(), "int8".into()]);
+        for kind in kinds.iter().map(String::as_str) {
             let (fp8, int8) = (kind == "fp8", kind == "int8");
+            // GGUF block types (q8_0, q4_k, q5_k, q6_k, iq4_xs): bytes as stored
+            let gguf = match kind {
+                "q8_0" => Some(GgmlType::Q8_0),
+                "q4_k" => Some(GgmlType::Q4K),
+                "q5_k" => Some(GgmlType::Q5K),
+                "q6_k" => Some(GgmlType::Q6K),
+                "iq4_xs" => Some(GgmlType::Iq4Xs),
+                _ => None,
+            };
+            if gguf.is_some_and(|t| !k.is_multiple_of(t.block().0)) {
+                continue;
+            }
             let bytes_per = if fp8 || int8 { 1 } else { 2 };
-            let one = m * k * bytes_per;
+            let one = match gguf {
+                Some(t) => m * t.row_bytes(k as u64).unwrap() as usize,
+                None => m * k * bytes_per,
+            };
             let copies = (2usize << 30).div_ceil(one).max(2); // ~2 GB of weights
             let ws: Vec<LinearWeight> = (0..copies)
                 .map(|i| {
-                    if int8 {
+                    if let Some(ty) = gguf {
+                        let rb = one / m;
+                        // small f16 scales (0x1000) in every byte pair: finite values
+                        let b: Vec<u8> = (0..one).map(|j| if j % 2 == 1 { 0x10 } else { ((i * 31 + j * 7) % 200) as u8 }).collect();
+                        LinearWeight::Gguf { w: be.upload(HostData::U8(&b), &[m, rb]).unwrap(), ty, out: m, inp: k }
+                    } else if int8 {
                         let b: Vec<u8> = (0..m * k).map(|j| ((i * 31 + j * 7) % 200) as u8).collect();
                         let sc = vec![0.01f32; m * k.div_ceil(128)];
                         LinearWeight::Quant {

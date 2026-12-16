@@ -685,6 +685,7 @@ impl CudaBackend {
             }
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("the CUDA backend runs NVFP4 only for MoE experts (dense NVFP4 layers aren't supported)")),
             LinearWeight::Quant { .. } => Err(Error::backend("integer weights (--weights q8 / q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
+            LinearWeight::Gguf { .. } => Err(Error::backend("GGUF weights are supported by the Vulkan, ROCm and CPU backends, not CUDA")),
             LinearWeight::Affine { .. } => Err(Error::backend("the CUDA backend doesn't read MLX-quantized weights (use the FP8 checkpoint)")),
         }
     }
