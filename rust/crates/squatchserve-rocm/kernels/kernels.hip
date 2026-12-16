@@ -749,7 +749,7 @@ QGEMV(qgemv4_n8, 8, 4)
 // The block formats of squatchserve-core/src/gguf.rs (T: 0 Q8_0, 1 Q4_K,
 // 2 Q5_K, 3 Q6_K, 4 IQ4_XS); the same formulas as gguf::dequantize and the
 // Vulkan kernels. Each lane decodes one 32-value piece of a row (gdeq) and
-// dots it with x. Rows must start 16-byte aligned (see gdeq).
+// dots it with x. The matrix must start 16-byte aligned (see gdeq).
 __device__ __forceinline__ float gh2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ uint32_t gbyte(const uint16_t* p, uint32_t o) { return (p[o >> 1] >> (8 * (o & 1))) & 255u; }
 template <int N>
@@ -767,7 +767,7 @@ __device__ __forceinline__ float giq4l(uint32_t i) {
 
 // Piece c (values 32c..32c+31) of the row at p as integer levels q[] and
 // its scales: weight l = a0 * q[l] (l < 16) or a1 * q[l] (l >= 16), minus
-// b (the K-quant minimum; 0 for the others). Rows start 16-byte aligned;
+// b (the K-quant minimum; 0 for the others). The matrix starts 16-byte aligned;
 // Q4_K / Q5_K blocks (144 / 176 bytes) are read in 16-byte pieces, IQ4_XS
 // (136) in 8-byte ones, Q8_0 (34) as aligned words, Q6_K (210) as 16-bit.
 template <int T>

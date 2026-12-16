@@ -87,6 +87,11 @@ impl B<'_> {
     fn is_quant(ty: GgmlType) -> bool {
         matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs)
     }
+    /// Whether the GPU kernels take rows of `inp` values of `ty` (Q8_0 rows
+    /// are read as 4-byte words: an even number of 34-byte blocks).
+    fn gpu_rows(ty: GgmlType, inp: usize) -> bool {
+        ty.row_bytes(inp as u64).is_some_and(|rb| ty != GgmlType::Q8_0 || rb % 4 == 0)
+    }
     /// The types this loader reads: the block types above and plain floats.
     fn check_type(name: &str, ty: GgmlType) -> Result<()> {
         if Self::is_quant(ty) || matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16) {
@@ -109,8 +114,14 @@ impl B<'_> {
         let (file, t) = self.t(gg)?;
         let (ty, off) = (t.ty, t.offset as usize);
         let row = ty.row_bytes(inp as u64).ok_or_else(|| Error::model(format!("{gg}: bad row")))? as usize;
-        if Self::is_quant(ty) {
+        if Self::is_quant(ty) && Self::gpu_rows(ty, inp) {
             return self.b.quant(&format!("{hf}.weight"), file, ty, b - a, inp, off + a * row);
+        }
+        if Self::is_quant(ty) {
+            // rows the kernels can't take: decoded once, as bf16
+            let mut vals = vec![0f32; (b - a) * inp];
+            crate::gguf::dequantize(ty, &self.g.bytes(gg).expect("located")[a * row..b * row], &mut vals)?;
+            return self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[b - a, inp], &bf16_bytes(&vals));
         }
         if ty == GgmlType::Bf16 {
             return self.b.view(&format!("{hf}.weight"), file, StDtype::BF16, &[b - a, inp], off + a * row, off + b * row);
@@ -133,7 +144,7 @@ impl B<'_> {
         for &r in src {
             v.extend_from_slice(&bytes[r * row..(r + 1) * row]);
         }
-        if Self::is_quant(ty) {
+        if Self::is_quant(ty) && Self::gpu_rows(ty, inp) {
             self.b.quant_owned(&format!("{hf}.weight"), ty, src.len(), inp, &v)
         } else {
             let mut vals = vec![0f32; src.len() * inp];
@@ -175,7 +186,7 @@ impl B<'_> {
                 v.extend_from_slice(&rb[u * ub..(u + 1) * ub]);
             }
         }
-        if Self::is_quant(ty) {
+        if Self::is_quant(ty) && Self::gpu_rows(ty, new_inp) {
             self.b.quant_owned(&format!("{hf}.weight"), ty, out, new_inp, &v)
         } else {
             let mut vals = vec![0f32; out * new_inp];
@@ -354,7 +365,7 @@ pub fn checkpoint(g: &GgufModel, c: &Qwen4Config) -> Result<Checkpoint> {
             let (ty, off) = (t.ty, t.offset as usize);
             let [inp, out, ne] = t.dims[..] else { return Err(Error::model(format!("{en} is not [in, out, experts]"))) };
             let (inp, out, ne) = (inp as usize, out as usize, ne as usize);
-            if ne != c.num_experts || !B::is_quant(ty) {
+            if ne != c.num_experts || !B::is_quant(ty) || !B::gpu_rows(ty, inp) {
                 return Err(Error::model(format!("{en}: {ne} experts of {}", ty.name())));
             }
             let row = ty.row_bytes(inp as u64).ok_or_else(|| Error::model(format!("{en}: bad row")))? as usize;

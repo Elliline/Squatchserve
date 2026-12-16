@@ -132,7 +132,9 @@ fn shape2(t: &Tensor) -> (usize, usize) {
 /// Threads per output row of the GGUF kernels: one per 32-value piece up
 /// to a whole workgroup (short rows share subgroups; see kernels.comp).
 fn gguf_threads_per_row(k: usize) -> usize {
-    let d: usize = std::env::var("SQUATCHSERVE_GGUF_TPR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    // SQUATCHSERVE_GGUF_TPR_DIV=d: d pieces per thread (an experiment knob; read once)
+    static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let d = *D.get_or_init(|| std::env::var("SQUATCHSERVE_GGUF_TPR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
     (k / 32 / d).next_power_of_two().clamp(1, 256)
 }
 
@@ -149,8 +151,8 @@ fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
 }
 
 /// Bytes per row of `k` values of a GGUF type with kernels; None unless
-/// rows are whole blocks and an even number of bytes (the kernels read
-/// 16-bit words).
+/// rows are whole blocks and a whole number of the words the kernels read
+/// (4 bytes for Q8_0, 2 for the others).
 fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
     gguf_kernel(ty)?;
     let rb = ty.row_bytes(k as u64)? as usize;

@@ -315,8 +315,8 @@ fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
 }
 
 /// Bytes per row of `k` values of a GGUF type with kernels; None unless
-/// rows are whole blocks and an even number of bytes (the kernels read
-/// 16-bit words).
+/// rows are whole blocks and a whole number of the words the kernels read
+/// (4 bytes for Q8_0, 2 for the others).
 fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
     gguf_kernel(ty)?;
     let rb = ty.row_bytes(k as u64)? as usize;

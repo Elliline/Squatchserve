@@ -71,7 +71,10 @@ fn close(g: &[f32], c: &[f32], cols: usize) -> Result<(), String> {
 pub fn check(gpu: &dyn Backend, cpu: &dyn Backend) -> Result<(), String> {
     let read = |be: &dyn Backend, t: &crate::backend::Tensor| be.to_host_f32(t).map_err(|e| e.message);
     for (ti, &ty) in TYPES.iter().enumerate() {
-        for &(m, k) in &[(40usize, 256usize), (37, 512), (64, 2048)] {
+        // threads per row 8, 16, 32 (k 768: lanes idle), 64, 128, 256 with
+        // several pieces a lane (k 8960); row counts not a multiple of the
+        // rows per workgroup
+        for &(m, k) in &[(40usize, 256usize), (37, 512), (37, 768), (64, 2048), (13, 4096), (9, 8960)] {
             let seed = 1000 * ti as u64 + k as u64;
             let wg = gguf_weight(gpu, ty, m, k, seed);
             let wc = gguf_weight(cpu, ty, m, k, seed);
@@ -94,8 +97,16 @@ pub fn check(gpu: &dyn Backend, cpu: &dyn Backend) -> Result<(), String> {
         }
     }
     // routed experts: gate/up of one type, down of another
-    let (hidden, inter, ne) = (512usize, 256usize, 4usize);
-    for (gt, dt) in [(GgmlType::Q4K, GgmlType::Q5K), (GgmlType::Iq4Xs, GgmlType::Q6K), (GgmlType::Q5K, GgmlType::Q8_0)] {
+    // (512, 256): butterfly sums only; (2048, 768): shared-memory sums
+    // (64 threads a row) for gate/up, 32 for down
+    for (gt, dt, hidden, inter) in [
+        (GgmlType::Q4K, GgmlType::Q5K, 512usize, 256usize),
+        (GgmlType::Iq4Xs, GgmlType::Q6K, 512, 256),
+        (GgmlType::Q5K, GgmlType::Q8_0, 512, 256),
+        (GgmlType::Q4K, GgmlType::Q6K, 2048, 768),
+        (GgmlType::Iq4Xs, GgmlType::Q5K, 2048, 768),
+    ] {
+        let ne = 4usize;
         let make = |be: &dyn Backend| -> Vec<Expert> {
             (0..ne)
                 .map(|e| Expert {

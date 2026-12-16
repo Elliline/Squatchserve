@@ -1842,8 +1842,10 @@ void main() {
 // up to 8 rows, _route one product per expert route. Each lane decodes one
 // 32-value piece of a row (gdeq: the formulas of gguf::dequantize, in float32)
 // and dots it with x. Rows must start 2-byte aligned (blocks are read as
-// 16-bit words; Q8_0 and Q6_K blocks are 34 and 210 bytes), and 16-byte
-// aligned for Q4_K, Q5_K and IQ4_XS (read in 16- and 8-byte pieces).
+// pieces matching their alignment: Q4_K / Q5_K blocks (144 / 176 bytes)
+// in 16-byte pieces, IQ4_XS (136) in 8-byte ones, Q8_0 (34) as 4-byte
+// words (rows of an even number of blocks), Q6_K (210) as 16-bit words.
+// The matrix starts 16-byte aligned (checked by the host).
 #if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggiq4xs_route)
 #define GGUF_K
 #if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80_route)
@@ -1902,7 +1904,7 @@ void gdeq(uint64_t p, uint c, out float q[32], out float a0, out float a1, out f
     a1 = a0;
     [[unroll]] for (uint i = 0; i < 32u; i++) q[i] = float(bitfieldExtract(int(qw[i >> 2]), int((i & 3u) * 8u), 8));
 #elif GT == 4
-    // 136-byte blocks, 8-byte aligned (rows start 16-byte aligned):
+    // 136-byte blocks, 8-byte aligned (the matrix starts 16-byte aligned):
     // header d | scales_h | scales_l[4], then 16 bytes per piece
     uint sb = c >> 3, ib = c & 7u, o = sb * 136u;
     uvec2 hdr = GV2(p).v[o >> 3];
@@ -1925,7 +1927,7 @@ void gdeq(uint64_t p, uint c, out float q[32], out float a0, out float a1, out f
 #else
     const uint BS = 176u, QS = 48u;
 #endif
-    // 144/176-byte blocks, 16-byte aligned (rows start 16-byte aligned):
+    // 144/176-byte blocks, 16-byte aligned (the matrix starts 16-byte aligned):
     // the first 16 bytes are d, dmin and the 12 scale bytes
     uint sb = c >> 3, j = c & 7u, g = j >> 1, hb = j & 1u, o = sb * BS;
     uvec4 hdr = V4(p).v[o >> 4];

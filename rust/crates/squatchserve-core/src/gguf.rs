@@ -284,6 +284,9 @@ pub struct GgufFile {
     pub alignment: u64,
     pub data_start: u64,
     pub file_len: u64,
+    /// The file as opened and checked (a regular file); `GgufModel` maps
+    /// this handle, never the path again.
+    pub handle: Option<std::sync::Arc<std::fs::File>>,
 }
 
 /// Caps on what a header may ask for (generous for real files: the
@@ -388,7 +391,17 @@ impl<R: Read> Reader<R> {
 pub struct Budget {
     items: u64,
     str_bytes: u64,
+    tensors: u64,
 }
+
+/// Opened without blocking, so a pipe or device in place of a part can't
+/// hang the open (it is then refused as not a regular file).
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const O_NONBLOCK: i32 = 0;
 
 impl GgufFile {
     /// Read and check the header of one GGUF file.
@@ -398,18 +411,33 @@ impl GgufFile {
 
     /// `open`, counting its metadata against `budget`.
     pub fn open_in(path: &Path, budget: &mut Budget) -> Result<GgufFile> {
-        // a regular file (or a link to one): a pipe or device would block or never end
-        let md = std::fs::metadata(path).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
+        // a regular file (or a link to one), checked on the open handle:
+        // a pipe or device would block or never end
+        let io = |e: std::io::Error| Error::io(format!("{}: {e}", path.display()));
+        #[cfg(unix)]
+        let f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path).map_err(io)?
+        };
+        #[cfg(not(unix))]
+        let f = std::fs::File::open(path).map_err(io)?;
+        let md = f.metadata().map_err(io)?;
         if !md.is_file() {
             return Err(Error::invalid(format!("{} is not a regular file", path.display())));
         }
-        let f = std::fs::File::open(path).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
-        let len = f.metadata().map_err(|e| Error::io(format!("{}: {e}", path.display())))?.len();
-        let mut r = Reader { r: BufReader::with_capacity(1 << 20, f), pos: 0, len, items: budget.items, str_bytes: budget.str_bytes };
+        let len = md.len();
+        let mut r = Reader { r: BufReader::with_capacity(1 << 20, f.try_clone().map_err(io)?), pos: 0, len, items: budget.items, str_bytes: budget.str_bytes };
         let g = Self::read_header(path, &mut r);
         budget.items = r.items;
         budget.str_bytes = r.str_bytes;
-        g
+        let mut g = g?;
+        // tensors of all parts together (a real model has a few thousand)
+        budget.tensors += g.tensors.len() as u64;
+        if budget.tensors > MAX_TENSORS {
+            return Err(Error::invalid(format!("{}: more than {MAX_TENSORS} tensors in all parts", path.display())));
+        }
+        g.handle = Some(std::sync::Arc::new(f));
+        Ok(g)
     }
 
     fn read_header(path: &Path, r: &mut Reader<BufReader<std::fs::File>>) -> Result<GgufFile> {
@@ -489,7 +517,7 @@ impl GgufFile {
                 return Err(Error::invalid(format!("{}: tensors {:?} and {:?} overlap", path.display(), w[0].name, w[1].name)));
             }
         }
-        Ok(GgufFile { path: path.to_path_buf(), version, meta, tensors, alignment, data_start, file_len: len })
+        Ok(GgufFile { path: path.to_path_buf(), version, meta, tensors, alignment, data_start, file_len: len, handle: None })
     }
 
     /// The other parts of a split file (`…-00001-of-00003.gguf`), in order,
@@ -508,6 +536,9 @@ impl GgufFile {
         let name = first.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::invalid("file name is not UTF-8"))?;
         let tail = format!("-00001-of-{count:05}.gguf");
         let stem = name.strip_suffix(&tail).ok_or_else(|| Error::invalid(format!("{name}: a split file must end in {tail}")))?;
+        if f.meta.get("split.no").and_then(MetaValue::as_u64).unwrap_or(0) != 0 {
+            return Err(Error::invalid(format!("{}: split.no is not 0", first.display())));
+        }
         let mut parts = vec![f];
         for i in 2..=count {
             let p = first.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"));
@@ -554,9 +585,9 @@ impl GgufModel {
         let mut files = Vec::new();
         let mut index = std::collections::HashMap::new();
         for (pi, p) in parts.iter().enumerate() {
-            let f = std::fs::File::open(&p.path).map_err(|e| Error::io(format!("{}: {e}", p.path.display())))?;
+            let f = p.handle.as_ref().ok_or_else(|| Error::io(format!("{}: not open", p.path.display())))?;
             // SAFETY: read-only mapping of a model file that is not written while loaded
-            let map = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| Error::io(format!("{}: {e}", p.path.display())))?;
+            let map = unsafe { memmap2::Mmap::map(&**f) }.map_err(|e| Error::io(format!("{}: {e}", p.path.display())))?;
             if map.len() as u64 != p.file_len {
                 return Err(Error::io(format!("{} changed size while opening", p.path.display())));
             }
