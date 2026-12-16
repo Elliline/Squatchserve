@@ -367,6 +367,31 @@ impl<E: Elem> CpuBackend<E> {
                 });
                 Ok(transpose_cols(&cols, n, m))
             }
+            LinearWeight::Gguf { w, ty, inp, .. } => {
+                let row = ty.row_bytes(*inp as u64).ok_or_else(|| Error::backend("GGUF weight: rows are not whole blocks"))? as usize;
+                let wb = self.buf(w)?.bytes().ok_or_else(|| Error::backend("GGUF weight without bytes"))?;
+                if *inp != k || wb.len() < m * row {
+                    return Err(Error::backend("GGUF weight: sizes don't match its shape"));
+                }
+                let ty = *ty;
+                let cols = self.par_map(m, n * m * k, |r| {
+                    let mut by_col = Vec::with_capacity(n * r.len());
+                    let mut deq = vec![0f32; k];
+                    let mut wrow = vec![E::zero(); k];
+                    for j in r {
+                        // the block's float32 value, not rounded to bf16
+                        squatchserve_core::gguf::dequantize(ty, &wb[j * row..(j + 1) * row], &mut deq).expect("checked sizes");
+                        for (wv, &d) in wrow.iter_mut().zip(&deq) {
+                            *wv = E::of32(d);
+                        }
+                        for t in 0..n {
+                            by_col.push(dot(&x[t * k..(t + 1) * k], &wrow).rb());
+                        }
+                    }
+                    by_col
+                });
+                Ok(transpose_cols(&cols, n, m))
+            }
         }
     }
 

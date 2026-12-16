@@ -22,6 +22,7 @@ use device::{Arg, Gpu, VkBuf};
 use squatchserve_core::backend::*;
 use squatchserve_core::error::{Error, Result};
 use squatchserve_core::numerics::bf16_to_f32;
+use squatchserve_core::gguf::GgmlType;
 use squatchserve_core::safetensors::StDtype;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -92,6 +93,10 @@ struct PackedExperts {
     quant: (u32, usize),
     /// the same for down (the 4-bit format keeps down in FP8)
     down_quant: (u32, usize),
+    /// GGUF block types of gate/up and of down, when the experts are GGUF
+    /// (then `quant`/`down_quant` are unused and the scale tables hold
+    /// copies of the weight pointers)
+    gguf: [Option<GgmlType>; 2],
 }
 
 impl PackedExperts {
@@ -105,6 +110,9 @@ impl PackedExperts {
     }
     /// sizes fit the tiled kernels (k % 16, FP8 blocks / scale groups of whole steps)
     fn tiled_ok(&self, q: (u32, usize)) -> bool {
+        if self.gguf[0].is_some() {
+            return false;
+        }
         if q.0 == 0 { self.block[1].is_multiple_of(16) } else { q.1.is_multiple_of(16) }
     }
 }
@@ -119,6 +127,27 @@ fn dsize(d: DType) -> usize {
 
 fn shape2(t: &Tensor) -> (usize, usize) {
     (t.rows(), t.cols())
+}
+
+/// The kernel-name stem of a GGUF block type with GPU kernels.
+fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "ggq80",
+        GgmlType::Q4K => "ggq4k",
+        GgmlType::Q5K => "ggq5k",
+        GgmlType::Q6K => "ggq6k",
+        GgmlType::Iq4Xs => "ggiq4xs",
+        _ => return None,
+    })
+}
+
+/// Bytes per row of `k` values of a GGUF type with kernels; None unless
+/// rows are whole blocks and an even number of bytes (the kernels read
+/// 16-bit words).
+fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
+    gguf_kernel(ty)?;
+    let rb = ty.row_bytes(k as u64)? as usize;
+    (rb.is_multiple_of(2) && k.is_multiple_of(32)).then_some(rb)
 }
 
 /// Rows per workgroup of the integer GEMVs: enough that a row's 16-byte
@@ -365,6 +394,20 @@ impl VulkanBackend {
             1 => (&pe.up_w, &pe.up_s, pe.inter, pe.hidden),
             _ => (&pe.down_w, &pe.down_s, pe.hidden, pe.inter),
         };
+        if let Some(ty) = pe.gguf[(which == 2) as usize] {
+            let stem = gguf_kernel(ty).expect("packed GGUF experts have kernels");
+            let rb = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv: GGUF rows of this size have no kernel"))?;
+            if !x_cols.is_multiple_of(8) {
+                return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
+            }
+            let r = quant_rows_per_group(k / 32);
+            return self.gpu.dispatch_ordered(
+                &format!("{stem}_route"),
+                (m.div_ceil(r) as u32, routes as u32, 1),
+                &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+                ordered,
+            );
+        }
         let q = pe.quant_of(which);
         if q.0 == 0 {
             return self.fp8_gemv(out, x, x_cols, rows, experts, routes, wt.addr(), st.addr(), m, k, pe.block, ordered);
@@ -693,6 +736,38 @@ impl VulkanBackend {
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
             LinearWeight::Affine { .. } => Err(Error::backend("MLX affine weights are only supported by the Metal and CPU backends")),
+            LinearWeight::Gguf { w, ty, inp, .. } => {
+                let stem = gguf_kernel(*ty).ok_or_else(|| Error::backend(format!("no Vulkan kernel for GGUF {} weights", ty.name())))?;
+                let rb = gguf_row_bytes(*ty, *inp).ok_or_else(|| Error::backend("linear: GGUF rows of this size have no kernel"))?;
+                if *inp != k || !k.is_multiple_of(8) {
+                    return Err(Error::backend("linear: GGUF weight doesn't match the input"));
+                }
+                let r = quant_rows_per_group(k / 32);
+                let wp = self.ptr(w)?;
+                // up to 8 rows per dispatch (the prompt: chunks of 8)
+                let (e, fused) = Self::epi_or_none(epi);
+                let mut t = 0;
+                while t < n {
+                    let c = (n - t).min(GEMV_MAX_ROWS);
+                    let name = match c {
+                        1 => "n1",
+                        2 => "n2",
+                        3 | 4 => "n4",
+                        _ => "n8",
+                    };
+                    let (xc, yc) = (x + (t * k * 2) as u64, y + (t * m * 2) as u64);
+                    let mut args = vec![Arg::P(yc), Arg::P(xc), Arg::P(wp), Arg::U(c as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(r as u32)];
+                    args.extend(e);
+                    if n <= GEMV_MAX_ROWS {
+                        self.dispatch_gemv(&format!("{stem}_{name}"), grid2(m.div_ceil(r)), &args, x, n)?;
+                    } else {
+                        // chunks after the first touch other rows: no barrier
+                        self.gpu.dispatch_ordered(&format!("{stem}_{name}"), grid2(m.div_ceil(r)), &args, t == 0)?;
+                    }
+                    t += c;
+                }
+                Ok(fused)
+            }
             LinearWeight::Bf16(t) => {
                 if cm && let Some(we) = self.weight_exp(t)? {
                     let xe = self.row_scale(x, n, k)?;
@@ -835,7 +910,7 @@ impl Backend for VulkanBackend {
     fn load_weight(&self, w: &MappedWeight, dtype: DType) -> Result<Tensor> {
         let v = &w.view;
         let bytes: std::borrow::Cow<[u8]> = match (v.dtype, dtype) {
-            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
+            (StDtype::BF16, DType::BF16) | (StDtype::F32, DType::F32) | (StDtype::F8E4M3, DType::U8) | (StDtype::U8, DType::U8) => std::borrow::Cow::Borrowed(v.bytes()),
             (StDtype::BF16, DType::F32) => std::borrow::Cow::Owned(bytes_f32(&v.to_f32()?)),
             (from, to) => return Err(Error::model(format!("can't load {} ({from:?}) as {to:?}", v.name))),
         };
@@ -884,6 +959,8 @@ impl Backend for VulkanBackend {
         let mut kind: [Option<(u32, usize)>; 2] = [None, None];
         let mut fp8_block: Option<[usize; 2]> = None;
         let mut packable = true;
+        let mut gguf: [Option<GgmlType>; 2] = [None, None];
+        let mut gguf_seen = false;
         for e in &experts {
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
                 let (k, wt, sc) = match lw {
@@ -902,6 +979,17 @@ impl Backend for VulkanBackend {
                         }
                         ((4, *group), w, scale)
                     }
+                    LinearWeight::Gguf { w, ty, out, inp } if gguf_kernel(*ty).is_some() => {
+                        if i == 0 && meta.is_none() {
+                            meta = Some((*out, *inp, [1, 1]));
+                        }
+                        gguf_seen = true;
+                        if *gguf[(i == 2) as usize].get_or_insert(*ty) != *ty {
+                            packable = false;
+                        }
+                        // the weight pointer stands in for the scale table
+                        ((0, 0), w, w)
+                    }
                     _ => {
                         packable = false;
                         continue;
@@ -917,8 +1005,19 @@ impl Backend for VulkanBackend {
         let quant = kind[0].unwrap_or((0, 0));
         let down_quant = kind[1].unwrap_or((0, 0));
         let meta = meta.map(|(i, h, b)| (i, h, fp8_block.unwrap_or(b)));
+        // all GGUF or none (and a GGUF set has both types)
+        let all_gguf = gguf[0].is_some() && gguf[1].is_some();
+        if gguf_seen && (!all_gguf || experts.iter().any(|e| [&e.gate, &e.up, &e.down].iter().any(|w| !matches!(w, LinearWeight::Gguf { .. })))) {
+            packable = false;
+        }
+        if all_gguf && packable {
+            let (i, h, _) = meta.expect("seen");
+            if gguf_row_bytes(gguf[0].unwrap(), h).is_none() || gguf_row_bytes(gguf[1].unwrap(), i).is_none() {
+                packable = false;
+            }
+        }
         let packed = match (packable, meta) {
-            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && ((quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
+            (true, Some((inter, hidden, block))) if hidden % 32 == 0 && inter % 32 == 0 && (all_gguf || (quant.0 != 0 && down_quant.0 != 0) || block[1] % 4 == 0) => {
                 let up = |v: &Vec<u64>| -> Result<VkBuf> {
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                     let b = self.gpu.alloc(bytes.len(), false)?;
@@ -939,6 +1038,7 @@ impl Backend for VulkanBackend {
                     block,
                     quant,
                     down_quant,
+                    gguf,
                 }) as Arc<dyn std::any::Any + Send + Sync>)
             }
             _ => None,
@@ -1352,8 +1452,9 @@ impl Backend for VulkanBackend {
         let g = self.gpu.alloc(r * inter * 2, true)?;
         let u = self.gpu.alloc(r * inter * 2, true)?;
         let a = self.gpu.alloc(r * inter * 2, true)?;
-        if r <= ROUTE_GEMV_MAX {
-            // Decoding: read the FP8 experts directly, one subgroup per output row.
+        if r <= ROUTE_GEMV_MAX || pe.gguf[0].is_some() {
+            // Decoding (and any GGUF reading): read the experts directly,
+            // one product per route.
             let rows: Vec<u32> = routes.iter().map(|rt| rt.token).collect();
             let exps: Vec<u32> = routes.iter().map(|rt| rt.expert).collect();
             let rowb = self.stage(&bytes_u32(&rows))?;

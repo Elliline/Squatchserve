@@ -932,6 +932,7 @@ impl RocmBackend {
         match w {
             LinearWeight::Nvfp4 { .. } => Err(Error::backend("NVFP4 weights are only supported by the CUDA backend")),
             LinearWeight::Affine { .. } => Err(Error::backend("MLX affine weights are only supported by the Metal and CPU backends")),
+            LinearWeight::Gguf { .. } => Err(Error::backend("GGUF weights: ROCm kernels not written yet")),
             LinearWeight::Bf16(t) if n <= GEMV_MAX_ROWS && k.is_multiple_of(8) => {
                 let name = match n {
                     1 => "gemv_n1",

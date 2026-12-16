@@ -143,6 +143,12 @@ pub enum LinearWeight {
     /// weight is `rb(scale · q + bias)` (float32 product and sum, one
     /// rounding): the bf16 matrix MLX's `dequantize` gives.
     Affine { w: Tensor, scales: Tensor, biases: Tensor, bits: usize, group: usize, out: usize, inp: usize },
+    /// GGUF quantized blocks as stored (`crate::gguf`): `w` is U8
+    /// `[out, row bytes]`, each row `inp / block` blocks of `ty`. The
+    /// effective weight is the block's float32 dequantization
+    /// (`gguf::dequantize`), not rounded to bf16; `y[r, o] = rb(Σ_i x[r, i] ·
+    /// w[o, i])` in float32 with the sums in any order (float32-close).
+    Gguf { w: Tensor, ty: crate::gguf::GgmlType, out: usize, inp: usize },
 }
 
 impl LinearWeight {
@@ -153,6 +159,7 @@ impl LinearWeight {
             LinearWeight::Nvfp4 { w, .. } => w.shape[0],
             LinearWeight::Quant { w, .. } => w.shape[0],
             LinearWeight::Affine { out, .. } => *out,
+            LinearWeight::Gguf { out, .. } => *out,
         }
     }
     pub fn in_features(&self) -> usize {
@@ -162,6 +169,7 @@ impl LinearWeight {
             LinearWeight::Nvfp4 { w, .. } => 2 * w.shape[1],
             LinearWeight::Quant { cols, .. } => *cols,
             LinearWeight::Affine { inp, .. } => *inp,
+            LinearWeight::Gguf { inp, .. } => *inp,
         }
     }
 

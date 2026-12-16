@@ -77,6 +77,7 @@ fn weight_kind(w: &LinearWeight) -> String {
         LinearWeight::Nvfp4 { .. } => "nvfp4".into(),
         LinearWeight::Quant { bits, .. } => format!("q{bits}"),
         LinearWeight::Affine { bits, .. } => format!("affine{bits}"),
+        LinearWeight::Gguf { ty, .. } => ty.name().to_lowercase(),
     }
 }
 

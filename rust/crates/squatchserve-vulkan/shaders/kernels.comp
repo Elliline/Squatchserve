@@ -1835,8 +1835,222 @@ void main() {
 }
 #endif
 
+// ---- GGUF quantized blocks (LinearWeight::Gguf, squatchserve-core/src/gguf.rs) ----
+// One kernel per block type: ggq80 (Q8_0), ggq4k (Q4_K), ggq5k (Q5_K),
+// ggq6k (Q6_K), ggiq4xs (IQ4_XS); _n1.._n8 dense matrix-vector products for
+// up to 8 rows, _route one product per expert route. Each lane decodes one
+// 32-value piece of a row (gdeq: the formulas of gguf::dequantize, in float32)
+// and dots it with x. Rows must start 2-byte aligned (blocks are read as
+// 16-bit words; Q8_0 and Q6_K blocks are 34 and 210 bytes).
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggiq4xs_route)
+#define GGUF_K
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80_route)
+#define GT 0
+#endif
+#if defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4k_route)
+#define GT 1
+#endif
+#if defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5k_route)
+#define GT 2
+#endif
+#if defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6k_route)
+#define GT 3
+#endif
+#if defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xs_route)
+#define GT 4
+#endif
+
+float h2f(uint h) { return unpackHalf2x16(h).x; }
+// byte o (any) of the buffer at p
+uint gbyte(uint64_t p, uint o) { return (uint(BF(p).v[o >> 1]) >> (8u * (o & 1u))) & 255u; }
+// 4n bytes from even offset o into n words
+void gld8(uint64_t p, uint o, out uint q[8]) {
+    [[unroll]] for (uint i = 0; i < 8u; i++) q[i] = uint(BF(p).v[(o >> 1) + 2u * i]) | (uint(BF(p).v[(o >> 1) + 2u * i + 1u]) << 16);
+}
+void gld4(uint64_t p, uint o, out uint q[4]) {
+    [[unroll]] for (uint i = 0; i < 4u; i++) q[i] = uint(BF(p).v[(o >> 1) + 2u * i]) | (uint(BF(p).v[(o >> 1) + 2u * i + 1u]) << 16);
+}
+#define QB8(q, b) ((q[(b) >> 2] >> (8u * ((b) & 3u))) & 255u)
+const float IQ4L[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+// The 32 weights of piece c (values 32c..32c+31) of the row at p.
+void gdeq(uint64_t p, uint c, out float w[32]) {
+#if GT == 0
+    uint o = c * 34u;
+    float dd = h2f(uint(BF(p).v[o >> 1]));
+    uint q[8];
+    gld8(p, o + 2u, q);
+    [[unroll]] for (uint i = 0; i < 32u; i++) w[i] = dd * float(int(QB8(q, i) << 24) >> 24);
+#elif GT == 4
+    uint sb = c >> 3, ib = c & 7u, o = sb * 136u;
+    float dd = h2f(uint(BF(p).v[o >> 1]));
+    uint sh = uint(BF(p).v[(o >> 1) + 1u]);
+    uint lo = (gbyte(p, o + 4u + ib / 2u) >> (4u * (ib & 1u))) & 15u;
+    uint hi = (sh >> (2u * ib)) & 3u;
+    precise float dl = dd * float(int(lo | (hi << 4)) - 32);
+    uint q[4];
+    gld4(p, o + 8u + 16u * ib, q);
+    [[unroll]] for (uint j = 0; j < 16u; j++) {
+        uint b = QB8(q, j);
+        w[j] = dl * IQ4L[b & 15u];
+        w[j + 16u] = dl * IQ4L[b >> 4];
+    }
+#elif GT == 1 || GT == 2
+#if GT == 1
+    const uint BS = 144u, QS = 16u;
+#else
+    const uint BS = 176u, QS = 48u;
+#endif
+    uint sb = c >> 3, j = c & 7u, g = j >> 1, hb = j & 1u, o = sb * BS;
+    float dd = h2f(uint(BF(p).v[o >> 1])), dmin = h2f(uint(BF(p).v[(o >> 1) + 1u]));
+    uint s, m;
+    if (j < 4u) {
+        s = gbyte(p, o + 4u + j) & 63u;
+        m = gbyte(p, o + 8u + j) & 63u;
+    } else {
+        // the 12 scale bytes start at o + 4: sc[j + 4], sc[j - 4], sc[j]
+        uint a = gbyte(p, o + 8u + j);
+        uint scm4 = gbyte(p, o + j), scj = gbyte(p, o + 4u + j);
+        s = (a & 15u) | ((scm4 >> 6) << 4);
+        m = (a >> 4) | ((scj >> 6) << 4);
+    }
+    precise float d0 = dd * float(s);
+    precise float n0 = dmin * float(m);
+    uint q[8];
+    gld8(p, o + QS + 32u * g, q);
+#if GT == 2
+    uint qh[8];
+    gld8(p, o + 16u, qh);
+#endif
+    [[unroll]] for (uint l = 0; l < 32u; l++) {
+        uint v = (QB8(q, l) >> (4u * hb)) & 15u;
+#if GT == 2
+        v |= ((QB8(qh, l) >> j) & 1u) << 4;
+#endif
+        precise float t = d0 * float(v);
+        w[l] = t - n0;
+    }
+#else
+    uint sb = c >> 3, j = c & 7u, h = j >> 2, q4 = j & 3u, o = sb * 210u;
+    float dd = h2f(uint(BF(p).v[(o + 208u) >> 1]));
+    uint ql[8], qh[8];
+    gld8(p, o + 64u * h + 32u * (q4 & 1u), ql);
+    gld8(p, o + 128u + 32u * h, qh);
+    uint s4 = 4u * (q4 >> 1), hs = 2u * q4;
+    precise float ds0 = dd * float(int(gbyte(p, o + 192u + 8u * h + 2u * q4) << 24) >> 24);
+    precise float ds1 = dd * float(int(gbyte(p, o + 192u + 8u * h + 2u * q4 + 1u) << 24) >> 24);
+    [[unroll]] for (uint l = 0; l < 32u; l++) {
+        int v = int(((QB8(ql, l) >> s4) & 15u) | (((QB8(qh, l) >> hs) & 3u) << 4)) - 32;
+        w[l] = (l < 16u ? ds0 : ds1) * float(v);
+    }
+#endif
+}
+// x[c*32 .. c*32+32) of the bf16 row at xr, dotted with w
+float gdot(uint64_t xr, uint c, float w[32]) {
+    float part = 0.0;
+    [[unroll]] for (uint i = 0; i < 4u; i++) {
+        float xf[8];
+        unpack8(V4(xr).v[c * 4u + i], xf);
+        [[unroll]] for (uint e = 0; e < 8u; e++) part = fma(xf[e], w[i * 8u + e], part);
+    }
+    return part;
+}
+#endif
+
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xs_n8)
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggiq4xs_n1)
+#define NMAX 1
+#endif
+#if defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggiq4xs_n2)
+#define NMAX 2
+#endif
+#if defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggiq4xs_n4)
+#define NMAX 4
+#endif
+#if defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggiq4xs_n8)
+#define NMAX 8
+#endif
+// y[r, m] = rb(sum_c x[r, c] * w[m, c]) for r < n <= NMAX, w GGUF blocks
+// (row_bytes per row). R output rows per workgroup, the 8/R subgroups of a
+// row splitting its 32-value pieces. k % 32 == 0 (whole blocks). Then the
+// epilogue chain (epi_chain).
+// out, x, w, n, m, k, row_bytes, R, nops, op0, c0, op1, c1, op2, c2
+layout(local_size_x = 256) in;
+shared float gpart[8][NMAX];
+void main() {
+    uint n = AU(3), mm = AU(4), k = AU(5), rbytes = AU(6), R = AU(7);
+    uint S = 8u / R;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = sg / S, part = sg % S;
+    uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * R + rl;
+    float acc[NMAX];
+    [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = 0.0;
+    if (row < mm) {
+        uint64_t wrow = A(2) + uint64_t(row) * uint64_t(rbytes);
+        for (uint c = part * 32u + lane; c < k / 32u; c += 32u * S) {
+            float w[32];
+            gdeq(wrow, c, w);
+            [[unroll]] for (uint r = 0; r < NMAX; r++)
+                if (r < n) acc[r] += gdot(A(1) + uint64_t(r) * uint64_t(k) * 2ul, c, w);
+        }
+    }
+    [[unroll]] for (uint r = 0; r < NMAX; r++) {
+        float v = subgroupAdd(acc[r]);
+        if (lane == 0u) gpart[sg][r] = v;
+    }
+    barrier();
+    uint t = gl_LocalInvocationID.x;
+    uint orl = t / NMAX, r = t % NMAX;
+    uint orow = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * R + orl;
+    if (orl < R && r < n && orow < mm) {
+        float sum = 0.0;
+        for (uint p = 0; p < S; p++) sum += gpart[orl * S + p][r];
+        st(A(0), r * mm + orow, epi_chain(sum, 8u));
+    }
+}
+#endif
+#if defined(KERNEL_ggq80_route) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggiq4xs_route)
+// One matrix-vector product per route (workgroup row y) with GGUF experts:
+// out[r, row] = rb(sum_c x[rows[r], c] * w) with expert experts[r] (w_ptrs:
+// per-expert [m, row_bytes]). R output rows per workgroup, 8/R subgroups
+// split k. k % 32 == 0, x_cols % 8 == 0.
+// out, x, rows, experts, w_ptrs, m, k, row_bytes, x_cols, R
+layout(local_size_x = 256) in;
+shared float grpart[8];
+void main() {
+    uint mm = AU(5), k = AU(6), rbytes = AU(7), x_cols = AU(8), R = AU(9);
+    uint S = 8u / R;
+    uint r = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = sg / S, part = sg % S;
+    uint row = gl_WorkGroupID.x * R + rl;
+    float acc = 0.0;
+    if (row < mm) {
+        uint e = U32(A(3)).v[r];
+        uint64_t w = U64(A(4)).v[e] + uint64_t(row) * uint64_t(rbytes);
+        uint64_t xr = A(1) + uint64_t(U32(A(2)).v[r]) * uint64_t(x_cols) * 2ul;
+        for (uint c = part * 32u + lane; c < k / 32u; c += 32u * S) {
+            float wv[32];
+            gdeq(w, c, wv);
+            acc += gdot(xr, c, wv);
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) grpart[sg] = acc;
+    barrier();
+    uint t = gl_LocalInvocationID.x;
+    if (t < R) {
+        uint orow = gl_WorkGroupID.x * R + t;
+        if (orow < mm) {
+            float sum = 0.0;
+            for (uint p = 0; p < S; p++) sum += grpart[t * S + p];
+            st(A(0), r * mm + orow, sum);
+        }
+    }
+}
+#endif
+
 // A kernel name must be given.
-#if !defined(KERNEL_embedding) && !defined(KERNEL_strided_cols) && !defined(KERNEL_tile_cols) && !defined(KERNEL_gather_rows) \
+#if !defined(GGUF_K) && !defined(KERNEL_embedding) && !defined(KERNEL_strided_cols) && !defined(KERNEL_tile_cols) && !defined(KERNEL_gather_rows) \
  && !defined(KERNEL_rms_norm) && !defined(KERNEL_gated_rms_norm) && !defined(KERNEL_unary) && !defined(KERNEL_binary) \
  && !defined(KERNEL_swiglu) && !defined(KERNEL_hc_mix) && !defined(KERNEL_hc_inject) && !defined(KERNEL_conv1d_causal) \
  && !defined(KERNEL_conv_state_next) && !defined(KERNEL_deltanet_gates) && !defined(KERNEL_delta_rule_128) && !defined(KERNEL_rope) \

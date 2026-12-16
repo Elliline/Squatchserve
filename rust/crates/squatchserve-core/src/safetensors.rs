@@ -157,10 +157,78 @@ impl TensorView {
     }
 }
 
-/// All tensors of a checkpoint (one or many safetensors files).
+/// All tensors of a checkpoint (one or many safetensors files, or a GGUF
+/// presented under the official names: `crate::gguf_qwen4`).
 pub struct Checkpoint {
     files: Vec<Arc<MappedFile>>,
     entries: HashMap<String, Entry>,
+    /// GGUF-quantized matrices (U8 `[out, row bytes]` entries): their type
+    /// and input size.
+    gguf: HashMap<String, (crate::gguf::GgmlType, usize)>,
+}
+
+impl MappedFile {
+    /// Bytes made at load (a GGUF tensor rearranged or converted), held in
+    /// an anonymous mapping so views work as on a file.
+    pub fn owned(label: &str, bytes: &[u8]) -> Result<Arc<MappedFile>> {
+        let mut m = memmap2::MmapMut::map_anon(bytes.len().max(1)).map_err(|e| Error::io(format!("{label}: {e}")))?;
+        m[..bytes.len()].copy_from_slice(bytes);
+        let map = m.make_read_only().map_err(|e| Error::io(format!("{label}: {e}")))?;
+        Ok(Arc::new(MappedFile { path: PathBuf::from(label), map }))
+    }
+}
+
+/// Builds a `Checkpoint` from byte ranges of mapped files (a GGUF's).
+#[derive(Default)]
+pub struct CheckpointBuilder {
+    files: Vec<Arc<MappedFile>>,
+    entries: HashMap<String, Entry>,
+    gguf: HashMap<String, (crate::gguf::GgmlType, usize)>,
+}
+
+impl CheckpointBuilder {
+    pub fn add_file(&mut self, f: Arc<MappedFile>) -> usize {
+        self.files.push(f);
+        self.files.len() - 1
+    }
+    /// A tensor at bytes `start..end` of file `file`; the length must match
+    /// the dtype and shape.
+    pub fn view(&mut self, name: &str, file: usize, dtype: StDtype, shape: &[usize], start: usize, end: usize) -> Result<()> {
+        let f = self.files.get(file).ok_or_else(|| Error::model(format!("{name}: no such file")))?;
+        let numel = shape.iter().try_fold(1usize, |a, d| a.checked_mul(*d)).ok_or_else(|| Error::model(format!("{name}: shape too big")))?;
+        if start > end || end > f.map.len() || numel.checked_mul(dtype.size()) != Some(end - start) {
+            return Err(Error::model(format!("{name}: bytes {start}..{end} don't fit {dtype:?} {shape:?}")));
+        }
+        if self.entries.insert(name.to_string(), Entry { file, dtype, shape: shape.to_vec(), start, end }).is_some() {
+            return Err(Error::model(format!("{name} added twice")));
+        }
+        Ok(())
+    }
+    /// A tensor made at load.
+    pub fn owned(&mut self, name: &str, dtype: StDtype, shape: &[usize], bytes: &[u8]) -> Result<()> {
+        let f = self.add_file(MappedFile::owned(name, bytes)?);
+        self.view(name, f, dtype, shape, 0, bytes.len())
+    }
+    /// A GGUF-quantized matrix `[out, inp]` of type `ty` at `start..` of
+    /// `file` (`out` rows of whole blocks).
+    pub fn quant(&mut self, name: &str, file: usize, ty: crate::gguf::GgmlType, out: usize, inp: usize, start: usize) -> Result<()> {
+        let row = ty.row_bytes(inp as u64).ok_or_else(|| Error::model(format!("{name}: {inp} inputs are not whole {} blocks", ty.name())))? as usize;
+        let end = row.checked_mul(out).and_then(|b| b.checked_add(start)).ok_or_else(|| Error::model(format!("{name}: too big")))?;
+        self.view(name, file, StDtype::U8, &[out, row], start, end)?;
+        self.gguf.insert(name.to_string(), (ty, inp));
+        Ok(())
+    }
+    /// `quant` for bytes made at load.
+    pub fn quant_owned(&mut self, name: &str, ty: crate::gguf::GgmlType, out: usize, inp: usize, bytes: &[u8]) -> Result<()> {
+        let f = self.add_file(MappedFile::owned(name, bytes)?);
+        self.quant(name, f, ty, out, inp, 0)
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+    pub fn build(self) -> Checkpoint {
+        Checkpoint { files: self.files, entries: self.entries, gguf: self.gguf }
+    }
 }
 
 impl Checkpoint {
@@ -175,7 +243,7 @@ impl Checkpoint {
         if paths.is_empty() {
             return Err(Error::not_found(format!("no .safetensors files in {}", dir.display())));
         }
-        let mut ck = Checkpoint { files: Vec::new(), entries: HashMap::new() };
+        let mut ck = Checkpoint { files: Vec::new(), entries: HashMap::new(), gguf: HashMap::new() };
         for p in paths {
             ck.add_file(&p)?;
         }
@@ -241,6 +309,17 @@ impl Checkpoint {
         }
         self.files.push(Arc::new(MappedFile { path: path.to_path_buf(), map }));
         Ok(())
+    }
+
+    /// A GGUF-quantized matrix's type and input size (its entry holds the
+    /// raw blocks as U8 `[out, row bytes]`).
+    pub fn gguf_type(&self, name: &str) -> Option<(crate::gguf::GgmlType, usize)> {
+        self.gguf.get(name).copied()
+    }
+
+    /// Whether this checkpoint was made from a GGUF.
+    pub fn is_gguf(&self) -> bool {
+        !self.gguf.is_empty()
     }
 
     /// The mapped files, in name order.
