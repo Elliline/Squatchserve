@@ -395,8 +395,20 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        // Halo's backends aren't batch-invariant: the scheduler then runs
+        // one request at a time (the total is one stream's speed, queued)
+        println!("(batch-invariant backend: {}; requests run {})", engine.model.backend.batch_invariant(), if engine.model.backend.batch_invariant() { "together" } else { "one at a time" });
         for m in &users_modes {
             set_mode(&mut engine, m);
+            // a mode the engine would cap is refused, as in the single-user cells
+            if m != "plain" {
+                let want = engine.drafts_for(&SamplingParams::greedy()).map(|o| o.max_drafts);
+                let k = if let Some(d) = m.strip_prefix("mtp") { d.parse().unwrap_or(0) } else { m[1..].parse::<usize>().unwrap_or(1).saturating_sub(1) };
+                if want != Some(k) {
+                    println!("{n_users} users, {m}: refused by the engine (would draft {want:?})");
+                    continue;
+                }
+            }
             let e = Arc::new(engine);
             let mut v = Vec::new();
             let mut temps = Vec::new();

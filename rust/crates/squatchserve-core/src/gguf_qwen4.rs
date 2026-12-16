@@ -119,6 +119,7 @@ impl B<'_> {
         }
         if Self::is_quant(ty) {
             // rows the kernels can't take: decoded once, as bf16
+            crate::gguf::check_decode(gg, ((b - a) * inp) as u64)?;
             let mut vals = vec![0f32; (b - a) * inp];
             crate::gguf::dequantize(ty, &self.g.bytes(gg).expect("located")[a * row..b * row], &mut vals)?;
             return self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[b - a, inp], &bf16_bytes(&vals));
@@ -147,6 +148,7 @@ impl B<'_> {
         if Self::is_quant(ty) && Self::gpu_rows(ty, inp) {
             self.b.quant_owned(&format!("{hf}.weight"), ty, src.len(), inp, &v)
         } else {
+            crate::gguf::check_decode(gg, (src.len() * inp) as u64)?;
             let mut vals = vec![0f32; src.len() * inp];
             crate::gguf::dequantize(ty, &v, &mut vals)?;
             self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[src.len(), inp], &bf16_bytes(&vals))
@@ -189,6 +191,7 @@ impl B<'_> {
         if Self::is_quant(ty) && Self::gpu_rows(ty, new_inp) {
             self.b.quant_owned(&format!("{hf}.weight"), ty, out, new_inp, &v)
         } else {
+            crate::gguf::check_decode(gg, (out * new_inp) as u64)?;
             let mut vals = vec![0f32; out * new_inp];
             crate::gguf::dequantize(ty, &v, &mut vals)?;
             self.b.owned(&format!("{hf}.weight"), StDtype::BF16, &[out, new_inp], &bf16_bytes(&vals))
@@ -366,7 +369,11 @@ pub fn checkpoint(g: &GgufModel, c: &Qwen4Config) -> Result<Checkpoint> {
             let [inp, out, ne] = t.dims[..] else { return Err(Error::model(format!("{en} is not [in, out, experts]"))) };
             let (inp, out, ne) = (inp as usize, out as usize, ne as usize);
             if ne != c.num_experts || !B::is_quant(ty) || !B::gpu_rows(ty, inp) {
-                return Err(Error::model(format!("{en}: {ne} experts of {}", ty.name())));
+                return Err(Error::model(format!(
+                    "{en}: {ne} experts of {} with rows of {inp} (expected {} experts of a supported type; Q8_0 rows need an even number of blocks)",
+                    ty.name(),
+                    c.num_experts
+                )));
             }
             let row = ty.row_bytes(inp as u64).ok_or_else(|| Error::model(format!("{en}: bad row")))? as usize;
             for e in 0..ne {

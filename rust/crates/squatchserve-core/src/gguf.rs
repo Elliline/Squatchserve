@@ -305,6 +305,15 @@ const MAX_STRING_TOTAL: u64 = 512 << 20;
 /// Values one `GgufModel::f32` call may decode (4 GB of float32).
 const MAX_DECODE: u64 = 1 << 30;
 
+/// Err unless `n` values are within what one decode may produce
+/// (MAX_DECODE): for every caller that allocates a decode buffer.
+pub fn check_decode(name: &str, n: u64) -> Result<()> {
+    if n > MAX_DECODE {
+        return Err(Error::model(format!("{name}: {n} values is more than this reader decodes")));
+    }
+    Ok(())
+}
+
 struct Reader<R: Read> {
     r: R,
     pos: u64,
@@ -396,11 +405,14 @@ pub struct Budget {
 
 /// Opened without blocking, so a pipe or device in place of a part can't
 /// hang the open (it is then refused as not a regular file).
-#[cfg(target_os = "linux")]
+/// (The value where it is known: Linux on x86-64, ARM64 and RISC-V, and
+/// macOS; elsewhere none, and the regular-file check still refuses a pipe
+/// once it is open.)
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
 const O_NONBLOCK: i32 = 0o4000;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x0004;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")), target_os = "macos")))]
 const O_NONBLOCK: i32 = 0;
 
 impl GgufFile {
@@ -540,6 +552,7 @@ impl GgufFile {
             return Err(Error::invalid(format!("{}: split.no is not 0", first.display())));
         }
         let mut parts = vec![f];
+        // (part 0's split.no was checked above)
         for i in 2..=count {
             let p = first.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"));
             let g = GgufFile::open_in(&p, &mut budget)?;
@@ -550,9 +563,6 @@ impl GgufFile {
                 return Err(Error::invalid(format!("{}: split.no is not {}", p.display(), i - 1)));
             }
             parts.push(g);
-        }
-        if parts[0].meta.get("split.no").and_then(MetaValue::as_u64).unwrap_or(0) != 0 {
-            return Err(Error::invalid(format!("{}: split.no is not 0", first.display())));
         }
         let mut seen = std::collections::BTreeSet::new();
         for p in &parts {
