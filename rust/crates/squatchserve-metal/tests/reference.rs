@@ -883,8 +883,9 @@ fn prompt_sparse_attention_matches_the_host_choice() {
     let vc = gpu.upload(HostData::Bf16(&bf(&rnd(rows * kvh * hd, &mut next))), &[rows, kvh * hd]).unwrap();
     // queries 200..=499 (some under the budget of 64 groups = 256 tokens),
     // 460..=759, and 4,300.. (over 1,024 groups: index_select's later passes)
-    // groups of 4 (the model's) and of 6 (not dividing the 32-key tiles)
-    for (gs, budget, p0, n) in [(4usize, 64usize, 200usize, 300usize), (4, 64, 460, 300), (4, 64, 4300, 40), (6, 42, 300, 300)] {
+    // groups of 4 (the model's) and of 6 (not dividing the 32-key tiles;
+    // budget 42 groups = 252 tokens, so from 200 some queries are under it)
+    for (gs, budget, p0, n) in [(4usize, 64usize, 200usize, 300usize), (4, 64, 460, 300), (4, 64, 4300, 40), (6, 42, 200, 300)] {
         let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
         let ncols = (p0 + n) / gs;
         let q = gpu.upload(HostData::Bf16(&bf(&rnd(n * heads * hd, &mut next))), &[n, heads * hd]).unwrap();
@@ -900,12 +901,12 @@ fn prompt_sparse_attention_matches_the_host_choice() {
             metal.start_trace();
             let a = gpu.attention_indexed(&q, &gate, &kc, &vc, &positions, &scores, budget, heads, kvh, hd, gs, 1.0 / 16.0).unwrap();
             let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
-            assert_eq!(kernels.iter().any(|k| k == "index_select"), on, "from {p0}, GPU choice {on}: kernels {kernels:?}");
+            assert_eq!(kernels.iter().any(|k| k == "index_select"), on, "from {p0}, groups of {gs}, GPU choice {on}: kernels {kernels:?}");
             outs.push(gpu.to_host_f32(&a).unwrap());
         }
         metal.prompt_topk.store(true, std::sync::atomic::Ordering::Relaxed);
         metal.sparse_nax.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "from {p0}: GPU and host key choices give different attention");
+        assert!(outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "from {p0}, groups of {gs}, budget {budget}: GPU and host key choices give different attention");
         assert!(outs[0].iter().any(|v| *v != 0.0));
         // on the matrix units (masked, tiles skipped): the same attention up to
         // the order of the sums
@@ -913,15 +914,15 @@ fn prompt_sparse_attention_matches_the_host_choice() {
             metal.start_trace();
             let a = gpu.attention_indexed(&q, &gate, &kc, &vc, &positions, &scores, budget, heads, kvh, hd, gs, 1.0 / 16.0).unwrap();
             let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
-            assert!(kernels.iter().any(|k| k == "attention_nax_masked"), "from {p0}: kernels {kernels:?}");
+            assert!(kernels.iter().any(|k| k == "attention_nax_masked"), "from {p0}, groups of {gs}, budget {budget}: kernels {kernels:?}");
             let m = gpu.to_host_f32(&a).unwrap();
             let num: f64 = m.iter().zip(&outs[0]).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
             let den: f64 = outs[0].iter().map(|a| (*a as f64).powi(2)).sum();
             let rel = (num / den).sqrt();
             let worst = m.iter().zip(&outs[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            eprintln!("from {p0}: matrix-unit sparse attention vs attention_gqa8: relative RMS {rel:.2e}, largest difference {worst:.2e}");
-            assert!(m.iter().all(|v| v.is_finite()), "from {p0}, groups of {gs}: matrix-unit sparse attention isn't finite");
-            assert!(rel < 5e-3 && worst < 2e-2, "from {p0}, groups of {gs}: matrix-unit sparse attention differs by {rel:.2e} (largest {worst:.2e})");
+            eprintln!("from {p0}, groups of {gs}, budget {budget}: matrix-unit sparse attention vs attention_gqa8: relative RMS {rel:.2e}, largest difference {worst:.2e}");
+            assert!(m.iter().all(|v| v.is_finite()), "from {p0}, groups of {gs}, budget {budget}: matrix-unit sparse attention isn't finite");
+            assert!(rel < 5e-3 && worst < 2e-2, "from {p0}, groups of {gs}, budget {budget}: matrix-unit sparse attention differs by {rel:.2e} (largest {worst:.2e})");
         }
     }
 }

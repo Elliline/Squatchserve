@@ -115,7 +115,7 @@ so those slots come out the same as in a full block.
 |---|---|
 | `SQUATCHSERVE_DRAFTER` | `off`, `mtp`, `dflash2` or `auto` (per request: `dflash2` when the last user message looks like code, else `mtp`); unset, with the drafter's folder given: `dflash2` on CUDA, `auto` on Metal, `mtp` elsewhere; no folder: `mtp` |
 | `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start (a drafter that doesn't fit the model is skipped with a warning unless `dflash2` was asked for) |
-| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8 on CUDA, the most a step can check there; 4 on Metal, measured fastest on the Mac Studio) |
+| `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8, the most a step can check on CUDA and Metal; on the Mac Studio block 8 was measured fastest for code in studio-speed-6, but chat with `SQUATCHSERVE_DRAFTER=dflash2` runs slower there at block 8 than at 4, 76.5 against 86.7 tok/s: for chat-heavy use keep `auto`, which sends chat to MTP, or set 4) |
 | `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head. Cut from BF16, FP8 and (since 2026-12-15) MLX affine heads |
 | `SQUATCHSERVE_DFLASH2_CUTOFF` | greedy steps check drafts only while the drafter's confidence that all of them are right stays at or above this; 0-1, default 0.1; 0 = always the whole block |
 | `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` | block size for sampled requests (default off) |
@@ -257,8 +257,15 @@ below, DFlash2 block 3 managed 75.5 tok/s on chat and 110.2 on code.
   from 92 to 98.5 and code from 137 to 145.
 - **Checking more rows a step.** Metal now checks up to 8 rows (it was 4).
   But checking 5 to 8 rows costs about what 8 rows do (22-25 ms, against
-  16.9 ms for 4 and 10.6 ms for 1), so blocks 6 and 8 keep more drafts and
-  still run slower. Block 4 is Metal's default.
+  16.9 ms for 4 and 10.6 ms for 1), so blocks 6 and 8 kept more drafts and
+  still ran slower (the table above). Metal's default was 4 (applied as 4
+  drafts, i.e. block 5, until studio-speed-6 fixed how an unset default
+  is read).
+- **studio-speed-6 (later the same day, faster checking).** Measured again
+  (tok/s, middle of 3): block 4 chat 86.7 / code 160.9, block 8 chat 76.5 /
+  code 177.6, MTP chat 98.7 / code 120.5, plain chat 96.5 / code 94.7. So
+  block 8 became Metal's default (which `auto` uses for code), and `auto`
+  keeps chat on MTP, which beat both blocks measured (4 and 8) on chat.
 - **Where the time goes.** On the Studio, the check is most of a step. A
   drafter pass was about 3.3 ms (measured with the whole head, before
   the cut); the check of 4 rows is about 17 ms.

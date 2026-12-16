@@ -94,11 +94,14 @@ impl DrafterKind {
     }
 }
 
-/// DFlash2 drafts per step from a block size setting ("N" = N - 1 drafts,
-/// "0"/"off" = none).
+/// Drafts per step (block size - 1) from a block-size setting, or from the
+/// block size `default` when unset (0 = off either way).
 fn dflash_block_env(name: &str, default: usize) -> Result<usize> {
     match std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
-        None => Ok(default),
+        // (a block size, like the setting: it used to be taken as drafts,
+        // one too many; drafts are capped at MAX_DRAFTS = 7 and
+        // invariant_rows - 1, so a default of 8 gives the same either way)
+        None => Ok(default.saturating_sub(1)),
         Some(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => Ok(0),
         Some(v) => match v.trim().parse::<usize>() {
             Ok(b) if (2..=spec::MAX_DRAFTS + 1).contains(&b) => Ok(b - 1),
@@ -111,15 +114,13 @@ fn dflash_block_env(name: &str, default: usize) -> Result<usize> {
 /// docs/dflash2.md); sampled drafting off until measured to pay.
 pub const DFLASH2_DEFAULT_BLOCK: usize = 8;
 
-/// The default DFlash2 block size for a backend: `DFLASH2_DEFAULT_BLOCK`,
-/// except Metal, where checking 5-8 rows costs about as much as 8 and
-/// block 4 was measured fastest for chat and code (docs/dflash2.md, "Mac
-/// Studio results").
-pub fn dflash2_default_block(backend: &str) -> usize {
-    match backend {
-        "metal" => 4,
-        _ => DFLASH2_DEFAULT_BLOCK,
-    }
+/// The default DFlash2 block size for a backend: `DFLASH2_DEFAULT_BLOCK`
+/// everywhere now. Metal's was 4 (applied as 4 drafts before the fix in
+/// `dflash_block_env`) until the Studio measured block 8 faster for code
+/// than block 4 (178 against 161 tok/s, studio-speed-6); Metal's default
+/// drafter sends chat to MTP, which beat blocks 4 and 8 there.
+pub fn dflash2_default_block(_backend: &str) -> usize {
+    DFLASH2_DEFAULT_BLOCK
 }
 
 /// Whether a request looks like a code request, from the text of its last
@@ -1193,6 +1194,17 @@ fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize, max_b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash_block_default_is_a_block_size() {
+        // unset: the default block size, as drafts (block - 1), like a setting
+        let unset = "SQUATCHSERVE_TEST_DFLASH2_BLOCK_NEVER_SET";
+        assert_eq!(dflash_block_env(unset, 8).unwrap(), 7);
+        assert_eq!(dflash_block_env(unset, 4).unwrap(), 3);
+        assert_eq!(dflash_block_env(unset, 0).unwrap(), 0);
+        assert_eq!(dflash2_default_block("metal"), 8);
+        assert_eq!(dflash2_default_block("cuda"), DFLASH2_DEFAULT_BLOCK);
+    }
 
     fn user(msgs: &[(&str, &str)]) -> GenRequest {
         GenRequest {
