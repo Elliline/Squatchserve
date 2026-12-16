@@ -417,3 +417,11 @@ fn dflash2_is_the_default_drafter_when_given() {
     assert_eq!(engine.drafter, DrafterKind::Mtp);
     assert!(!engine.dflash_sampled_by_mtp);
 }
+
+/// The GGUF block kernels against the CPU backend (synthetic blocks).
+#[test]
+fn gguf_kernels_match_cpu() {
+    let gpu = squatchserve_vulkan::VulkanBackend::new().expect("open the GPU");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    squatchserve_core::gguf_check::check(&gpu, &cpu).unwrap();
+}

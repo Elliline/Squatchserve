@@ -43,6 +43,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[
 layout(buffer_reference, std430, buffer_reference_align = 1) buffer U8 { uint8_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer GV2 { uvec2 v[]; };
 
 float b2f(uint b) { return uintBitsToFloat(b << 16); }
 uint f2b(float x) {
@@ -1841,7 +1842,8 @@ void main() {
 // up to 8 rows, _route one product per expert route. Each lane decodes one
 // 32-value piece of a row (gdeq: the formulas of gguf::dequantize, in float32)
 // and dots it with x. Rows must start 2-byte aligned (blocks are read as
-// 16-bit words; Q8_0 and Q6_K blocks are 34 and 210 bytes).
+// 16-bit words; Q8_0 and Q6_K blocks are 34 and 210 bytes), and 16-byte
+// aligned for Q4_K, Q5_K and IQ4_XS (read in 16- and 8-byte pieces).
 #if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggiq4xs_route)
 #define GGUF_K
 #if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80_route)
@@ -1871,28 +1873,51 @@ void gld4(uint64_t p, uint o, out uint q[4]) {
     [[unroll]] for (uint i = 0; i < 4u; i++) q[i] = uint(BF(p).v[(o >> 1) + 2u * i]) | (uint(BF(p).v[(o >> 1) + 2u * i + 1u]) << 16);
 }
 #define QB8(q, b) ((q[(b) >> 2] >> (8u * ((b) & 3u))) & 255u)
-const float IQ4L[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
-// The 32 weights of piece c (values 32c..32c+31) of the row at p.
-void gdeq(uint64_t p, uint c, out float w[32]) {
+// IQ4 levels (-127 .. 113) as signed bytes in four words, picked by bits
+// (no indexed table: a per-lane table lookup was the slowest part)
+float iq4l(uint i) {
+    uint w = (i & 8u) != 0u ? ((i & 4u) != 0u ? 0x71594535u : 0x26190D01u) : ((i & 4u) != 0u ? 0xF6EADDCFu : 0xBFAD9881u);
+    return float(bitfieldExtract(int(w), int((i & 3u) * 8u), 8));
+}
+// Piece c (values 32c..32c+31) of the row at p as integer levels q[] and
+// its scales: weight l = a0 * q[l] (l < 16) or a1 * q[l] (l >= 16), minus
+// b (the K-quant minimum; 0 for the others). gdot folds the scales in once
+// per half: a0 * sum(x q) + a1 * sum(x q) - b * sum(x).
+void gdeq(uint64_t p, uint c, out float q[32], out float a0, out float a1, out float b) {
+    b = 0.0;
 #if GT == 0
-    uint o = c * 34u;
-    float dd = h2f(uint(BF(p).v[o >> 1]));
-    uint q[8];
-    gld8(p, o + 2u, q);
-    [[unroll]] for (uint i = 0; i < 32u; i++) w[i] = dd * float(int(QB8(q, i) << 24) >> 24);
+    // 34-byte blocks in rows of whole 4-byte words: 9 aligned words cover
+    // the block (d first, at an even or odd half-word)
+    uint o = c * 34u, b4 = o >> 2;
+    uint wd[9];
+    [[unroll]] for (uint i = 0; i < 9u; i++) wd[i] = U32(p).v[b4 + i];
+    uint qw[8];
+    if ((o & 2u) == 0u) {
+        a0 = unpackHalf2x16(wd[0]).x;
+        [[unroll]] for (uint i = 0; i < 8u; i++) qw[i] = (wd[i] >> 16) | (wd[i + 1u] << 16);
+    } else {
+        a0 = unpackHalf2x16(wd[0]).y;
+        [[unroll]] for (uint i = 0; i < 8u; i++) qw[i] = wd[i + 1u];
+    }
+    a1 = a0;
+    [[unroll]] for (uint i = 0; i < 32u; i++) q[i] = float(bitfieldExtract(int(qw[i >> 2]), int((i & 3u) * 8u), 8));
 #elif GT == 4
+    // 136-byte blocks, 8-byte aligned (rows start 16-byte aligned):
+    // header d | scales_h | scales_l[4], then 16 bytes per piece
     uint sb = c >> 3, ib = c & 7u, o = sb * 136u;
-    float dd = h2f(uint(BF(p).v[o >> 1]));
-    uint sh = uint(BF(p).v[(o >> 1) + 1u]);
-    uint lo = (gbyte(p, o + 4u + ib / 2u) >> (4u * (ib & 1u))) & 15u;
+    uvec2 hdr = GV2(p).v[o >> 3];
+    float dd = unpackHalf2x16(hdr.x).x;
+    uint sh = hdr.x >> 16;
+    uint lo = (hdr.y >> (4u * ib)) & 15u;
     uint hi = (sh >> (2u * ib)) & 3u;
-    precise float dl = dd * float(int(lo | (hi << 4)) - 32);
-    uint q[4];
-    gld4(p, o + 8u + 16u * ib, q);
-    [[unroll]] for (uint j = 0; j < 16u; j++) {
-        uint b = QB8(q, j);
-        w[j] = dl * IQ4L[b & 15u];
-        w[j + 16u] = dl * IQ4L[b >> 4];
+    a0 = dd * float(int(lo | (hi << 4)) - 32);
+    a1 = a0;
+    uvec2 q0 = GV2(p).v[(o >> 3) + 1u + 2u * ib], q1 = GV2(p).v[(o >> 3) + 2u + 2u * ib];
+    uint qw[4] = uint[4](q0.x, q0.y, q1.x, q1.y);
+    [[unroll]] for (uint jj = 0; jj < 16u; jj++) {
+        uint bt = QB8(qw, jj);
+        q[jj] = iq4l(bt & 15u);
+        q[jj + 16u] = iq4l(bt >> 4);
     }
 #elif GT == 1 || GT == 2
 #if GT == 1
@@ -1900,34 +1925,37 @@ void gdeq(uint64_t p, uint c, out float w[32]) {
 #else
     const uint BS = 176u, QS = 48u;
 #endif
+    // 144/176-byte blocks, 16-byte aligned (rows start 16-byte aligned):
+    // the first 16 bytes are d, dmin and the 12 scale bytes
     uint sb = c >> 3, j = c & 7u, g = j >> 1, hb = j & 1u, o = sb * BS;
-    float dd = h2f(uint(BF(p).v[o >> 1])), dmin = h2f(uint(BF(p).v[(o >> 1) + 1u]));
+    uvec4 hdr = V4(p).v[o >> 4];
+    vec2 dm = unpackHalf2x16(hdr.x);
+    uint sc[3] = uint[3](hdr.y, hdr.z, hdr.w);
     uint s, m;
     if (j < 4u) {
-        s = gbyte(p, o + 4u + j) & 63u;
-        m = gbyte(p, o + 8u + j) & 63u;
+        s = QB8(sc, j) & 63u;
+        m = QB8(sc, j + 4u) & 63u;
     } else {
-        // the 12 scale bytes start at o + 4: sc[j + 4], sc[j - 4], sc[j]
-        uint a = gbyte(p, o + 8u + j);
-        uint scm4 = gbyte(p, o + j), scj = gbyte(p, o + 4u + j);
-        s = (a & 15u) | ((scm4 >> 6) << 4);
-        m = (a >> 4) | ((scj >> 6) << 4);
+        // sc[j + 4], sc[j - 4], sc[j]
+        uint a = QB8(sc, j + 4u);
+        s = (a & 15u) | ((QB8(sc, j - 4u) >> 6) << 4);
+        m = (a >> 4) | ((QB8(sc, j) >> 6) << 4);
     }
-    precise float d0 = dd * float(s);
-    precise float n0 = dmin * float(m);
-    uint q[8];
-    gld8(p, o + QS + 32u * g, q);
+    a0 = dm.x * float(s);
+    a1 = a0;
+    b = dm.y * float(m);
+    uvec4 qa = V4(p).v[(o + QS + 32u * g) >> 4], qb = V4(p).v[((o + QS + 32u * g) >> 4) + 1u];
+    uint qw[8] = uint[8](qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w);
 #if GT == 2
-    uint qh[8];
-    gld8(p, o + 16u, qh);
+    uvec4 ha = V4(p).v[(o + 16u) >> 4], hb2 = V4(p).v[((o + 16u) >> 4) + 1u];
+    uint qh[8] = uint[8](ha.x, ha.y, ha.z, ha.w, hb2.x, hb2.y, hb2.z, hb2.w);
 #endif
     [[unroll]] for (uint l = 0; l < 32u; l++) {
-        uint v = (QB8(q, l) >> (4u * hb)) & 15u;
+        uint v = (QB8(qw, l) >> (4u * hb)) & 15u;
 #if GT == 2
         v |= ((QB8(qh, l) >> j) & 1u) << 4;
 #endif
-        precise float t = d0 * float(v);
-        w[l] = t - n0;
+        q[l] = float(v);
     }
 #else
     uint sb = c >> 3, j = c & 7u, h = j >> 2, q4 = j & 3u, o = sb * 210u;
@@ -1936,23 +1964,27 @@ void gdeq(uint64_t p, uint c, out float w[32]) {
     gld8(p, o + 64u * h + 32u * (q4 & 1u), ql);
     gld8(p, o + 128u + 32u * h, qh);
     uint s4 = 4u * (q4 >> 1), hs = 2u * q4;
-    precise float ds0 = dd * float(int(gbyte(p, o + 192u + 8u * h + 2u * q4) << 24) >> 24);
-    precise float ds1 = dd * float(int(gbyte(p, o + 192u + 8u * h + 2u * q4 + 1u) << 24) >> 24);
-    [[unroll]] for (uint l = 0; l < 32u; l++) {
-        int v = int(((QB8(ql, l) >> s4) & 15u) | (((QB8(qh, l) >> hs) & 3u) << 4)) - 32;
-        w[l] = (l < 16u ? ds0 : ds1) * float(v);
-    }
+    a0 = dd * float(int(gbyte(p, o + 192u + 8u * h + 2u * q4) << 24) >> 24);
+    a1 = dd * float(int(gbyte(p, o + 192u + 8u * h + 2u * q4 + 1u) << 24) >> 24);
+    [[unroll]] for (uint l = 0; l < 32u; l++)
+        q[l] = float(int(((QB8(ql, l) >> s4) & 15u) | (((QB8(qh, l) >> hs) & 3u) << 4)) - 32);
 #endif
 }
-// x[c*32 .. c*32+32) of the bf16 row at xr, dotted with w
-float gdot(uint64_t xr, uint c, float w[32]) {
-    float part = 0.0;
+// x[c*32 .. c*32+32) of the bf16 row at xr against piece c (see gdeq)
+float gdot(uint64_t xr, uint c, float q[32], float a0, float a1, float b) {
+    float s0 = 0.0, s1 = 0.0, sx = 0.0;
     [[unroll]] for (uint i = 0; i < 4u; i++) {
         float xf[8];
         unpack8(V4(xr).v[c * 4u + i], xf);
-        [[unroll]] for (uint e = 0; e < 8u; e++) part = fma(xf[e], w[i * 8u + e], part);
+        [[unroll]] for (uint e = 0; e < 8u; e++) {
+            if (i < 2u) s0 = fma(xf[e], q[i * 8u + e], s0);
+            else s1 = fma(xf[e], q[i * 8u + e], s1);
+#if GT == 1 || GT == 2
+            sx += xf[e];
+#endif
+        }
     }
-    return part;
+    return fma(a0, s0, fma(a1, s1, -b * sx));
 }
 #endif
 
@@ -1970,38 +2002,51 @@ float gdot(uint64_t xr, uint c, float w[32]) {
 #define NMAX 8
 #endif
 // y[r, m] = rb(sum_c x[r, c] * w[m, c]) for r < n <= NMAX, w GGUF blocks
-// (row_bytes per row). R output rows per workgroup, the 8/R subgroups of a
-// row splitting its 32-value pieces. k % 32 == 0 (whole blocks). Then the
-// epilogue chain (epi_chain).
-// out, x, w, n, m, k, row_bytes, R, nops, op0, c0, op1, c1, op2, c2
+// (row_bytes per row). T threads per output row (a power of two from 1 to
+// 256; 256 / T rows per workgroup), thread j of a row taking pieces j,
+// j + T, ...: short rows (8 or 16 pieces) share a subgroup instead of
+// leaving lanes idle. A row's sum: a butterfly within its T lanes (T <= 32),
+// or subgroup sums added in shared memory. The order depends on k only, not
+// on n (batch-invariant). k % 32 == 0. Then the epilogue chain (epi_chain).
+// out, x, w, n, m, k, row_bytes, T, nops, op0, c0, op1, c1, op2, c2
 layout(local_size_x = 256) in;
 shared float gpart[8][NMAX];
 void main() {
-    uint n = AU(3), mm = AU(4), k = AU(5), rbytes = AU(6), R = AU(7);
-    uint S = 8u / R;
-    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-    uint rl = sg / S, part = sg % S;
-    uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * R + rl;
+    uint n = AU(3), mm = AU(4), k = AU(5), rbytes = AU(6), T = AU(7);
+    uint RW = 256u / T;
+    uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = t / T, j = t % T;
+    uint row0 = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * RW;
+    uint row = row0 + rl;
     float acc[NMAX];
     [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = 0.0;
     if (row < mm) {
         uint64_t wrow = A(2) + uint64_t(row) * uint64_t(rbytes);
-        for (uint c = part * 32u + lane; c < k / 32u; c += 32u * S) {
-            float w[32];
-            gdeq(wrow, c, w);
+        for (uint c = j; c < k / 32u; c += T) {
+            float q[32], a0, a1, b;
+            gdeq(wrow, c, q, a0, a1, b);
             [[unroll]] for (uint r = 0; r < NMAX; r++)
-                if (r < n) acc[r] += gdot(A(1) + uint64_t(r) * uint64_t(k) * 2ul, c, w);
+                if (r < n) acc[r] += gdot(A(1) + uint64_t(r) * uint64_t(k) * 2ul, c, q, a0, a1, b);
         }
+    }
+    if (T <= 32u) {
+        [[unroll]] for (uint r = 0; r < NMAX; r++)
+            for (uint o = T / 2u; o > 0u; o >>= 1) acc[r] += subgroupShuffleXor(acc[r], o);
+        if (j == 0u && row < mm) {
+            [[unroll]] for (uint r = 0; r < NMAX; r++)
+                if (r < n) st(A(0), r * mm + row, epi_chain(acc[r], 8u));
+        }
+        return;
     }
     [[unroll]] for (uint r = 0; r < NMAX; r++) {
         float v = subgroupAdd(acc[r]);
         if (lane == 0u) gpart[sg][r] = v;
     }
     barrier();
-    uint t = gl_LocalInvocationID.x;
+    uint S = T / 32u;
     uint orl = t / NMAX, r = t % NMAX;
-    uint orow = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * R + orl;
-    if (orl < R && r < n && orow < mm) {
+    uint orow = row0 + orl;
+    if (orl < RW && r < n && orow < mm) {
         float sum = 0.0;
         for (uint p = 0; p < S; p++) sum += gpart[orl * S + p][r];
         st(A(0), r * mm + orow, epi_chain(sum, 8u));
@@ -2011,35 +2056,40 @@ void main() {
 #if defined(KERNEL_ggq80_route) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggiq4xs_route)
 // One matrix-vector product per route (workgroup row y) with GGUF experts:
 // out[r, row] = rb(sum_c x[rows[r], c] * w) with expert experts[r] (w_ptrs:
-// per-expert [m, row_bytes]). R output rows per workgroup, 8/R subgroups
-// split k. k % 32 == 0, x_cols % 8 == 0.
-// out, x, rows, experts, w_ptrs, m, k, row_bytes, x_cols, R
+// per-expert [m, row_bytes]). T threads per output row as in the dense
+// kernel. k % 32 == 0, x_cols % 8 == 0.
+// out, x, rows, experts, w_ptrs, m, k, row_bytes, x_cols, T
 layout(local_size_x = 256) in;
 shared float grpart[8];
 void main() {
-    uint mm = AU(5), k = AU(6), rbytes = AU(7), x_cols = AU(8), R = AU(9);
-    uint S = 8u / R;
+    uint mm = AU(5), k = AU(6), rbytes = AU(7), x_cols = AU(8), T = AU(9);
+    uint RW = 256u / T;
     uint r = gl_WorkGroupID.y;
-    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-    uint rl = sg / S, part = sg % S;
-    uint row = gl_WorkGroupID.x * R + rl;
+    uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = t / T, j = t % T;
+    uint row = gl_WorkGroupID.x * RW + rl;
     float acc = 0.0;
     if (row < mm) {
         uint e = U32(A(3)).v[r];
         uint64_t w = U64(A(4)).v[e] + uint64_t(row) * uint64_t(rbytes);
         uint64_t xr = A(1) + uint64_t(U32(A(2)).v[r]) * uint64_t(x_cols) * 2ul;
-        for (uint c = part * 32u + lane; c < k / 32u; c += 32u * S) {
-            float wv[32];
-            gdeq(w, c, wv);
-            acc += gdot(xr, c, wv);
+        for (uint c = j; c < k / 32u; c += T) {
+            float q[32], a0, a1, b;
+            gdeq(w, c, q, a0, a1, b);
+            acc += gdot(xr, c, q, a0, a1, b);
         }
+    }
+    if (T <= 32u) {
+        for (uint o = T / 2u; o > 0u; o >>= 1) acc += subgroupShuffleXor(acc, o);
+        if (j == 0u && row < mm) st(A(0), r * mm + row, acc);
+        return;
     }
     acc = subgroupAdd(acc);
     if (lane == 0u) grpart[sg] = acc;
     barrier();
-    uint t = gl_LocalInvocationID.x;
-    if (t < R) {
-        uint orow = gl_WorkGroupID.x * R + t;
+    uint S = T / 32u;
+    if (t < RW) {
+        uint orow = gl_WorkGroupID.x * RW + t;
         if (orow < mm) {
             float sum = 0.0;
             for (uint p = 0; p < S; p++) sum += grpart[t * S + p];

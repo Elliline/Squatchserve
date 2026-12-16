@@ -299,6 +299,8 @@ const MAX_DIMS: u32 = 4;
 /// merges and types is under 1M), and string bytes in all.
 const MAX_ITEMS_TOTAL: u64 = 1 << 23;
 const MAX_STRING_TOTAL: u64 = 512 << 20;
+/// Values one `GgufModel::f32` call may decode (4 GB of float32).
+const MAX_DECODE: u64 = 1 << 30;
 
 struct Reader<R: Read> {
     r: R,
@@ -380,12 +382,38 @@ impl<R: Read> Reader<R> {
     }
 }
 
+/// What the headers read so far have used of MAX_ITEMS_TOTAL and
+/// MAX_STRING_TOTAL (shared by all parts of a split model).
+#[derive(Default)]
+pub struct Budget {
+    items: u64,
+    str_bytes: u64,
+}
+
 impl GgufFile {
     /// Read and check the header of one GGUF file.
     pub fn open(path: &Path) -> Result<GgufFile> {
+        Self::open_in(path, &mut Budget::default())
+    }
+
+    /// `open`, counting its metadata against `budget`.
+    pub fn open_in(path: &Path, budget: &mut Budget) -> Result<GgufFile> {
+        // a regular file (or a link to one): a pipe or device would block or never end
+        let md = std::fs::metadata(path).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
+        if !md.is_file() {
+            return Err(Error::invalid(format!("{} is not a regular file", path.display())));
+        }
         let f = std::fs::File::open(path).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
         let len = f.metadata().map_err(|e| Error::io(format!("{}: {e}", path.display())))?.len();
-        let mut r = Reader { r: BufReader::with_capacity(1 << 20, f), pos: 0, len, items: 0, str_bytes: 0 };
+        let mut r = Reader { r: BufReader::with_capacity(1 << 20, f), pos: 0, len, items: budget.items, str_bytes: budget.str_bytes };
+        let g = Self::read_header(path, &mut r);
+        budget.items = r.items;
+        budget.str_bytes = r.str_bytes;
+        g
+    }
+
+    fn read_header(path: &Path, r: &mut Reader<BufReader<std::fs::File>>) -> Result<GgufFile> {
+        let len = r.len;
         let what = |e: Error| Error::invalid(format!("{}: {}", path.display(), e.message));
         if &r.arr::<4>().map_err(what)? != b"GGUF" {
             return Err(Error::invalid(format!("{} is not a GGUF file", path.display())));
@@ -468,7 +496,8 @@ impl GgufFile {
     /// this one first; one part alone when not split. Each part is opened
     /// and checked; `split.count` / `split.no` must agree.
     pub fn open_split(first: &Path) -> Result<Vec<GgufFile>> {
-        let f = GgufFile::open(first)?;
+        let mut budget = Budget::default();
+        let f = GgufFile::open_in(first, &mut budget)?;
         let count = f.meta.get("split.count").and_then(MetaValue::as_u64).unwrap_or(1);
         if count <= 1 {
             return Ok(vec![f]);
@@ -482,7 +511,10 @@ impl GgufFile {
         let mut parts = vec![f];
         for i in 2..=count {
             let p = first.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"));
-            let g = GgufFile::open(&p)?;
+            let g = GgufFile::open_in(&p, &mut budget)?;
+            if g.meta.get("split.count").and_then(MetaValue::as_u64) != Some(count) {
+                return Err(Error::invalid(format!("{}: split.count is not {count}", p.display())));
+            }
             if g.meta.get("split.no").and_then(MetaValue::as_u64) != Some(i - 1) {
                 return Err(Error::invalid(format!("{}: split.no is not {}", p.display(), i - 1)));
             }
@@ -550,7 +582,11 @@ impl GgufModel {
     /// (`[out, in]` for a matrix).
     pub fn f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
         let t = self.info(name).ok_or_else(|| Error::model(format!("the GGUF has no tensor {name}")))?;
-        let mut out = vec![0f32; usize::try_from(t.numel()).map_err(|_| Error::model("tensor too big"))?];
+        // the largest tensor decoded here is the embedding (508M values)
+        if t.numel() > MAX_DECODE {
+            return Err(Error::model(format!("{name}: {} values is more than this reader decodes", t.numel())));
+        }
+        let mut out = vec![0f32; t.numel() as usize];
         dequantize(t.ty, self.bytes(name).expect("indexed"), &mut out)?;
         let mut shape: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
         shape.reverse();

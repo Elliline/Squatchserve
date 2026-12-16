@@ -20,6 +20,7 @@ pub mod engine;
 pub mod error;
 pub mod fused;
 pub mod gguf;
+pub mod gguf_check;
 pub mod gguf_qwen4;
 pub mod spec;
 pub mod spec_check;

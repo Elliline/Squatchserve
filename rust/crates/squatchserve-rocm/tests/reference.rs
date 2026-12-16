@@ -263,3 +263,11 @@ fn dflash2_sampled_drafting_matches_plain_sampling() {
     let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
 }
+
+/// The GGUF block kernels against the CPU backend (synthetic blocks).
+#[test]
+fn gguf_kernels_match_cpu() {
+    let gpu = squatchserve_rocm::RocmBackend::new().expect("open the ROCm device");
+    let cpu = squatchserve_cpu::CpuBackend::new();
+    squatchserve_core::gguf_check::check(&gpu, &cpu).unwrap();
+}

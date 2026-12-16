@@ -81,11 +81,11 @@ impl B<'_> {
             _ => Err(Error::model(format!("{name} is not a matrix ({:?})", t.dims))),
         }
     }
-    /// A block type kept as stored; only those every backend path can
-    /// decode (`gguf::dequantize`; the GPUs: all but IQ4_NL, which only the
-    /// host-side n-gram table uses). Anything else is refused at load.
+    /// A block type kept as stored for a matrix: those with GPU kernels
+    /// (and `gguf::dequantize`). Anything else is refused at load (IQ4_NL
+    /// is read only for the host-side n-gram table, see below).
     fn is_quant(ty: GgmlType) -> bool {
-        matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs | GgmlType::Iq4Nl)
+        matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs)
     }
     /// The types this loader reads: the block types above and plain floats.
     fn check_type(name: &str, ty: GgmlType) -> Result<()> {
@@ -392,8 +392,14 @@ pub fn checkpoint(g: &GgufModel, c: &Qwen4Config) -> Result<Checkpoint> {
         let (_, conv) = g.f32(&format!("{gp}.ple_conv1d.weight"))?;
         b.b.owned(&format!("{p}.conv1d.weight"), StDtype::BF16, &[hc, 1, c.ple_conv_kernel], &bf16_bytes(&conv))?;
         // the table, as raw rows
-        let (file, t) = b.t("per_layer_token_embd.weight")?;
+        let tn = "per_layer_token_embd.weight";
+        let (part, t) = g.locate(tn).ok_or_else(|| Error::model(format!("the GGUF has no tensor {tn}")))?;
+        let file = b.files[part];
         let (ty, off) = (t.ty, t.offset as usize);
+        // decoded on the host, row by row
+        if !matches!(ty, GgmlType::Iq4Nl | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs) {
+            return Err(Error::model(format!("{tn}: GGUF type {} is not supported", ty.name())));
+        }
         let [hd, rows] = t.dims[..] else { return Err(Error::model("per_layer_token_embd.weight is not a matrix")) };
         b.b.quant(&format!("{p}.ple_embedding.gguf_table.weight"), file, ty, rows as usize, hd as usize, off)?;
     }

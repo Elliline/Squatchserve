@@ -129,6 +129,13 @@ fn shape2(t: &Tensor) -> (usize, usize) {
     (t.rows(), t.cols())
 }
 
+/// Threads per output row of the GGUF kernels: one per 32-value piece up
+/// to a whole workgroup (short rows share subgroups; see kernels.comp).
+fn gguf_threads_per_row(k: usize) -> usize {
+    let d: usize = std::env::var("SQUATCHSERVE_GGUF_TPR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    (k / 32 / d).next_power_of_two().clamp(1, 256)
+}
+
 /// The kernel-name stem of a GGUF block type with GPU kernels.
 fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
@@ -147,7 +154,8 @@ fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
 fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
     gguf_kernel(ty)?;
     let rb = ty.row_bytes(k as u64)? as usize;
-    (rb.is_multiple_of(2) && k.is_multiple_of(32)).then_some(rb)
+    // Q8_0 rows are read as 4-byte words
+    (rb.is_multiple_of(if ty == GgmlType::Q8_0 { 4 } else { 2 }) && k.is_multiple_of(32)).then_some(rb)
 }
 
 /// Rows per workgroup of the integer GEMVs: enough that a row's 16-byte
@@ -400,7 +408,8 @@ impl VulkanBackend {
             if !x_cols.is_multiple_of(8) {
                 return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
             }
-            let r = quant_rows_per_group(k / 32);
+            let tpr = gguf_threads_per_row(k);
+            let r = 256 / tpr;
             // at most 65535 routes a dispatch (the grid's y limit); later
             // chunks write other rows of `out`: no barrier between them
             let mut s = 0;
@@ -409,7 +418,7 @@ impl VulkanBackend {
                 self.gpu.dispatch_ordered(
                     &format!("{stem}_route"),
                     (m.div_ceil(r) as u32, c as u32, 1),
-                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(r as u32)],
+                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(tpr as u32)],
                     ordered && s == 0,
                 )?;
                 s += c;
@@ -750,8 +759,12 @@ impl VulkanBackend {
                 if *inp != k || !k.is_multiple_of(8) {
                     return Err(Error::backend("linear: GGUF weight doesn't match the input"));
                 }
-                let r = quant_rows_per_group(k / 32);
+                let tpr = gguf_threads_per_row(k);
+                let r = 256 / tpr;
                 let wp = self.ptr(w)?;
+                if !wp.is_multiple_of(16) {
+                    return Err(Error::backend("linear: GGUF weight not 16-byte aligned"));
+                }
                 // up to 8 rows per dispatch (the prompt: chunks of 8)
                 let (e, fused) = Self::epi_or_none(epi);
                 let mut t = 0;
@@ -764,7 +777,7 @@ impl VulkanBackend {
                         _ => "n8",
                     };
                     let (xc, yc) = (x + (t * k * 2) as u64, y + (t * m * 2) as u64);
-                    let mut args = vec![Arg::P(yc), Arg::P(xc), Arg::P(wp), Arg::U(c as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(r as u32)];
+                    let mut args = vec![Arg::P(yc), Arg::P(xc), Arg::P(wp), Arg::U(c as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(tpr as u32)];
                     args.extend(e);
                     if n <= GEMV_MAX_ROWS {
                         self.dispatch_gemv(&format!("{stem}_{name}"), grid2(m.div_ceil(r)), &args, x, n)?;
@@ -992,7 +1005,8 @@ impl Backend for VulkanBackend {
                             meta = Some((*out, *inp, [1, 1]));
                         }
                         gguf_seen = true;
-                        if *gguf[i].get_or_insert(*ty) != *ty {
+                        // the kernels read Q4_K/Q5_K/IQ4_XS rows in 16- and 8-byte pieces
+                        if *gguf[i].get_or_insert(*ty) != *ty || !self.ptr(w)?.is_multiple_of(16) {
                             packable = false;
                         }
                         // the weight pointer stands in for the scale table

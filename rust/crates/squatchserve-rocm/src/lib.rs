@@ -296,10 +296,8 @@ fn grid2(n: usize) -> (u32, u32) {
     if n <= 65535 { (n.max(1) as u32, 1) } else { (65535, n.div_ceil(65535) as u32) }
 }
 
-/// Rows per block of the integer GEMVs: enough that a row's 16-byte chunks
-/// (`chunks`) roughly fill the 256/R threads it gets.
 /// `name` as the kernel table's own (static) string; "" (no such kernel:
-/// the launch then fails) if it isn't there.
+/// the launch then fails with "no kernel") if it isn't there.
 fn kernel_name(name: &str) -> &'static str {
     FUNCS.iter().copied().find(|f| *f == name).unwrap_or("")
 }
@@ -322,9 +320,18 @@ fn gguf_kernel(ty: GgmlType) -> Option<&'static str> {
 fn gguf_row_bytes(ty: GgmlType, k: usize) -> Option<usize> {
     gguf_kernel(ty)?;
     let rb = ty.row_bytes(k as u64)? as usize;
-    (rb.is_multiple_of(2) && k.is_multiple_of(32)).then_some(rb)
+    // Q8_0 rows are read as 4-byte words
+    (rb.is_multiple_of(if ty == GgmlType::Q8_0 { 4 } else { 2 }) && k.is_multiple_of(32)).then_some(rb)
 }
 
+/// Threads per output row of the GGUF kernels: one per 32-value piece up
+/// to a whole block (short rows share waves; see kernels.hip).
+fn gguf_threads_per_row(k: usize) -> usize {
+    (k / 32).next_power_of_two().clamp(1, 256)
+}
+
+/// Rows per block of the integer GEMVs: enough that a row's 16-byte chunks
+/// (`chunks`) roughly fill the 256/R threads it gets.
 fn quant_rows_per_group(chunks: usize) -> usize {
     let mut r = 1;
     while r < 8 && 256 / (2 * r) >= chunks {
@@ -895,7 +902,8 @@ impl RocmBackend {
             if !x_cols.is_multiple_of(8) {
                 return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
             }
-            let r = quant_rows_per_group(k / 32);
+            let tpr = gguf_threads_per_row(k);
+            let r = 256 / tpr;
             // at most 65535 routes a launch (the grid's y limit)
             let mut s = 0;
             while s < routes {
@@ -904,7 +912,7 @@ impl RocmBackend {
                     kernel_name(&format!("{stem}_route")),
                     (m.div_ceil(r) as u32, c as u32),
                     256,
-                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.ptr), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(x_cols as i32), Arg::I(r as i32)],
+                    &[Arg::P(out + (s * m * 2) as u64), Arg::P(x), Arg::P(rows + (s * 4) as u64), Arg::P(experts + (s * 4) as u64), Arg::P(wt.ptr), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(x_cols as i32), Arg::I(tpr as i32)],
                 )?;
                 s += c;
             }
@@ -992,8 +1000,12 @@ impl RocmBackend {
                 if *inp != k || !k.is_multiple_of(8) {
                     return Err(Error::backend("linear: GGUF weight doesn't match the input"));
                 }
-                let r = quant_rows_per_group(k / 32);
+                let tpr = gguf_threads_per_row(k);
+                let r = 256 / tpr;
                 let wp = self.ptr(w)?;
+                if !wp.is_multiple_of(16) {
+                    return Err(Error::backend("linear: GGUF weight not 16-byte aligned"));
+                }
                 let (e, fused) = Self::epi_args(epi);
                 // up to 8 rows per launch (the prompt: chunks of 8)
                 let mut t = 0;
@@ -1005,7 +1017,7 @@ impl RocmBackend {
                         3 | 4 => "n4",
                         _ => "n8",
                     };
-                    let mut args = vec![Arg::P(y + (t * m * 2) as u64), Arg::P(x + (t * k * 2) as u64), Arg::P(wp), Arg::I(c as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(r as i32)];
+                    let mut args = vec![Arg::P(y + (t * m * 2) as u64), Arg::P(x + (t * k * 2) as u64), Arg::P(wp), Arg::I(c as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(rb as i32), Arg::I(tpr as i32)];
                     args.extend(e.clone());
                     self.launch(kernel_name(&format!("{stem}_{name}")), grid2(m.div_ceil(r)), 256, &args)?;
                     t += c;
@@ -1265,7 +1277,8 @@ impl Backend for RocmBackend {
                             meta = Some((*out, *inp, [1, 1]));
                         }
                         gguf_seen = true;
-                        if *gguf[i].get_or_insert(*ty) != *ty {
+                        // the kernels read rows in 16-, 8- and 4-byte pieces
+                        if *gguf[i].get_or_insert(*ty) != *ty || !self.ptr(w)?.is_multiple_of(16) {
                             packable = false;
                         }
                         // the weight pointer stands in for the scale table
