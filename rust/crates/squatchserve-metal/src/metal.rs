@@ -15,7 +15,7 @@ static SOURCE: &str = include_str!("kernels.metal");
 /// Kernels for the GPU's matrix units (Metal 4 tensor ops), compiled as a
 /// second library after the shared helpers of `kernels.metal`.
 static NAX_SOURCE: &str = include_str!("kernels_nax.metal");
-const NAX_KERNELS: [&str; 3] = ["gemm_affine_nax", "moe_gemm_aff_nax", "attention_nax"];
+const NAX_KERNELS: [&str; 4] = ["gemm_affine_nax", "moe_gemm_aff_nax", "attention_nax", "attention_nax_masked"];
 /// The matrix-unit library starts with `kernels.metal` up to this line.
 /// Queries per threadgroup of `attention_nax` (AQ in kernels_nax.metal):
 /// `key_runs` checks that each such block shares its first key row.
@@ -29,7 +29,7 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 25] = [
+const EXTRA_KERNELS: [&str; 26] = [
     "ple_gate",
     "argmax_rows",
     "attention_part",
@@ -55,6 +55,7 @@ const EXTRA_KERNELS: [&str; 25] = [
     "place_cols",
     "block_conv2",
     "delta_rule_128_wide",
+    "index_mask",
 ];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
@@ -274,6 +275,9 @@ pub struct MetalBackend {
     /// Prompts' sparse-attention key choice on the GPU (`attention_topk`);
     /// off with SQUATCHSERVE_METAL_PROMPT_TOPK=0 (the host chooses).
     pub prompt_topk: std::sync::atomic::AtomicBool,
+    /// Prompts' sparse attention on the matrix units (`attention_nax_masked`);
+    /// off with SQUATCHSERVE_METAL_SPARSE_NAX=0 (attention_gqa8 instead).
+    pub sparse_nax: std::sync::atomic::AtomicBool,
     /// SQUATCHSERVE_METAL_PROFILE=shapes: profile entries per kernel and grid.
     profile_shapes: bool,
     gemv_rows: usize,
@@ -434,6 +438,7 @@ impl MetalBackend {
                     attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
                     gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
                     profile_shapes: std::env::var("SQUATCHSERVE_METAL_PROFILE").is_ok_and(|v| v == "shapes"),
+                    sparse_nax: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_SPARSE_NAX").map_or(true, |v| v.trim() != "0")),
                     prompt_topk: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_PROMPT_TOPK").map_or(true, |v| v.trim() != "0")),
                     wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
                     // 1 row group per threadgroup: fastest on the Mac Studio (studio-speed-5:
@@ -2061,10 +2066,13 @@ impl Backend for MetalBackend {
         let n = positions.len();
         // decoding and checking drafts: split each query's keys (as
         // `attention` does for few queries); prompts: the groups are chosen on
-        // the GPU too (the same choice as the host's select_groups: highest
-        // score first, ties to the lower group, keys in group order then the
-        // unfinished group), so the scores and key lists never cross to the
-        // host, then the same kernel as `attention` uses for prompts
+        // the GPU too (the same choice and key order as the host's
+        // select_groups + selected_keys: highest score first, ties to the
+        // lower group, keys in group order then the unfinished group), so the
+        // scores and key lists never cross to the host. Then the matrix units
+        // (masked, below) or attention_gqa8, which is what `attention` runs
+        // for those key lists (unless every query of a 32-block happened to
+        // pick one shared run of keys: then it would take attention_nax)
         let prompt = n > INVARIANT_ROWS && n * heads >= 256;
         if n == 0 || group_size == 0 || budget == 0 {
             return Ok(None);
@@ -2111,6 +2119,35 @@ impl Backend for MetalBackend {
             1024,
             &[],
         )?;
+        if prompt && self.nax.load(Ordering::Relaxed) && self.sparse_nax.load(Ordering::Relaxed) {
+            // on the matrix units: each query's causal keys, masked to its
+            // choice (bits per group), tiles nobody chose skipped
+            let words = ncols.div_ceil(32);
+            let mask = self.tensor(DType::F32, &[n, words.max(1)])?;
+            self.dispatch(
+                &mut r,
+                "index_mask",
+                &[B::T(&mask), B::M(&keys), B::H(bytes_of(&qinfo))],
+                &[i32_of(words, "mask words")?, i32_of(budget, "budget")?, i32_of(group_size, "group")?],
+                &[],
+                (n, 1),
+                256,
+                &[],
+            )?;
+            let klen: Vec<u32> = positions.iter().map(|&p| p as u32 + 1).collect();
+            let iv = [i32_of(n, "rows")?, i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(words, "mask words")?, i32_of(budget, "budget")?, i32_of(group_size, "group")?];
+            self.dispatch(
+                &mut r,
+                "attention_nax_masked",
+                &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&klen)), B::T(&mask)],
+                &iv,
+                &[scale],
+                (n.div_ceil(ATTN_NAX_BLOCK), heads),
+                128,
+                &[],
+            )?;
+            return Ok(Some(out));
+        }
         if prompt {
             let ints = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?];
             self.dispatch(

@@ -1652,6 +1652,25 @@ inline uint block_prefix(uint x, uint tid, uint lane, uint sg, threadgroup uint*
     return r;
 }
 
+// The groups each query chose, as bits: after index_select, for queries
+// over the budget (cg > budget), bit g of row qi is set for each of its
+// budget chosen groups (read back from its key list: group = key / G).
+// Rows are `words` 32-bit words, cleared here first (rows of queries
+// under the budget are left as they are: nothing reads them).
+// qinfo as index_select's. I: words, budget, G
+kernel void index_mask(device atomic_uint* mask [[buffer(0)]], device const uint* keys [[buffer(1)]], device const uint* qinfo [[buffer(2)]], IP,
+                       uint qi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint words = uint(I[0]), budget = uint(I[1]), G = uint(I[2]);
+    const uint cg = qinfo[3 * qi + 1], o = qinfo[3 * qi + 2];
+    if (cg <= budget) return;
+    for (uint w = tid; w < words; w += 256) atomic_store_explicit(&mask[(ulong)qi * words + w], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint at = tid; at < budget; at += 256) {
+        const uint g = keys[o + at * G] / G;
+        if (g < words * 32) atomic_fetch_or_explicit(&mask[(ulong)qi * words + g / 32], 1u << (g % 32), memory_order_relaxed);
+    }
+}
+
 // Sparse attention's group choice on the GPU, one threadgroup (1024 threads)
 // per query: the `budget` highest scores among the query's cg complete
 // groups (total order; equal scores: lower group first), as the host does

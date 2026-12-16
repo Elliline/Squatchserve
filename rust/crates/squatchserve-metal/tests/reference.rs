@@ -876,22 +876,25 @@ fn prompt_sparse_attention_matches_the_host_choice() {
         seed >> 33
     };
     let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
-    let (heads, kvh, hd, gs, budget) = (16usize, 2usize, 256usize, 4usize, 64usize);
-    let rows = 760;
+    let (heads, kvh, hd) = (16usize, 2usize, 256usize);
+    let rows = 4340;
     let rnd = |n: usize, next: &mut dyn FnMut() -> u64| -> Vec<f32> { (0..n).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect() };
     let kc = gpu.upload(HostData::Bf16(&bf(&rnd(rows * kvh * hd, &mut next))), &[rows, kvh * hd]).unwrap();
     let vc = gpu.upload(HostData::Bf16(&bf(&rnd(rows * kvh * hd, &mut next))), &[rows, kvh * hd]).unwrap();
-    // queries 200..=499 (some under the budget of 64 groups = 256 tokens) and 460..=759
-    for p0 in [200usize, 460] {
-        let n = 300;
+    // queries 200..=499 (some under the budget of 64 groups = 256 tokens),
+    // 460..=759, and 4,300.. (over 1,024 groups: index_select's later passes)
+    // groups of 4 (the model's) and of 6 (not dividing the 32-key tiles)
+    for (gs, budget, p0, n) in [(4usize, 64usize, 200usize, 300usize), (4, 64, 460, 300), (4, 64, 4300, 40), (6, 42, 300, 300)] {
         let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
         let ncols = (p0 + n) / gs;
         let q = gpu.upload(HostData::Bf16(&bf(&rnd(n * heads * hd, &mut next))), &[n, heads * hd]).unwrap();
         let gate = gpu.upload(HostData::Bf16(&bf(&rnd(n * heads * hd, &mut next))), &[n, heads * hd]).unwrap();
-        // scores from 8 values: ties everywhere
-        let sc: Vec<f32> = (0..n * ncols).map(|_| (next() % 8) as f32 * 0.25).collect();
+        // scores from 8 values, -0.0 and +0.0 among them: ties everywhere
+        let sc: Vec<f32> = (0..n * ncols).map(|_| [-0.5f32, -0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25][(next() % 8) as usize]).collect();
         let scores = gpu.upload(HostData::F32(&sc), &[n, ncols]).unwrap();
         let mut outs = Vec::new();
+        // GPU choice then host choice (both attention_gqa8): bit-identical
+        metal.sparse_nax.store(false, std::sync::atomic::Ordering::Relaxed);
         for on in [true, false] {
             metal.prompt_topk.store(on, std::sync::atomic::Ordering::Relaxed);
             metal.start_trace();
@@ -901,7 +904,24 @@ fn prompt_sparse_attention_matches_the_host_choice() {
             outs.push(gpu.to_host_f32(&a).unwrap());
         }
         metal.prompt_topk.store(true, std::sync::atomic::Ordering::Relaxed);
+        metal.sparse_nax.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "from {p0}: GPU and host key choices give different attention");
         assert!(outs[0].iter().any(|v| *v != 0.0));
+        // on the matrix units (masked, tiles skipped): the same attention up to
+        // the order of the sums
+        if metal.nax() {
+            metal.start_trace();
+            let a = gpu.attention_indexed(&q, &gate, &kc, &vc, &positions, &scores, budget, heads, kvh, hd, gs, 1.0 / 16.0).unwrap();
+            let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
+            assert!(kernels.iter().any(|k| k == "attention_nax_masked"), "from {p0}: kernels {kernels:?}");
+            let m = gpu.to_host_f32(&a).unwrap();
+            let num: f64 = m.iter().zip(&outs[0]).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+            let den: f64 = outs[0].iter().map(|a| (*a as f64).powi(2)).sum();
+            let rel = (num / den).sqrt();
+            let worst = m.iter().zip(&outs[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("from {p0}: matrix-unit sparse attention vs attention_gqa8: relative RMS {rel:.2e}, largest difference {worst:.2e}");
+            assert!(m.iter().all(|v| v.is_finite()), "from {p0}, groups of {gs}: matrix-unit sparse attention isn't finite");
+            assert!(rel < 5e-3 && worst < 2e-2, "from {p0}, groups of {gs}: matrix-unit sparse attention differs by {rel:.2e} (largest {worst:.2e})");
+        }
     }
 }
