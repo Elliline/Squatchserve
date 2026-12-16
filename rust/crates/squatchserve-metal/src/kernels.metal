@@ -885,11 +885,79 @@ inline float exp_exact(float x) {
     return ldexp(sh + sl, m);
 }
 
-// MoE routing on the GPU, the same arithmetic as model::route on the host:
+// MoE routing on the GPU, the same arithmetic as fused::route on the host:
 // p = exp(l - max) / Σ exp (sum in expert order), top-k by p with ties to the
 // lower expert, w = p / Σ_topk p (slot order) if normalizing, rounded to bf16.
 // One simdgroup per token. I: experts (<= 1024), k (<= 16), normalize.
+// A NaN p never wins a round; a -inf logit gets p = 0, after every expert
+// with p > 0; a round with no winner (NaN sum, all -inf or +inf) takes expert s.
+// After the sum each lane only touches its own experts (lane, lane + 32,
+// ...): it divides them, and the lane owning a chosen expert marks it, so the
+// k rounds need no barriers. Every round scans in the same order and reduces
+// with the same shuffles as `moe_route_scan` (the earlier version, kept for
+// the op test), so it picks the same experts with the same weights.
 kernel void moe_route(device uint* oe [[buffer(0)]], device float* ow [[buffer(1)]], device const ushort* logits [[buffer(2)]], IP,
+                      uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    int ne = I[0], k = I[1];
+    threadgroup float p[1024] __attribute__((aligned(16)));
+    device const ushort* row = logits + (ulong)t * ne;
+    float m = -INFINITY;
+    for (int e = lane; e < ne; e += 32) m = max(m, b2f(row[e]));
+    m = simd_max(m);
+    for (int e = lane; e < ne; e += 32) p[e] = exp_exact(b2f(row[e]) - m);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    if (lane == 0) {
+        // in expert order, as the host does; 4 at a time from threadgroup
+        // memory so the adds don't wait on each load (p is 16-byte aligned)
+        threadgroup const float4* p4 = (threadgroup const float4*)p;
+        int e = 0;
+        for (; e + 4 <= ne; e += 4) {
+            float4 q = p4[e / 4];
+            sum += q.x;
+            sum += q.y;
+            sum += q.z;
+            sum += q.w;
+        }
+        for (; e < ne; e++) sum += p[e];
+    }
+    sum = simd_broadcast(sum, 0);
+    // (lane 0's reads above are done before any lane writes: every write
+    // below needs `sum`, and the barrier orders the rest; this relies on the
+    // threadgroup being one simdgroup of 32, as both dispatches send)
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = lane; e < ne; e += 32) p[e] = p[e] / sum;
+    float cp[16];
+    uint ci[16];
+    for (int s = 0; s < k; s++) {
+        float best = -INFINITY;
+        int bi = ne;
+        for (int e = lane; e < ne; e += 32) {
+            float v = p[e];
+            if (v > best) { best = v; bi = e; }
+        }
+        // (NaN or all -inf logits leave bi = ne: fall back below)
+        for (ushort off = 16; off > 0; off /= 2) {
+            float ob = simd_shuffle_xor(best, off);
+            int oi = simd_shuffle_xor(bi, off);
+            if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+        }
+        if (bi >= ne) bi = s;  // only with NaN/inf logits: any valid expert (k <= ne)
+        cp[s] = best;
+        ci[s] = uint(bi);
+        if (bi % 32 == int(lane)) p[bi] = -INFINITY;
+    }
+    if (lane == 0) {
+        float total = 0.0f;
+        for (int s = 0; s < k; s++) total += cp[s];
+        for (int s = 0; s < k; s++) {
+            oe[t * k + s] = ci[s];
+            ow[t * k + s] = rb(I[2] != 0 ? cp[s] / total : cp[s]);
+        }
+    }
+}
+
+kernel void moe_route_scan(device uint* oe [[buffer(0)]], device float* ow [[buffer(1)]], device const ushort* logits [[buffer(2)]], IP,
                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     int ne = I[0], k = I[1];
     threadgroup float p[1024];
@@ -989,6 +1057,34 @@ kernel void fill_zero(device uint* out [[buffer(0)]], IP, uint gid [[thread_posi
 // byte-granular copy in 2-byte units: dst[doff + i] = src[soff + i]. I: count, doff, soff (in ushorts)
 kernel void copy_u16(device ushort* dst [[buffer(0)]], device const ushort* src [[buffer(1)]], IP, uint gid [[thread_position_in_grid]]) {
     if (gid < uint(I[0])) dst[(ulong)I[1] + gid] = src[(ulong)I[2] + gid];
+}
+
+// concat_cols, one part at a time: out[r, off + j] = part[r, j] for a part
+// of cp columns, in an output of total columns. I: n, cp, total, off
+kernel void place_cols(device ushort* out [[buffer(0)]], device const ushort* part [[buffer(1)]], IP, uint gid [[thread_position_in_grid]]) {
+    const uint n = uint(I[0]), cp = uint(I[1]);
+    if (gid >= n * cp) return;
+    const uint r = gid / cp, j = gid % cp;
+    out[(ulong)r * uint(I[2]) + uint(I[3]) + j] = part[gid];
+}
+
+// The DFlash2 block convolution (Backend::block_conv2), as the host does it:
+// y[t,c] = rb(k0·x[t,c] + k1·x[t-1,c]) with k_o = base[o,c] + dk[t, col + o·G + c/group]
+// in float32, each product and sum rounded on its own (fp contract is off
+// for this file), x[-1] = 0. I: n, c, ldk, col, group
+kernel void block_conv2(device ushort* out [[buffer(0)]], device const ushort* x [[buffer(1)]], device const ushort* base [[buffer(2)]],
+                        device const ushort* dk [[buffer(3)]], IP, uint gid [[thread_position_in_grid]]) {
+    const uint n = uint(I[0]), c = uint(I[1]), group = uint(I[4]);
+    if (gid >= n * c) return;
+    const uint t = gid / c, ch = gid % c, g = c / group;
+    device const ushort* d = dk + (ulong)t * uint(I[2]) + uint(I[3]);
+    const float k0 = b2f(base[ch]) + b2f(d[ch / group]);
+    float s = k0 * b2f(x[gid]);
+    if (t > 0) {
+        const float k1 = b2f(base[c + ch]) + b2f(d[g + ch / group]);
+        s = s + k1 * b2f(x[gid - c]);
+    }
+    out[gid] = f2b(s);
 }
 
 // I: n, d
@@ -1165,6 +1261,65 @@ kernel void deltanet_gates(device float* g [[buffer(0)]], device ushort* beta [[
     }
     g[gid] = -precise::exp(b2f(a_log[i])) * sp;
     beta[gid] = f2b(sigmoid_f(b2f(b[gid])));
+}
+
+// The delta rule for prompts (more rows than a drafting check): as
+// delta_rule_128, but each value column's 128-long sums are split over 4
+// lanes (32 keys each, combined with two shuffles), so 4 times as many
+// threads share the recurrence and each token's chain is a quarter as long.
+// Its sums run in a different order from delta_rule_128, so prompts round
+// slightly differently; decoding and drafting checks keep delta_rule_128.
+kernel void delta_rule_128_wide(device ushort* out [[buffer(0)]], device const ushort* qkv [[buffer(1)]], device const float* g [[buffer(2)]],
+                                device const ushort* beta [[buffer(3)]], device float* state [[buffer(4)]], IP,
+                                uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const int DK = 128, P = 4, KP = DK / P;
+    int n = I[0], hk = I[1], hv = I[2], dv = I[3];
+    // a simdgroup: 8 value columns x 4 key parts
+    int slices = dv / 8;
+    int h = tg / slices, j = (tg % slices) * 8 + int(lane) / P, part = int(lane) % P;
+    int kh = h / (hv / hk);
+    int cols = 2 * hk * DK + hv * dv;
+    threadgroup float qs[DK], ks[DK];
+    float s[KP];
+    device float* st = state + (ulong)h * DK * dv;
+    // lane part holds keys part, part + 4, ... (neighbouring lanes read
+    // neighbouring threadgroup words: no bank conflicts)
+    for (int i = 0; i < KP; i++) s[i] = st[(ulong)(i * P + part) * dv + j];
+    float scale = precise::rsqrt(float(DK));
+    for (int t = 0; t < n; t++) {
+        device const ushort* row = qkv + (ulong)t * cols;
+        float qv[4], kv[4];
+        float qn = 0.0f, kn = 0.0f;
+        for (int e = 0; e < 4; e++) {
+            qv[e] = b2f(row[kh * DK + lane * 4 + e]);
+            kv[e] = b2f(row[hk * DK + kh * DK + lane * 4 + e]);
+            qn += qv[e] * qv[e];
+            kn += kv[e] * kv[e];
+        }
+        qn = simd_sum(qn);
+        kn = simd_sum(kn);
+        float qi = precise::rsqrt(qn + 1e-6f), ki = precise::rsqrt(kn + 1e-6f);
+        for (int e = 0; e < 4; e++) {
+            qs[lane * 4 + e] = qv[e] * qi * scale;
+            ks[lane * 4 + e] = kv[e] * ki;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float decay = precise::exp(g[(ulong)t * hv + h]);
+        float b = b2f(beta[(ulong)t * hv + h]);
+        float v = b2f(row[2 * hk * DK + h * dv + j]);
+        float m = 0.0f;
+        for (int i = 0; i < KP; i++) { s[i] *= decay; m += s[i] * ks[i * P + part]; }
+        m += simd_shuffle_xor(m, 1);
+        m += simd_shuffle_xor(m, 2);
+        float delta = (v - m) * b;
+        float o = 0.0f;
+        for (int i = 0; i < KP; i++) { s[i] += ks[i * P + part] * delta; o += s[i] * qs[i * P + part]; }
+        o += simd_shuffle_xor(o, 1);
+        o += simd_shuffle_xor(o, 2);
+        if (part == 0) out[(ulong)t * hv * dv + h * dv + j] = f2b(o);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < KP; i++) st[(ulong)(i * P + part) * dv + j] = s[i];
 }
 
 // The gated delta rule, sequential over tokens. Key head size 128.
@@ -1495,6 +1650,25 @@ inline uint block_prefix(uint x, uint tid, uint lane, uint sg, threadgroup uint*
     total = tmp[32];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return r;
+}
+
+// The groups each query chose, as bits: after index_select, for queries
+// over the budget (cg > budget), bit g of row qi is set for each of its
+// budget chosen groups (read back from its key list: group = key / G).
+// Rows are `words` 32-bit words, cleared here first (rows of queries
+// under the budget are left as they are: nothing reads them).
+// qinfo as index_select's. I: words, budget, G
+kernel void index_mask(device atomic_uint* mask [[buffer(0)]], device const uint* keys [[buffer(1)]], device const uint* qinfo [[buffer(2)]], IP,
+                       uint qi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint words = uint(I[0]), budget = uint(I[1]), G = uint(I[2]);
+    const uint cg = qinfo[3 * qi + 1], o = qinfo[3 * qi + 2];
+    if (cg <= budget) return;
+    for (uint w = tid; w < words; w += 256) atomic_store_explicit(&mask[(ulong)qi * words + w], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint at = tid; at < budget; at += 256) {
+        const uint g = keys[o + at * G] / G;
+        if (g < words * 32) atomic_fetch_or_explicit(&mask[(ulong)qi * words + g / 32], 1u << (g % 32), memory_order_relaxed);
+    }
 }
 
 // Sparse attention's group choice on the GPU, one threadgroup (1024 threads)

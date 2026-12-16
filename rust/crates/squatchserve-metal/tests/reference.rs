@@ -370,7 +370,79 @@ fn mtp_drafting_matches_plain_greedy() {
     squatchserve_core::spec_check::greedy_drafting_matches_plain(&engine, &[("short", short), ("3,500 tokens", long)], 96).unwrap();
 }
 
-/// MTP rollback: forced rejections at every position, 1-3 drafts, short and
+/// MTP with 4-7 drafts a step (possible on Metal since `invariant_rows` is
+/// 8, through SQUATCHSERVE_MTP) gives exactly the plain greedy tokens, on
+/// the short and 3,500-token prompts of `mtp_drafting_matches_plain_greedy`
+/// (which checks 1-3) and a code prompt. On the Studio MTP's own guesses
+/// never chain past about 4 tokens (5-7 drafts keep exactly what 4 do), so
+/// rows 6-8 deciding a step is shown by `dflash2_drafting_matches_plain_greedy`
+/// at blocks 6 and 8 and by `mtp_rollback_restores_state`, not here; this
+/// test says which it saw.
+#[test]
+#[ignore = "needs the metal device and the model (SQUATCHSERVE_MODEL_DIR)"]
+fn mtp_4_to_7_drafts_match_plain_greedy() {
+    use squatchserve_core::engine::Engine;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    use squatchserve_core::sampling::SamplingParams;
+    use squatchserve_core::spec::MtpOptions;
+    let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
+    let mtp_dir = std::env::var_os("SQUATCHSERVE_MTP_DIR").map(std::path::PathBuf::from);
+    let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let engine = Engine::load(&dir, backend, &LoadOptions { load_mtp: true, mtp_dir, ..Default::default() }).expect("load");
+    assert!(engine.model.mtp.is_some(), "no MTP head (set SQUATCHSERVE_MTP_DIR for MLX files)");
+    assert_eq!(engine.drafter, squatchserve_core::engine::DrafterKind::Mtp, "unset SQUATCHSERVE_DRAFTER / SQUATCHSERVE_DFLASH2: this tests MTP");
+    let top = engine.model.backend.invariant_rows().saturating_sub(1).min(squatchserve_core::spec::MAX_DRAFTS);
+    assert!(top >= 7, "this backend checks at most {top} drafts a step");
+    let r = Reference::load(&reference_dir()).expect("reference");
+    let short = r.prompts.iter().find(|p| p.id == "prose").expect("prose prompt").prompt_ids.clone();
+    let mut long = Vec::new();
+    while long.len() < 3500 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(3500);
+    let code = {
+        use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
+        use squatchserve_core::json::Value;
+        let req = squatchserve_core::engine::GenRequest {
+            messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str("Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests."))])],
+            tools: None,
+            chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        };
+        engine.prompt_ids(&req).unwrap().0
+    };
+    let greedy = SamplingParams::greedy();
+    let mut longest_runs = false;
+    for (name, ids) in [("short", &short), ("3,500 tokens", &long), ("code", &code)] {
+        let (plain, _) = squatchserve_core::spec_check::reply(&engine, ids, 96, &greedy, 0, None).unwrap();
+        let mut kept_at_4 = 0;
+        for n in 4..=7usize {
+            let o = MtpOptions { max_drafts: n, adaptive: false, sampled: false };
+            let (out, (acc, prop)) = squatchserve_core::spec_check::reply(&engine, ids, 96, &greedy, 0, Some(o)).unwrap();
+            let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+            eprintln!("{name}, {n} drafts: {acc} of {prop} drafts accepted; same as plain for {same} of 96 tokens");
+            assert_eq!(out, plain, "{name}, {n} drafts: differs from plain greedy at token {same}");
+            assert!(acc < prop, "{name}, {n} drafts: no draft was ever rejected, so rollback went untested");
+            // more kept with 7 drafts than with 4: some step kept a 5th or later draft
+            if n == 4 {
+                kept_at_4 = acc;
+            } else if n == 7 && acc > kept_at_4 {
+                longest_runs = true;
+            }
+        }
+    }
+    eprintln!(
+        "{}",
+        if longest_runs { "some step kept more than 4 drafts" } else { "no step kept more than 4 drafts: MTP's guesses don't chain that far here (rows 6-8: see the DFlash2 and rollback tests)" }
+    );
+}
+
+/// MTP rollback: forced rejections at every position, 1 to `invariant_rows - 1` drafts, short and
 /// long prompts; the state after the rollback must equal, bit for bit, that
 /// of a sequence that only saw the kept tokens (see squatchserve_core::rollback).
 /// Metal undoes rejected drafts by replaying the kept rows (DnCkpt::Replay).
@@ -381,7 +453,9 @@ fn mtp_rollback_restores_state() {
     let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
     let backend: Arc<dyn squatchserve_core::backend::Backend> = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
     let model = Model::load(&dir, backend, &LoadOptions { load_mtp: false, ..Default::default() }).expect("load");
-    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], 3, 4).unwrap();
+    // as many drafts as a step may check (invariant_rows - 1: 7 since 2026-12-15)
+    let top = model.backend.invariant_rows().saturating_sub(1).min(squatchserve_core::spec::MAX_DRAFTS);
+    let cases = squatchserve_core::rollback::run(&model, &[18, 2302], top, 4).unwrap();
     let (table, ok) = squatchserve_core::rollback::report(&cases);
     println!("{table}");
     assert!(ok, "a rollback left a different state");
@@ -403,6 +477,164 @@ fn mtp_sampled_drafting_matches_plain_sampling() {
     let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
     let engine = Engine::load(&dir, backend, &LoadOptions { load_mtp: true, mtp_dir, ..Default::default() }).expect("load");
     assert!(engine.model.mtp.is_some(), "no MTP head (set SQUATCHSERVE_MTP_DIR for MLX files)");
+    let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
+}
+
+/// Up to 8 rows at once give, bit for bit, what each row gives alone: the
+/// shared check (fused ops, experts, DeltaNet and attention token by token)
+/// plus the MLX affine weights the Studio's 4-bit files use (linears of 4,
+/// 5 and 8 bits, and 4-bit gate/up with 5-bit down experts). Drafting
+/// checks `invariant_rows()` rows a step, so this is what that number rests
+/// on; it checks 8 whatever the number is now.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn rows_up_to_8_match_one_at_a_time() {
+    use squatchserve_core::backend::*;
+    let gpu: Arc<dyn Backend> = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    for rows in 2..=8usize {
+        let results = squatchserve_core::conformance::batch_invariance(gpu.clone(), rows).unwrap();
+        let bad: Vec<_> = results.iter().filter(|r| !r.ok).collect();
+        assert!(bad.is_empty(), "{rows} rows at once give different bits than one at a time:\n{}", squatchserve_core::conformance::report(&results));
+    }
+    let mut seed = 91u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let kmax = 4096usize;
+    let xs: Vec<f32> = (0..8 * kmax).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+    let rows_of = |n: usize, k: usize| -> Tensor {
+        let v: Vec<f32> = (0..n).flat_map(|r| xs[r * kmax..r * kmax + k].iter().copied()).collect();
+        gpu.upload(HostData::Bf16(&bf(&v)), &[n, k]).unwrap()
+    };
+    let row = |r: usize, k: usize| -> Tensor { gpu.upload(HostData::Bf16(&bf(&xs[r * kmax..r * kmax + k])), &[1, k]).unwrap() };
+    // linears: an output count that isn't a multiple of 8, and every split
+    // of the inputs across simdgroups the 4/8-bit kernels choose (from the
+    // shape, never from the row count): 1030 or 512 x 2048 split 8 ways,
+    // 32,768 x 2048 (output-head sized) 1, 2048 x 4096 (projections back to
+    // the hidden size) 4, 72 x 4096 16, 256 x 512 2; 5 and 6 bits take the
+    // generic kernel
+    for (m, k, bits) in [
+        (1030usize, 2048usize, 4usize),
+        (512, 2048, 5),
+        (512, 2048, 6),
+        (512, 2048, 8),
+        (32768, 2048, 4),
+        (32768, 2048, 8),
+        (2048, 4096, 4),
+        (2048, 4096, 8),
+        (72, 4096, 4),
+        (256, 512, 4),
+    ] {
+        let h = affine_host(&mut next, m, k, bits, 64);
+        let w = affine_upload(gpu.as_ref(), &h, m, k, bits, 64);
+        let alone: Vec<Vec<f32>> = (0..8).map(|r| gpu.to_host_f32(&gpu.linear(&row(r, k), &w).unwrap()).unwrap()).collect();
+        for n in 2..=8usize {
+            let all = gpu.to_host_f32(&gpu.linear(&rows_of(n, k), &w).unwrap()).unwrap();
+            for r in 0..n {
+                assert!(same(&all[r * m..(r + 1) * m], &alone[r]), "affine {bits}-bit linear {m}x{k}, {n} rows: row {r} differs from the row alone");
+            }
+        }
+    }
+    // experts as in the model: 8 routes per token, 512 x 2048, here over 16
+    // experts so tokens share some
+    let (inter, hid) = (512usize, 2048usize);
+    let experts: Vec<Expert> = (0..16)
+        .map(|_| Expert {
+            gate: affine_upload(gpu.as_ref(), &affine_host(&mut next, inter, hid, 4, 64), inter, hid, 4, 64),
+            up: affine_upload(gpu.as_ref(), &affine_host(&mut next, inter, hid, 4, 64), inter, hid, 4, 64),
+            down: affine_upload(gpu.as_ref(), &affine_host(&mut next, hid, inter, 5, 64), hid, inter, 5, 64),
+        })
+        .collect();
+    let es = gpu.prepare_experts(experts).unwrap();
+    let routes_of = |t: u32, at: u32| -> Vec<Route> {
+        // 8 different experts per token (odd stride over 16)
+        (0..8u32).map(|s| Route { token: at, slot: s, expert: (t * 3 + s * 5) % 16, weight: squatchserve_core::numerics::round_bf16(0.05 + 0.02 * s as f32) }).collect()
+    };
+    let alone: Vec<Vec<f32>> = (0..8u32).map(|t| gpu.to_host_f32(&gpu.moe_experts(&row(t as usize, hid), &routes_of(t, 0), &es).unwrap()).unwrap()).collect();
+    for n in 2..=8usize {
+        let routes: Vec<Route> = (0..n as u32).flat_map(|t| routes_of(t, t)).collect();
+        let all = gpu.to_host_f32(&gpu.moe_experts(&rows_of(n, hid), &routes, &es).unwrap()).unwrap();
+        for r in 0..n {
+            assert!(same(&all[r * hid..(r + 1) * hid], &alone[r]), "affine experts, {n} tokens: token {r} differs from the token alone");
+        }
+    }
+    eprintln!("2-8 rows: every op checked gives each row bit for bit what it gives alone");
+}
+
+/// The engine with the DFlash2 drafter (SQUATCHSERVE_DFLASH2_DIR) loaded
+/// next to the model (an MLX folder needs SQUATCHSERVE_MTP_DIR for the MTP
+/// head), and the drafter's three test prompts, as on CUDA: a short chat
+/// prompt, a code prompt and a ~2,000-token one.
+fn dflash2_engine() -> (squatchserve_core::engine::Engine, Vec<(&'static str, Vec<u32>)>) {
+    use squatchserve_core::chat::{ChatOptions, ReasoningEffort};
+    use squatchserve_core::engine::{Engine, GenRequest};
+    use squatchserve_core::json::Value;
+    use squatchserve_core::model::LoadOptions;
+    use squatchserve_core::reference::{reference_dir, Reference};
+    let dir = std::path::PathBuf::from(std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR"));
+    let mtp_dir = std::env::var_os("SQUATCHSERVE_MTP_DIR").map(std::path::PathBuf::from);
+    let ddir = std::env::var_os("SQUATCHSERVE_DFLASH2_DIR").expect("set SQUATCHSERVE_DFLASH2_DIR to the DFlash2 drafter's folder");
+    let backend = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let mut engine = Engine::load(&dir, backend, &LoadOptions { load_mtp: true, mtp_dir, ..Default::default() }).expect("load");
+    let tap = squatchserve_core::dflash::tap_from_env().unwrap();
+    engine.dflash = Some(squatchserve_core::dflash::DFlash2::load(std::path::Path::new(&ddir), &engine.model, tap).unwrap());
+    let chat = |msg: &str| {
+        let req = GenRequest {
+            messages: vec![Value::obj([("role", Value::str("user")), ("content", Value::str(msg))])],
+            tools: None,
+            chat: ChatOptions { reasoning_effort: Some(ReasoningEffort::Off), ..Default::default() },
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        };
+        engine.prompt_ids(&req).unwrap().0
+    };
+    let short = chat("A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.");
+    let code = chat("Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.");
+    let r = Reference::load(&reference_dir()).expect("reference");
+    let mut long = Vec::new();
+    while long.len() < 2000 {
+        for p in &r.prompts {
+            long.extend(p.prompt_ids.iter().chain(&p.output_ids));
+        }
+    }
+    long.truncate(2000);
+    (engine, vec![("chat", short), ("code", code), ("2,000 tokens", long)])
+}
+
+/// DFlash2 drafting gives exactly the plain greedy tokens on a chat, a code
+/// and a ~2,000-token prompt, at block sizes 3, 4, 6 and 8 (or the list in
+/// SQUATCHSERVE_DFLASH2_TEST_BLOCKS). A block bigger than this backend
+/// checks (`invariant_rows`) fails the test rather than being skipped.
+///   SQUATCHSERVE_MODEL_DIR=<MLX folder> SQUATCHSERVE_MTP_DIR=<FP8 folder> \
+///   SQUATCHSERVE_DFLASH2_DIR=<drafter> cargo test --release -p squatchserve-metal -- --ignored --test-threads=1 dflash2
+#[test]
+#[ignore = "needs the metal device, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_drafting_matches_plain_greedy() {
+    let (mut engine, prompts) = dflash2_engine();
+    let n: usize = std::env::var("SQUATCHSERVE_DFLASH2_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+    let blocks: Vec<usize> = std::env::var("SQUATCHSERVE_DFLASH2_TEST_BLOCKS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.split(',').filter(|b| !b.trim().is_empty()).map(|b| b.trim().parse().expect("SQUATCHSERVE_DFLASH2_TEST_BLOCKS: block sizes, comma-separated")).collect())
+        .unwrap_or_else(|| vec![3, 4, 6, 8]);
+    // read prompts in pieces (the drafter's context grows chunk by chunk),
+    // and the 2,000-token prompt runs past the 2,048-token window
+    engine.prefill_chunk = 768;
+    squatchserve_core::spec_check::dflash_greedy_matches_plain(&mut engine, &prompts, n, &blocks).unwrap();
+}
+
+/// Sampled DFlash2 drafting has exactly the plain sampling distribution
+/// (the same chi-square test as MTP's).
+#[test]
+#[ignore = "needs the metal device, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn dflash2_sampled_drafting_matches_plain_sampling() {
+    let (mut engine, _) = dflash2_engine();
+    engine.drafter = squatchserve_core::engine::DrafterKind::DFlash2;
     let runs: u64 = std::env::var("SQUATCHSERVE_SPEC_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
 }
@@ -488,6 +720,209 @@ fn argmax_rows_matches_the_host() {
             // the host compares the bf16 values (as the logits are bf16)
             let back: Vec<f32> = row.iter().map(|&x| squatchserve_core::numerics::bf16_to_f32(f32_to_bf16_bits(x))).collect();
             assert_eq!(got[r], squatchserve_core::sampling::argmax(&back), "cols {cols}, row {r}");
+        }
+    }
+}
+
+/// The prompt delta rule (`delta_rule_128_wide`, more rows than a drafting
+/// check) agrees with the exact token-by-token kernel within rounding (its
+/// sums run in another order), output and state, at the model's head
+/// counts, for 37 and 300 tokens; a check-sized step (8 rows) still takes
+/// the exact kernel, bit for bit.
+#[test]
+fn wide_delta_rule_agrees_with_the_exact_kernel() {
+    use squatchserve_core::backend::*;
+    let metal = Arc::new(squatchserve_metal::MetalBackend::new().expect("Metal GPU"));
+    let gpu: &dyn Backend = metal.as_ref();
+    let mut seed = 31337u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+    let (hk, hv, dk, dv) = (16usize, 32usize, 128usize, 128usize);
+    let cq = 2 * hk * dk + hv * dv;
+    // a non-zero starting state (tests the wide kernel's state loads), and a
+    // 5-row exact call after the main one (tests handing state between them)
+    let st0: Vec<f32> = (0..hv * dk * dv).map(|_| ((next() % 2001) as f32 / 1000.0 - 1.0) * 0.05).collect();
+    let mk = |n: usize, next: &mut dyn FnMut() -> u64| {
+        let q: Vec<f32> = (0..n * cq).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let a: Vec<f32> = (0..n * hv).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let b: Vec<f32> = (0..n * hv).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let qkv = gpu.upload(HostData::Bf16(&bf(&q)), &[n, cq]).unwrap();
+        let (at, bt) = (gpu.upload(HostData::Bf16(&bf(&a)), &[n, hv]).unwrap(), gpu.upload(HostData::Bf16(&bf(&b)), &[n, hv]).unwrap());
+        let alog = gpu.upload(HostData::Bf16(&bf(&(0..hv).map(|i| (0.5 + i as f32 * 0.03).ln()).collect::<Vec<_>>())), &[hv]).unwrap();
+        let dtb = gpu.upload(HostData::Bf16(&bf(&vec![0.1f32; hv])), &[hv]).unwrap();
+        let (g, beta) = gpu.deltanet_gates(&at, &bt, &alog, &dtb).unwrap();
+        (qkv, g, beta)
+    };
+    let (qkv5, g5, beta5) = mk(5, &mut next);
+    for n in [8usize, 37, 300] {
+        let (qkv, g, beta) = mk(n, &mut next);
+        let mut res = Vec::new();
+        for wide in [false, true] {
+            metal.wide_delta.store(wide, std::sync::atomic::Ordering::Relaxed);
+            let st = gpu.upload(HostData::F32(&st0), &[hv, dk, dv]).unwrap();
+            metal.start_trace();
+            let ot = gpu.delta_rule(&qkv, &g, &beta, &st, hk, hv, dk, dv).unwrap();
+            let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
+            assert_eq!(kernels.iter().any(|k| k == "delta_rule_128_wide"), wide && n > 8, "{n} rows, wide {wide}: kernels {kernels:?}");
+            // the state straight after the main call, then (handed on) after 5 exact rows
+            let mut o = gpu.to_host_f32(&ot).unwrap();
+            let s_main = gpu.to_host_f32(&st).unwrap();
+            let o5 = gpu.delta_rule(&qkv5, &g5, &beta5, &st, hk, hv, dk, dv).unwrap();
+            o.extend(gpu.to_host_f32(&o5).unwrap());
+            res.push((o, s_main, gpu.to_host_f32(&st).unwrap()));
+        }
+        metal.wide_delta.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (e, w) = (&res[0], &res[1]);
+        if n <= 8 {
+            let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same(&e.0, &w.0) && same(&e.1, &w.1) && same(&e.2, &w.2), "{n} rows must take the exact kernel");
+            continue;
+        }
+        let rel = |x: &[f32], y: &[f32]| -> f64 {
+            let num: f64 = x.iter().zip(y).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+            let den: f64 = x.iter().map(|a| (*a as f64).powi(2)).sum();
+            (num / den.max(1e-30)).sqrt()
+        };
+        let (ro, rs) = (rel(&e.0, &w.0), rel(&e.1, &w.1));
+        eprintln!("{n} tokens: relative RMS difference, output {ro:.2e}, state {rs:.2e}");
+        assert!(e.0.iter().any(|v| *v != 0.0));
+        // bf16 output: about 2^-9 relative per value at most
+        assert!(ro < 4e-3, "{n} tokens: wide delta-rule output differs by {ro:.2e}");
+        assert!(rs < 1e-4, "{n} tokens: wide delta-rule state differs by {rs:.2e}");
+        let rh = rel(&e.2, &w.2);
+        assert!(rh < 1e-4, "{n} tokens: state after the hand-off differs by {rh:.2e}");
+    }
+}
+
+/// MoE routing on the GPU: the register version (`moe_route`) picks the same
+/// experts with the same weight bits as the earlier one (`moe_route_scan`),
+/// for random logits, heavy ties, all-equal rows, NaN, -inf and +inf, with
+/// expert counts that do and don't fill the 32 lanes evenly; and the same
+/// bits as the host's `fused::route` on the rows it handles the same way.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn moe_route_matches_the_earlier_kernel() {
+    use squatchserve_core::backend::*;
+    let metal = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let gpu: &dyn Backend = &metal;
+    let mut seed = 4242u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    for (ne, k, norm) in [(256usize, 8usize, true), (256, 8, false), (60, 8, true), (1024, 16, true), (8, 8, true), (33, 1, false)] {
+        let mut l: Vec<f32> = Vec::new();
+        let rows = 8;
+        for row in 0..rows {
+            for e in 0..ne {
+                let r = (next() % 2001) as f32 / 1000.0 - 1.0;
+                l.push(match row {
+                    0 | 1 => r * 4.0,
+                    2 => ((next() % 4) as f32) * 0.5,  // heavy ties
+                    3 => 0.25,                          // all equal
+                    4 => if e % 7 == 3 { f32::NAN } else { r },
+                    5 => f32::NEG_INFINITY,
+                    6 => if e == ne / 2 { f32::INFINITY } else { r },
+                    _ => if e % 3 == 0 { f32::NEG_INFINITY } else { r * 8.0 },
+                });
+            }
+        }
+        let bits: Vec<u16> = l.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect();
+        let t = gpu.upload(HostData::Bf16(&bits), &[rows, ne]).unwrap();
+        let (e1, w1) = metal.route_for_test(&t, k, norm, false).unwrap();
+        let (e0, w0) = metal.route_for_test(&t, k, norm, true).unwrap();
+        assert_eq!(e1, e0, "{ne} experts, top {k}: experts differ");
+        for (i, (a, b)) in w1.iter().zip(&w0).enumerate() {
+            assert!(a.to_bits() == b.to_bits(), "{ne} experts, top {k}: weight {i} differs: {a} vs {b}");
+        }
+        // the host's routing (prompts, big verify passes) gives the same bits on
+        // the rows without NaN, +inf or all -inf
+        let lf: Vec<f32> = bits.iter().map(|&b| squatchserve_core::numerics::bf16_to_f32(b)).collect();
+        for row in [0usize, 1, 2, 3, 7] {
+            let host = squatchserve_core::fused::route(&lf[row * ne..(row + 1) * ne], 1, ne, k, norm);
+            for (slot, r) in host.iter().enumerate() {
+                let i = row * k + slot;
+                assert_eq!(r.expert, e1[i], "{ne} experts, top {k}, row {row} slot {slot}: host picks another expert");
+                assert!(r.weight.to_bits() == w1[i].to_bits(), "{ne} experts, top {k}, row {row} slot {slot}: host weight {} vs {}", r.weight, w1[i]);
+            }
+        }
+        // sane on the ordinary rows: distinct experts, all in range
+        for row in [0usize, 1, 2] {
+            let mut seen = e1[row * k..(row + 1) * k].to_vec();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), k, "{ne} experts, row {row}: repeated expert {:?}", &e1[row * k..(row + 1) * k]);
+            assert!(seen.iter().all(|&e| (e as usize) < ne));
+        }
+    }
+}
+
+/// Sparse attention for prompts: the key groups chosen on the GPU
+/// (`attention_topk`'s prompt path) give exactly the attention the host's
+/// choice (`select_groups`) gives, scores with many ties included, and
+/// queries both under and over the budget.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn prompt_sparse_attention_matches_the_host_choice() {
+    use squatchserve_core::backend::*;
+    let metal = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let gpu: &dyn Backend = &metal;
+    let mut seed = 99u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+    let (heads, kvh, hd) = (16usize, 2usize, 256usize);
+    let rows = 4340;
+    let rnd = |n: usize, next: &mut dyn FnMut() -> u64| -> Vec<f32> { (0..n).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect() };
+    let kc = gpu.upload(HostData::Bf16(&bf(&rnd(rows * kvh * hd, &mut next))), &[rows, kvh * hd]).unwrap();
+    let vc = gpu.upload(HostData::Bf16(&bf(&rnd(rows * kvh * hd, &mut next))), &[rows, kvh * hd]).unwrap();
+    // queries 200..=499 (some under the budget of 64 groups = 256 tokens),
+    // 460..=759, and 4,300.. (over 1,024 groups: index_select's later passes)
+    // groups of 4 (the model's) and of 6 (not dividing the 32-key tiles;
+    // budget 42 groups = 252 tokens, so from 200 some queries are under it)
+    for (gs, budget, p0, n) in [(4usize, 64usize, 200usize, 300usize), (4, 64, 460, 300), (4, 64, 4300, 40), (6, 42, 200, 300)] {
+        let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
+        let ncols = (p0 + n) / gs;
+        let q = gpu.upload(HostData::Bf16(&bf(&rnd(n * heads * hd, &mut next))), &[n, heads * hd]).unwrap();
+        let gate = gpu.upload(HostData::Bf16(&bf(&rnd(n * heads * hd, &mut next))), &[n, heads * hd]).unwrap();
+        // scores from 8 values, -0.0 and +0.0 among them: ties everywhere
+        let sc: Vec<f32> = (0..n * ncols).map(|_| [-0.5f32, -0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25][(next() % 8) as usize]).collect();
+        let scores = gpu.upload(HostData::F32(&sc), &[n, ncols]).unwrap();
+        let mut outs = Vec::new();
+        // GPU choice then host choice (both attention_gqa8): bit-identical
+        metal.sparse_nax.store(false, std::sync::atomic::Ordering::Relaxed);
+        for on in [true, false] {
+            metal.prompt_topk.store(on, std::sync::atomic::Ordering::Relaxed);
+            metal.start_trace();
+            let a = gpu.attention_indexed(&q, &gate, &kc, &vc, &positions, &scores, budget, heads, kvh, hd, gs, 1.0 / 16.0).unwrap();
+            let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
+            assert_eq!(kernels.iter().any(|k| k == "index_select"), on, "from {p0}, groups of {gs}, GPU choice {on}: kernels {kernels:?}");
+            outs.push(gpu.to_host_f32(&a).unwrap());
+        }
+        metal.prompt_topk.store(true, std::sync::atomic::Ordering::Relaxed);
+        metal.sparse_nax.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "from {p0}, groups of {gs}, budget {budget}: GPU and host key choices give different attention");
+        assert!(outs[0].iter().any(|v| *v != 0.0));
+        // on the matrix units (masked, tiles skipped): the same attention up to
+        // the order of the sums
+        if metal.nax() {
+            metal.start_trace();
+            let a = gpu.attention_indexed(&q, &gate, &kc, &vc, &positions, &scores, budget, heads, kvh, hd, gs, 1.0 / 16.0).unwrap();
+            let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
+            assert!(kernels.iter().any(|k| k == "attention_nax_masked"), "from {p0}, groups of {gs}, budget {budget}: kernels {kernels:?}");
+            let m = gpu.to_host_f32(&a).unwrap();
+            let num: f64 = m.iter().zip(&outs[0]).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+            let den: f64 = outs[0].iter().map(|a| (*a as f64).powi(2)).sum();
+            let rel = (num / den).sqrt();
+            let worst = m.iter().zip(&outs[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("from {p0}, groups of {gs}, budget {budget}: matrix-unit sparse attention vs attention_gqa8: relative RMS {rel:.2e}, largest difference {worst:.2e}");
+            assert!(m.iter().all(|v| v.is_finite()), "from {p0}, groups of {gs}, budget {budget}: matrix-unit sparse attention isn't finite");
+            assert!(rel < 5e-3 && worst < 2e-2, "from {p0}, groups of {gs}, budget {budget}: matrix-unit sparse attention differs by {rel:.2e} (largest {worst:.2e})");
         }
     }
 }

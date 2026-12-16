@@ -400,6 +400,13 @@ fn dflash2_is_the_default_drafter_when_given() {
         std::env::set_var("SQUATCHSERVE_DFLASH2", &ddir);
     }
     let mut engine = load();
+    if engine.model.gguf {
+        // a GGUF file: auto (MTP for chat, DFlash2 for code), sampled
+        // requests draft with MTP through `drafter_for`
+        assert_eq!(engine.drafter, DrafterKind::Auto);
+        assert!(engine.dflash.is_some() && !engine.dflash_sampled_by_mtp);
+        return;
+    }
     assert_eq!(engine.drafter, DrafterKind::DFlash2);
     assert!(engine.dflash.is_some() && engine.dflash_sampled_by_mtp);
     assert_eq!(engine.drafts_for(&SamplingParams::greedy()).map(|o| o.max_drafts), Some(7));

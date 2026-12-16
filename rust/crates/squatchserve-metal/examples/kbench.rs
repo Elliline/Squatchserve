@@ -137,5 +137,54 @@ pub fn main() {
         let gpu = be.take_gpu_seconds() / n as f64;
         println!("{name:<20} {m:>6}x{k:<5} {:>8.1} µs GPU ({:>8.1} µs wall)  {:>6.0} GB/s", gpu * 1e6, wall * 1e6, wbytes as f64 / gpu / 1e9);
     }
+    // routed experts as decoding runs them (rows 1 only): route 8 of 256,
+    // gate/up 4-bit 512x2048, down 5-bit 2048x512; 64 different router
+    // rows in turn, so the experts read change from call to call
+    if rows == 1 {
+        let (ne, inter, hid) = (256usize, 512usize, 2048usize);
+        let aff = |be: &squatchserve_metal::MetalBackend, m: usize, k: usize, bits: usize, raw: Vec<u8>| {
+            let g = m * k / 64;
+            let sc: Vec<u16> = (0..g).map(|_| squatchserve_core::numerics::f32_to_bf16_bits(0.01)).collect();
+            let bi: Vec<u16> = (0..g).map(|_| squatchserve_core::numerics::f32_to_bf16_bits(-0.05)).collect();
+            LinearWeight::Affine {
+                w: be.upload(HostData::U8(&raw), &[m, k * bits / 8]).unwrap(),
+                scales: be.upload(HostData::Bf16(&sc), &[m, k / 64]).unwrap(),
+                biases: be.upload(HostData::Bf16(&bi), &[m, k / 64]).unwrap(),
+                bits,
+                group: 64,
+                out: m,
+                inp: k,
+            }
+        };
+        let mut ex = Vec::new();
+        for _ in 0..ne {
+            let (g, u, d) = (bytes(inter * hid / 2), bytes(inter * hid / 2), bytes(hid * inter * 5 / 8));
+            ex.push(Expert { gate: aff(&be, inter, hid, 4, g), up: aff(&be, inter, hid, 4, u), down: aff(&be, hid, inter, 5, d) });
+        }
+        let es = be.prepare_experts(ex).unwrap();
+        let xb: Vec<u16> = (0..hid).map(|i| squatchserve_core::numerics::f32_to_bf16_bits(((i * 7919) % 200) as f32 / 100.0 - 1.0)).collect();
+        let x = be.upload(HostData::Bf16(&xb), &[1, hid]).unwrap();
+        let ls: Vec<Tensor> = (0..64)
+            .map(|_| {
+                let l: Vec<u16> = bytes(ne).iter().map(|&b| squatchserve_core::numerics::f32_to_bf16_bits(b as f32 / 64.0 - 2.0)).collect();
+                be.upload(HostData::Bf16(&l), &[1, ne]).unwrap()
+            })
+            .collect();
+        for l in &ls {
+            let _ = be.moe_routed(&x, l, &es, 8, true).unwrap();
+        }
+        be.synchronize().unwrap();
+        let n = 200;
+        let _ = be.take_gpu_seconds();
+        let t = Instant::now();
+        for i in 0..n {
+            let _ = be.moe_routed(&x, &ls[i % ls.len()], &es, 8, true).unwrap();
+        }
+        be.synchronize().unwrap();
+        let wall = t.elapsed().as_secs_f64() / n as f64;
+        let gpu = be.take_gpu_seconds() / n as f64;
+        let gb = 8.0 * ((2 * (inter * hid / 2) + hid * inter * 5 / 8) + 3 * (inter * hid / 64) * 4) as f64;
+        println!("{:<20} {:>12} {:>8.1} µs GPU ({:>8.1} µs wall)  {:>6.0} GB/s", "routed experts", "8 of 256", gpu * 1e6, wall * 1e6, gb / gpu / 1e9);
+    }
 }
 }

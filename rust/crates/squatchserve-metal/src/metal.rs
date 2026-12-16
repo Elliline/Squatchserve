@@ -15,7 +15,7 @@ static SOURCE: &str = include_str!("kernels.metal");
 /// Kernels for the GPU's matrix units (Metal 4 tensor ops), compiled as a
 /// second library after the shared helpers of `kernels.metal`.
 static NAX_SOURCE: &str = include_str!("kernels_nax.metal");
-const NAX_KERNELS: [&str; 3] = ["gemm_affine_nax", "moe_gemm_aff_nax", "attention_nax"];
+const NAX_KERNELS: [&str; 4] = ["gemm_affine_nax", "moe_gemm_aff_nax", "attention_nax", "attention_nax_masked"];
 /// The matrix-unit library starts with `kernels.metal` up to this line.
 /// Queries per threadgroup of `attention_nax` (AQ in kernels_nax.metal):
 /// `key_runs` checks that each such block shares its first key row.
@@ -29,12 +29,13 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 21] = [
+const EXTRA_KERNELS: [&str; 26] = [
     "ple_gate",
     "argmax_rows",
     "attention_part",
     "attention_merge",
     "moe_route",
+    "moe_route_scan",
     "attention_gqa8",
     "index_select",
     "gemv_aff4_1",
@@ -51,6 +52,10 @@ const EXTRA_KERNELS: [&str; 21] = [
     "moe_down_comb5",
     "moe_down_comb6",
     "moe_down_comb8",
+    "place_cols",
+    "block_conv2",
+    "delta_rule_128_wide",
+    "index_mask",
 ];
 
 /// Weight windows: the mapped file is wrapped in buffers of this size.
@@ -66,6 +71,10 @@ const COMMIT_EVERY: usize = 128;
 const POOL_LIMIT: usize = 4 << 30;
 /// Largest host array passed inline with `setBytes` (Metal's limit is 4 KB).
 const INLINE_BYTES: usize = 4096;
+/// Rows a step may check and still get, row for row, what each row gets
+/// alone (`invariant_rows`): attention takes its decode kernels for up to
+/// this many queries whatever the head count.
+const INVARIANT_ROWS: usize = 8;
 /// Rows at or below which `linear` uses the matrix-vector kernels.
 const GEMV_MAX_ROWS: usize = 32;
 /// MoE routes at or below which experts are read route by route (decoding).
@@ -260,6 +269,17 @@ pub struct MetalBackend {
     /// Testing: use the one-row-per-simdgroup affine decode kernel
     /// (`SQUATCHSERVE_GEMV_SIMPLE`, read once at start).
     pub gemv_simple: std::sync::atomic::AtomicBool,
+    /// The wider delta-rule kernel for prompts (`delta_rule_128_wide`); off
+    /// with SQUATCHSERVE_METAL_WIDE_DELTA=0.
+    pub wide_delta: std::sync::atomic::AtomicBool,
+    /// Prompts' sparse-attention key choice on the GPU (`attention_topk`);
+    /// off with SQUATCHSERVE_METAL_PROMPT_TOPK=0 (the host chooses).
+    pub prompt_topk: std::sync::atomic::AtomicBool,
+    /// Prompts' sparse attention on the matrix units (`attention_nax_masked`);
+    /// off with SQUATCHSERVE_METAL_SPARSE_NAX=0 (attention_gqa8 instead).
+    pub sparse_nax: std::sync::atomic::AtomicBool,
+    /// SQUATCHSERVE_METAL_PROFILE=shapes: profile entries per kernel and grid.
+    profile_shapes: bool,
     gemv_rows: usize,
     /// Which buffer arguments each kernel writes (bit i = buffer(i)), read
     /// from the kernel source: the concurrent encoder's dependency tracking.
@@ -417,7 +437,13 @@ impl MetalBackend {
                     mapped_bytes: AtomicU64::new(0),
                     attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
                     gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
-                    gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+                    profile_shapes: std::env::var("SQUATCHSERVE_METAL_PROFILE").is_ok_and(|v| v == "shapes"),
+                    sparse_nax: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_SPARSE_NAX").map_or(true, |v| v.trim() != "0")),
+                    prompt_topk: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_PROMPT_TOPK").map_or(true, |v| v.trim() != "0")),
+                    wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
+                    // 1 row group per threadgroup: fastest on the Mac Studio (studio-speed-5:
+                    // plain 95.0 -> 96.2 tok/s); every row's arithmetic is the same either way
+                    gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
                     writes,
                     concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
                     nax: std::sync::atomic::AtomicBool::new(nax),
@@ -753,8 +779,11 @@ impl MetalBackend {
             let before = r.gpu_seconds;
             self.sync(r)?;
             let dt = r.gpu_seconds - before;
+            let by_shape = self.profile_shapes;
             if let Some(p) = r.profile.as_mut() {
-                let e = p.entry(name.to_string()).or_insert((0.0, 0));
+                // (SQUATCHSERVE_METAL_PROFILE=shapes: one entry per kernel and grid)
+                let key = if by_shape { format!("{name} {}x{}", grid.0, grid.1) } else { name.to_string() };
+                let e = p.entry(key).or_insert((0.0, 0));
                 e.0 += dt;
                 e.1 += 1;
             }
@@ -1001,6 +1030,24 @@ fn check_affine(w: &Tensor, scales: &Tensor, biases: &Tensor, bits: usize, group
 }
 
 impl MetalBackend {
+    /// Device routing alone, for the op test: (experts, weights) per token
+    /// and slot from `moe_route` or (`scan`) the earlier `moe_route_scan`.
+    pub fn route_for_test(&self, logits: &Tensor, k: usize, normalize: bool, scan: bool) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.check_bf16(&[logits], "route")?;
+        let (n, ne) = shape2(logits);
+        if n == 0 || k == 0 || k > 16 || k > ne || ne > 1024 {
+            return Err(Error::backend("route_for_test: unsupported sizes"));
+        }
+        let exps = self.zeros(DType::F32, &[n, k])?;
+        let wts = self.zeros(DType::F32, &[n, k])?;
+        {
+            let mut r = self.lock()?;
+            self.dispatch(&mut r, if scan { "moe_route_scan" } else { "moe_route" }, &[B::T(&exps), B::T(&wts), B::T(logits)], &[i32_of(ne, "experts")?, k as i32, normalize as i32], &[], (n, 1), 32, &[])?;
+        }
+        let e = self.to_host_f32(&exps)?.into_iter().map(f32::to_bits).collect();
+        Ok((e, self.to_host_f32(&wts)?))
+    }
+
     /// Decoding: route on the GPU and read the experts route by route, with no
     /// round trip to the host. Prompts (many routes) keep the host routing,
     /// which sorts routes by expert for the grouped GEMM.
@@ -1508,6 +1555,62 @@ impl Backend for MetalBackend {
         Ok(out)
     }
 
+    /// The DFlash2 drafter's column join, on the GPU (one copy per part).
+    fn concat_cols(&self, parts: &[&Tensor]) -> Result<Tensor> {
+        let first = parts.first().ok_or_else(|| Error::backend("concat_cols: nothing to join"))?;
+        let n = first.rows();
+        if parts.iter().any(|t| t.rows() != n || t.dtype != DType::BF16) {
+            return Err(Error::backend("concat_cols: parts need the same rows, bf16"));
+        }
+        self.check_bf16(parts, "concat_cols")?;
+        let total: usize = parts.iter().map(|t| t.cols()).sum();
+        let out = self.act(&[n, total])?;
+        let mut r = self.lock()?;
+        let mut off = 0usize;
+        for t in parts {
+            let cp = t.cols();
+            // the kernel counts elements in 32 bits
+            i32_of(n * cp, "elements")?;
+            if n * cp > 0 {
+                self.elementwise(
+                    &mut r,
+                    "place_cols",
+                    &[B::T(&out), B::T(t)],
+                    &[i32_of(n, "rows")?, i32_of(cp, "part cols")?, i32_of(total, "total cols")?, i32_of(off, "col offset")?],
+                    &[],
+                    n * cp,
+                )?;
+            }
+            off += cp;
+        }
+        Ok(out)
+    }
+
+    /// The DFlash2 block convolution on the GPU, rounded as the host does.
+    fn block_conv2(&self, x: &Tensor, base: &Tensor, dk: &Tensor, col: usize, group: usize) -> Result<Tensor> {
+        self.check_bf16(&[x, base, dk], "block_conv2")?;
+        let (n, c) = shape2(x);
+        if group == 0 || c % group != 0 || base.numel() != 2 * c || dk.rows() != n || dk.cols() < col + 2 * (c / group) {
+            return Err(Error::backend("block_conv2: shapes don't fit"));
+        }
+        // the kernel counts elements in 32 bits
+        i32_of(n * c, "elements")?;
+        let out = self.act(&[n, c])?;
+        if n == 0 || c == 0 {
+            return Ok(out);
+        }
+        let mut r = self.lock()?;
+        self.elementwise(
+            &mut r,
+            "block_conv2",
+            &[B::T(&out), B::T(x), B::T(base), B::T(dk)],
+            &[i32_of(n, "rows")?, i32_of(c, "cols")?, i32_of(dk.cols(), "dk cols")?, i32_of(col, "dk col")?, i32_of(group, "group")?],
+            &[],
+            n * c,
+        )?;
+        Ok(out)
+    }
+
     fn hc_mix(&self, x: &Tensor, w: &Tensor, streams: usize) -> Result<Tensor> {
         self.check_bf16(&[x, w], "hc_mix")?;
         check_same_shape(x, w, "hc_mix")?;
@@ -1600,13 +1703,16 @@ impl Backend for MetalBackend {
         self.buf(state)?;
         let out = self.act(&[n, hv * dv])?;
         let mut r = self.lock()?;
+        // prompts (more rows than a drafting check, whose rows must match
+        // decoding's bit for bit): the wider kernel, if not turned off
+        let wide = n > INVARIANT_ROWS && dv % 8 == 0 && self.wide_delta.load(Ordering::Relaxed);
         self.dispatch(
             &mut r,
-            "delta_rule_128",
+            if wide { "delta_rule_128_wide" } else { "delta_rule_128" },
             &[B::T(&out), B::T(qkv), B::T(g), B::T(beta), B::T(state)],
             &[i32_of(n, "rows")?, i32_of(hk, "heads")?, i32_of(hv, "heads")?, i32_of(dv, "dim")?],
             &[],
-            (hv * dv / 32, 1),
+            (hv * dv / if wide { 8 } else { 32 }, 1),
             32,
             &[],
         )?;
@@ -1695,8 +1801,9 @@ impl Backend for MetalBackend {
         // whole GPU works on it, then merge the partial softmaxes
         // (always for few queries, so decoding one token and checking a few
         // drafted ones run the same arithmetic per query)
-        let splits = if n * heads < 256 { off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1) } else { 1 };
-        if n * heads < 256 {
+        let decode = n <= INVARIANT_ROWS || n * heads < 256;
+        let splits = if decode { off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1) } else { 1 };
+        if decode {
             let part = self.alloc(n * heads * splits * (head_dim + 2) * 4, false)?;
             let iv = [ints[0], ints[1], ints[2], splits as i32];
             self.dispatch(
@@ -1958,8 +2065,20 @@ impl Backend for MetalBackend {
         scale: f32,
     ) -> Result<Option<Tensor>> {
         let n = positions.len();
-        // decoding and checking drafts only (prompts keep the host's choice)
-        if n == 0 || n * heads >= 256 || group_size == 0 || budget == 0 {
+        // decoding and checking drafts: split each query's keys (as
+        // `attention` does for few queries); prompts: the groups are chosen on
+        // the GPU too (the same choice and key order as the host's
+        // select_groups + selected_keys: highest score first, ties to the
+        // lower group, keys in group order then the unfinished group), so the
+        // scores and key lists never cross to the host. Then the matrix units
+        // (masked, below) or attention_gqa8, which is what `attention` runs
+        // for those key lists (unless every query of a 32-block happened to
+        // pick one shared run of keys: then it would take attention_nax)
+        let prompt = n > INVARIANT_ROWS && n * heads >= 256;
+        if n == 0 || group_size == 0 || budget == 0 {
+            return Ok(None);
+        }
+        if prompt && !(head_dim == 256 && heads == 8 * kv_heads && self.prompt_topk.load(Ordering::Relaxed) && !self.attn_simple.load(Ordering::Relaxed)) {
             return Ok(None);
         }
         self.check_bf16(&[q, k_cache, v_cache], "attention")?;
@@ -2001,6 +2120,49 @@ impl Backend for MetalBackend {
             1024,
             &[],
         )?;
+        if prompt && self.nax.load(Ordering::Relaxed) && self.sparse_nax.load(Ordering::Relaxed) {
+            // on the matrix units: each query's causal keys, masked to its
+            // choice (bits per group), tiles nobody chose skipped
+            let words = ncols.div_ceil(32);
+            let mask = self.tensor(DType::F32, &[n, words.max(1)])?;
+            self.dispatch(
+                &mut r,
+                "index_mask",
+                &[B::T(&mask), B::M(&keys), B::H(bytes_of(&qinfo))],
+                &[i32_of(words, "mask words")?, i32_of(budget, "budget")?, i32_of(group_size, "group")?],
+                &[],
+                (n, 1),
+                256,
+                &[],
+            )?;
+            let klen: Vec<u32> = positions.iter().map(|&p| p as u32 + 1).collect();
+            let iv = [i32_of(n, "rows")?, i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(words, "mask words")?, i32_of(budget, "budget")?, i32_of(group_size, "group")?];
+            self.dispatch(
+                &mut r,
+                "attention_nax_masked",
+                &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::H(bytes_of(&klen)), B::T(&mask)],
+                &iv,
+                &[scale],
+                (n.div_ceil(ATTN_NAX_BLOCK), heads),
+                128,
+                &[],
+            )?;
+            return Ok(Some(out));
+        }
+        if prompt {
+            let ints = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?];
+            self.dispatch(
+                &mut r,
+                "attention_gqa8",
+                &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::M(&keys), B::H(bytes_of(&off))],
+                &ints,
+                &[scale],
+                (n * kv_heads, 1),
+                256,
+                &[],
+            )?;
+            return Ok(Some(out));
+        }
         let splits = off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1);
         let part = self.alloc(n * heads * splits * (head_dim + 2) * 4, false)?;
         let iv = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?, splits as i32];
@@ -2041,10 +2203,12 @@ impl Backend for MetalBackend {
         Ok(unsafe { std::slice::from_raw_parts(out.ptr() as *const u32, n).to_vec() })
     }
 
-    /// Rows up to 4: the matrix-vector kernels give each row exactly what it
-    /// gets alone (so drafting can check up to 3 drafts per step).
+    /// Rows up to 8: every decode kernel gives each row exactly what it
+    /// gets alone (tests/reference.rs `rows_up_to_8_match_one_at_a_time`;
+    /// drafted greedy output matches plain at DFlash2 blocks of 6 and 8), so
+    /// drafting can check up to 7 drafts per step. Was 4 until 2026-12-15.
     fn invariant_rows(&self) -> usize {
-        4
+        INVARIANT_ROWS
     }
 
     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {

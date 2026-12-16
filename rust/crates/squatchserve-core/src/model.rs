@@ -362,6 +362,8 @@ pub struct Model {
     /// backends without `native_deltanet_ckpt` use) even where the backend
     /// has its own checkpoints, so CUDA can check the replay path too.
     pub force_replay: bool,
+    /// Loaded from a GGUF file (see `crate::gguf_qwen4`).
+    pub gguf: bool,
 }
 
 impl Model {
@@ -1298,7 +1300,7 @@ impl Model {
         }
         drop(l);
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
-        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note, force_replay: false })
+        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note, force_replay: false, gguf: ck.is_gguf() })
     }
 
     /// Debug: with SQUATCHSERVE_DEBUG_FEED_DIR set to a reference dump folder,
