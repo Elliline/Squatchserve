@@ -27,6 +27,10 @@ file's hash checked against Hugging Face):
 Backends: Vulkan, ROCm and CPU. CUDA and Metal refuse a GGUF folder at load.
 MTP (the file's layer 40, Unsloth's December 7 MTP) and the DFlash2
 drafter both work; the drafter's cut output head is cut from the GGUF rows.
+With the drafter's folder given and no drafter named, a GGUF file drafts
+with `auto` on Vulkan and ROCm: MTP for chat, DFlash2 for greedy code
+requests (Halo's measurements: chat 63.0 MTP vs 54.6 DFlash2, code 90.0
+DFlash2 vs 71.4 MTP on Vulkan).
 
 ## How it maps
 

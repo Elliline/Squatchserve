@@ -358,9 +358,11 @@ fn dflash2_sampled_drafting_matches_plain_sampling() {
     squatchserve_core::spec_check::sampled_drafting_matches_plain(&engine, runs).unwrap();
 }
 
-/// On Vulkan, DFlash2 is the drafter by default when its folder is given
-/// (SQUATCHSERVE_DFLASH2) and no drafter is named: greedy requests draft
-/// with it (7 drafts), sampled ones keep MTP. Without the folder, MTP.
+/// On Vulkan, with the DFlash2 folder given (SQUATCHSERVE_DFLASH2) and no
+/// drafter named: DFlash2 is the default drafter (greedy requests draft with
+/// it, 7 drafts; sampled ones keep MTP), or `auto` when the model is a GGUF
+/// file (MTP for chat, DFlash2 for greedy code; sampled requests draft with
+/// MTP). Without the folder, MTP.
 /// Loads the model twice, one at a time. Run alone (--test-threads=1): it
 /// changes the environment.
 #[test]
@@ -401,15 +403,29 @@ fn dflash2_is_the_default_drafter_when_given() {
     }
     let mut engine = load();
     if engine.model.gguf {
-        // a GGUF file: auto (MTP for chat, DFlash2 for code), sampled
-        // requests draft with MTP through `drafter_for`
+        use squatchserve_core::engine::GenRequest;
+        let ask = |text: &str| GenRequest {
+            messages: vec![squatchserve_core::json::Value::obj([("role", squatchserve_core::json::Value::str("user")), ("content", squatchserve_core::json::Value::str(text))])],
+            tools: None,
+            chat: Default::default(),
+            sampling: None,
+            max_tokens: 1,
+            stop: vec![],
+        };
+        let (code, chat) = (ask("Write a Python function that reverses a list."), ask("What should I cook tonight?"));
+        let (greedy, sampled) = (SamplingParams::greedy(), SamplingParams::qwen_non_thinking());
         assert_eq!(engine.drafter, DrafterKind::Auto);
         assert!(engine.dflash.is_some() && !engine.dflash_sampled_by_mtp);
-        return;
+        assert_eq!(engine.drafter_for(&code, &greedy), DrafterKind::DFlash2);
+        assert_eq!(engine.drafter_for(&chat, &greedy), DrafterKind::Mtp);
+        // sampled code requests fall back to MTP (no sampled DFlash2 block)
+        assert_eq!(engine.drafter_for(&code, &sampled), DrafterKind::Mtp);
+        assert_eq!(engine.drafter_for(&chat, &sampled), DrafterKind::Mtp);
+    } else {
+        assert_eq!(engine.drafter, DrafterKind::DFlash2);
+        assert!(engine.dflash.is_some() && engine.dflash_sampled_by_mtp);
+        assert_eq!(engine.drafts_for(&SamplingParams::greedy()).map(|o| o.max_drafts), Some(7));
     }
-    assert_eq!(engine.drafter, DrafterKind::DFlash2);
-    assert!(engine.dflash.is_some() && engine.dflash_sampled_by_mtp);
-    assert_eq!(engine.drafts_for(&SamplingParams::greedy()).map(|o| o.max_drafts), Some(7));
     let sampled = engine.drafts_for(&SamplingParams::qwen_non_thinking()).expect("sampled requests draft");
     assert_eq!((sampled.max_drafts, sampled.adaptive, sampled.sampled), (engine.mtp_drafts_sampled, engine.mtp_adaptive_sampled, true));
     assert!(sampled.max_drafts >= 1, "Vulkan's sampled MTP default drafts");

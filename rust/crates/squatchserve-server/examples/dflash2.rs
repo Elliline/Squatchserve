@@ -76,11 +76,18 @@ fn gpu_temp() -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-/// Set the engine to a mode: plain, mtpN (N MTP drafts) or bN (DFlash2,
-/// block N).
+/// Set the engine to a mode: plain, auto (per request: DFlash2 at the
+/// default block for code-looking requests, else MTP with 1 draft, the
+/// engine's default on Vulkan and ROCm with a GGUF file), mtpN (N MTP
+/// drafts) or bN (DFlash2, block N).
 fn set_mode(engine: &mut Engine, mode: &str) {
     if mode == "plain" {
         engine.drafter = DrafterKind::Off;
+    } else if mode == "auto" {
+        engine.drafter = DrafterKind::Auto;
+        engine.mtp_drafts = 1;
+        engine.mtp_adaptive = false;
+        engine.dflash_drafts = squatchserve_core::engine::dflash2_default_block(engine.model.backend.name()) - 1;
     } else if let Some(n) = mode.strip_prefix("mtp") {
         engine.drafter = DrafterKind::Mtp;
         engine.mtp_drafts = n.parse().expect("mtpN");
@@ -89,7 +96,7 @@ fn set_mode(engine: &mut Engine, mode: &str) {
         engine.drafter = DrafterKind::DFlash2;
         engine.dflash_drafts = b.parse::<usize>().ok().and_then(|b| b.checked_sub(1)).expect("mode bN needs N of 1 or more");
     } else {
-        panic!("mode {mode:?}: plain, mtpN or bN");
+        panic!("mode {mode:?}: plain, auto, mtpN or bN");
     }
 }
 

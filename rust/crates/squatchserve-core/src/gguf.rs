@@ -298,8 +298,9 @@ const MAX_META: u64 = 1 << 20;
 const MAX_DIMS: u32 = 4;
 /// Budgets for the whole header, so memory stays bounded whatever the file
 /// size (a decoded item takes ~32 bytes however small it was in the file):
-/// metadata items in all arrays together (a 250k-token vocabulary with its
-/// merges and types is under 1M), and string bytes in all.
+/// metadata entries and the items in all arrays together, across every part
+/// of a split file (a 250k-token vocabulary with its merges and types is
+/// under 1M), and string bytes in all.
 const MAX_ITEMS_TOTAL: u64 = 1 << 23;
 const MAX_STRING_TOTAL: u64 = 512 << 20;
 /// Values one `GgufModel::f32` call may decode (4 GB of float32).
@@ -460,6 +461,12 @@ impl GgufFile {
         if n_tensors > MAX_TENSORS || n_meta > MAX_META {
             return Err(Error::invalid(format!("{}: {n_tensors} tensors, {n_meta} metadata entries", path.display())));
         }
+        // every entry counts against the items budget shared by all parts
+        // of a split file, so many parts can't each bring MAX_META entries
+        if r.items + n_meta > MAX_ITEMS_TOTAL {
+            return Err(Error::invalid(format!("{}: {n_meta} metadata entries (too many items in all parts)", path.display())));
+        }
+        r.items += n_meta;
         let mut meta = BTreeMap::new();
         for _ in 0..n_meta {
             let k = r.string().map_err(what)?;

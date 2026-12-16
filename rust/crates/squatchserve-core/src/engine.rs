@@ -129,6 +129,33 @@ pub fn dflash2_default_block(_backend: &str) -> usize {
     DFLASH2_DEFAULT_BLOCK
 }
 
+/// The drafter when SQUATCHSERVE_DRAFTER is unset, from the backend, whether
+/// the model was loaded from a GGUF file and whether the DFlash2 folder is
+/// given. With the folder:
+/// - CUDA: DFlash2 (faster than MTP for chat and code on Sparky,
+///   2026-12-14);
+/// - Metal: auto (on the Mac Studio, 2026-12-15, DFlash2 was much
+///   faster for code but only even with MTP on long chat replies);
+/// - Vulkan and ROCm with a GGUF file: auto, MTP for chat and DFlash2
+///   for code (Halo, UD-Q4_K_M, 2026-12-15: Vulkan chat 63.0 MTP vs
+///   54.6 DFlash2, code 90.0 DFlash2 vs 71.4 MTP; ROCm the same way;
+///   the owner's choice, 2026-12-16);
+/// - Vulkan otherwise: DFlash2 (faster than MTP for chat and code on
+///   Halo with the FP8 files, 2026-12-15);
+/// - ROCm otherwise: MTP (DFlash2 only ties MTP on chat there).
+/// No folder: MTP
+pub fn default_drafter(backend: &str, gguf: bool, dflash2_folder: bool) -> DrafterKind {
+    if !dflash2_folder {
+        return DrafterKind::Mtp;
+    }
+    match (backend, gguf) {
+        ("cuda", _) => DrafterKind::DFlash2,
+        ("metal", _) | ("vulkan" | "rocm", true) => DrafterKind::Auto,
+        ("vulkan", false) => DrafterKind::DFlash2,
+        _ => DrafterKind::Mtp,
+    }
+}
+
 /// Whether a request looks like a code request, from the text of its last
 /// user message: a code fence, or a word or phrase that asks for or shows
 /// code. Only speed depends on it (see `DrafterKind::Auto`): a wrong guess
@@ -261,31 +288,12 @@ impl Engine {
         if let Some((n, a)) = spec::sampled_drafts_from_env() {
             (mtp_drafts_sampled, mtp_adaptive_sampled) = (n, a);
         }
-        // unset, with the drafter's folder given:
-        // - CUDA: DFlash2 (faster than MTP for chat and code on Sparky,
-        //   2026-12-14);
-        // - Metal: auto (on the Mac Studio, 2026-12-15, DFlash2 was much
-        //   faster for code but only even with MTP on long chat replies);
-        // - Vulkan and ROCm with a GGUF file: auto, MTP for chat and DFlash2
-        //   for code (Halo, UD-Q4_K_M, 2026-12-15: Vulkan chat 63.0 MTP vs
-        //   54.6 DFlash2, code 90.0 DFlash2 vs 71.4 MTP; ROCm the same way;
-        //   Ellie's choice, 2026-12-16);
-        // - Vulkan otherwise: DFlash2 (faster than MTP for chat and code on
-        //   Halo with the FP8 files, 2026-12-15);
-        // - ROCm otherwise: MTP (DFlash2 only ties MTP on chat there).
-        // No folder: MTP
         let chosen = std::env::var("SQUATCHSERVE_DRAFTER").ok().filter(|v| !v.trim().is_empty());
         let asked_dflash = chosen.as_deref().is_some_and(|v| DrafterKind::parse(v) == Ok(DrafterKind::DFlash2));
         let defaulted = chosen.is_none();
         let mut drafter = match chosen {
             Some(v) => DrafterKind::parse(&v).map_err(Error::invalid)?,
-            None if std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty()) => match (model.backend.name(), model.gguf) {
-                ("cuda", _) => DrafterKind::DFlash2,
-                ("metal", _) | ("vulkan" | "rocm", true) => DrafterKind::Auto,
-                ("vulkan", false) => DrafterKind::DFlash2,
-                _ => DrafterKind::Mtp,
-            },
-            None => DrafterKind::Mtp,
+            None => default_drafter(model.backend.name(), model.gguf, std::env::var("SQUATCHSERVE_DFLASH2").is_ok_and(|v| !v.trim().is_empty())),
         };
         let dflash_drafts = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK", dflash2_default_block(model.backend.name()))?;
         let dflash_drafts_sampled = dflash_block_env("SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", 0)?;
@@ -1230,6 +1238,27 @@ mod tests {
         assert_eq!(dflash_block_env(unset, 0).unwrap(), 0);
         assert_eq!(dflash2_default_block("metal"), 8);
         assert_eq!(dflash2_default_block("cuda"), DFLASH2_DEFAULT_BLOCK);
+    }
+
+    #[test]
+    fn default_drafter_per_backend() {
+        use DrafterKind::*;
+        for (be, gguf, folder, want) in [
+            ("cuda", false, true, DFlash2),
+            ("metal", false, true, Auto),
+            ("vulkan", true, true, Auto),
+            ("rocm", true, true, Auto),
+            ("vulkan", false, true, DFlash2),
+            ("rocm", false, true, Mtp),
+            ("cpu", false, true, Mtp),
+            ("cpu", true, true, Mtp),
+            ("cuda", false, false, Mtp),
+            ("metal", false, false, Mtp),
+            ("vulkan", true, false, Mtp),
+            ("rocm", true, false, Mtp),
+        ] {
+            assert_eq!(default_drafter(be, gguf, folder), want, "{be} gguf={gguf} folder={folder}");
+        }
     }
 
     fn user(msgs: &[(&str, &str)]) -> GenRequest {

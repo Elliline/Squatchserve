@@ -116,7 +116,7 @@ so those slots come out the same as in a full block.
 | `SQUATCHSERVE_DRAFTER` | `off`, `mtp`, `dflash2` or `auto` (per request: `dflash2` when the last user message looks like code, else `mtp`); unset, with the drafter's folder given: `dflash2` on CUDA, `auto` on Metal, `auto` on Vulkan and ROCm with a GGUF file, `dflash2` on Vulkan otherwise, `mtp` on ROCm otherwise; no folder: `mtp`. When `dflash2` is the Vulkan default, sampled requests keep MTP unless `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` gives a block size; with `dflash2` named, sampled requests draft only with that setting |
 | `SQUATCHSERVE_DFLASH2` | the drafter's folder; loads it at start (a drafter that doesn't fit the model is skipped with a warning unless `dflash2` was asked for) |
 | `SQUATCHSERVE_DFLASH2_BLOCK` | block size for greedy requests, 2-8 (default 8, the most a step can check on CUDA and Metal; on the Mac Studio block 8 was measured fastest for code in studio-speed-6, but chat with `SQUATCHSERVE_DRAFTER=dflash2` runs slower there at block 8 than at 4, 76.5 against 86.7 tok/s: for chat-heavy use keep `auto`, which sends chat to MTP, or set 4) |
-| `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head. Cut from BF16, FP8 and (since 2026-12-15) MLX affine heads |
+| `SQUATCHSERVE_DFLASH2_VOCAB` | size of the drafter's own output head: the first N token ids plus the last 384 (where the special tokens are); default 65536; 0 = the target's whole head. Cut from BF16, FP8 and (since 2026-12-15) MLX affine and GGUF heads |
 | `SQUATCHSERVE_DFLASH2_CUTOFF` | greedy steps check drafts only while the drafter's confidence that all of them are right stays at or above this; 0-1, default 0.1; 0 = always the whole block |
 | `SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED` | block size for sampled requests (default off) |
 | `SQUATCHSERVE_DFLASH2_TAP` | `mix` (default) or `mean` |
@@ -125,7 +125,7 @@ The engine checks at most `invariant_rows()` tokens a step, so blocks are
 capped there:
 
 - CUDA and Metal: 8 (Metal since 2026-12-15).
-- ROCm and Vulkan: 4.
+- ROCm and Vulkan: 8.
 
 Drafting runs only while a request is alone, as it does with MTP.
 
