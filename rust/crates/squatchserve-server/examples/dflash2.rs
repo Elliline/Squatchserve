@@ -7,7 +7,7 @@
 //!
 //!   cargo run --release -p squatchserve-server --features rocm,vulkan --example dflash2 -- \
 //!       <model_dir> <drafter_dir> [--backend auto|rocm|vulkan|...]
-//!       [--modes plain,mtp1,mtp3,b3,b4,b6,b8] [--kinds chat,code] [--tokens 512]
+//!       [--modes plain,mtp1,mtp3,b3,b4,b6,b8,auto] [--kinds chat,code] [--tokens 512]
 //!       [--runs 3] [--cool 40] [--taps mix] [--configs v0:c0] [--profile]
 //!
 //! Every cell is the middle of `--runs` runs, each after `--cool` seconds
@@ -116,10 +116,12 @@ fn cell(engine: &mut Engine, mode: &str, msg: &str, tokens: usize, runs: usize, 
     let want = if mode == "plain" { None } else { engine.drafts_for(&p).map(|o| o.max_drafts) };
     let k = match mode {
         "plain" => 0,
+        // auto drafts per request; outside one it reports MTP's 1 draft
+        "auto" => 1,
         m if m.starts_with("mtp") => m[3..].parse().unwrap(),
         m => m[1..].parse::<usize>().unwrap().saturating_sub(1),
     };
-    if mode != "plain" && want != Some(k) {
+    if mode != "plain" && mode != "auto" && want != Some(k) {
         println!("{mode}: refused by the engine (would draft {want:?})");
         return None;
     }
@@ -408,7 +410,7 @@ fn main() {
         for m in &users_modes {
             set_mode(&mut engine, m);
             // a mode the engine would cap is refused, as in the single-user cells
-            if m != "plain" {
+            if m != "plain" && m != "auto" {
                 let want = engine.drafts_for(&SamplingParams::greedy()).map(|o| o.max_drafts);
                 let k = if let Some(d) = m.strip_prefix("mtp") { d.parse().unwrap_or(0) } else { m[1..].parse::<usize>().unwrap_or(1).saturating_sub(1) };
                 if want != Some(k) {
