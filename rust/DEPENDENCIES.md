@@ -15,7 +15,7 @@ made from it on 2026-12-05).
 |---|---|---|---|---|
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 | core | Unicode letter/mark/number/space tables for the tokenizer's pre-split (the same tables Qwen's tiktoken regex engine uses) |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | core | memory-map the safetensors files (the 20 GB n-gram table stays on disk) |
-| libc | 0.2.191 | MIT OR Apache-2.0 | vulkan, rocm (and via memmap2) | system calls; `dlopen` of the Vulkan loader and of the HIP runtime / rocBLAS |
+| libc | 0.2.191 | MIT OR Apache-2.0 | vulkan, rocm, core (O_NONBLOCK when opening GGUF parts) (and via memmap2) | system calls; `dlopen` of the Vulkan loader and of the HIP runtime / rocBLAS |
 | ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 | vulkan | Vulkan types and function tables. Used with `default-features = false` (only `std`): its `loaded` feature would pull in `libloading` (ISC), so the backend opens `libvulkan.so.1` itself with `libc::dlopen`. No other dependencies. |
 | tiny_http | 0.12.0 | MIT OR Apache-2.0 | server | the HTTP server |
 | ascii | 1.1.0 | Apache-2.0 OR MIT | (via tiny_http) | |
