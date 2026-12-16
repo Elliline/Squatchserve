@@ -427,6 +427,7 @@ fn dflash2_is_the_default_drafter_when_given() {
 
 /// The GGUF block kernels against the CPU backend (synthetic blocks).
 #[test]
+#[ignore = "needs the Vulkan device"]
 fn gguf_kernels_match_cpu() {
     let gpu = squatchserve_vulkan::VulkanBackend::new().expect("open the GPU");
     let cpu = squatchserve_cpu::CpuBackend::new();

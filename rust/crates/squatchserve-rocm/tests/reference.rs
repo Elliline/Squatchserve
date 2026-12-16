@@ -266,6 +266,7 @@ fn dflash2_sampled_drafting_matches_plain_sampling() {
 
 /// The GGUF block kernels against the CPU backend (synthetic blocks).
 #[test]
+#[ignore = "needs the ROCm device"]
 fn gguf_kernels_match_cpu() {
     let gpu = squatchserve_rocm::RocmBackend::new().expect("open the ROCm device");
     let cpu = squatchserve_cpu::CpuBackend::new();
