@@ -271,6 +271,9 @@ pub struct MetalBackend {
     /// The wider delta-rule kernel for prompts (`delta_rule_128_wide`); off
     /// with SQUATCHSERVE_METAL_WIDE_DELTA=0.
     pub wide_delta: std::sync::atomic::AtomicBool,
+    /// Prompts' sparse-attention key choice on the GPU (`attention_topk`);
+    /// off with SQUATCHSERVE_METAL_PROMPT_TOPK=0 (the host chooses).
+    pub prompt_topk: std::sync::atomic::AtomicBool,
     /// SQUATCHSERVE_METAL_PROFILE=shapes: profile entries per kernel and grid.
     profile_shapes: bool,
     gemv_rows: usize,
@@ -431,6 +434,7 @@ impl MetalBackend {
                     attn_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_ATTN_SIMPLE").is_some()),
                     gemv_simple: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_GEMV_SIMPLE").is_some()),
                     profile_shapes: std::env::var("SQUATCHSERVE_METAL_PROFILE").is_ok_and(|v| v == "shapes"),
+                    prompt_topk: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_PROMPT_TOPK").map_or(true, |v| v.trim() != "0")),
                     wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
                     // 1 row group per threadgroup: fastest on the Mac Studio (studio-speed-5:
                     // plain 95.0 -> 96.2 tok/s); every row's arithmetic is the same either way
@@ -2055,8 +2059,17 @@ impl Backend for MetalBackend {
         scale: f32,
     ) -> Result<Option<Tensor>> {
         let n = positions.len();
-        // decoding and checking drafts only (prompts keep the host's choice)
-        if n == 0 || (n > INVARIANT_ROWS && n * heads >= 256) || group_size == 0 || budget == 0 {
+        // decoding and checking drafts: split each query's keys (as
+        // `attention` does for few queries); prompts: the groups are chosen on
+        // the GPU too (the same choice as the host's select_groups: highest
+        // score first, ties to the lower group, keys in group order then the
+        // unfinished group), so the scores and key lists never cross to the
+        // host, then the same kernel as `attention` uses for prompts
+        let prompt = n > INVARIANT_ROWS && n * heads >= 256;
+        if n == 0 || group_size == 0 || budget == 0 {
+            return Ok(None);
+        }
+        if prompt && !(head_dim == 256 && heads == 8 * kv_heads && self.prompt_topk.load(Ordering::Relaxed) && !self.attn_simple.load(Ordering::Relaxed)) {
             return Ok(None);
         }
         self.check_bf16(&[q, k_cache, v_cache], "attention")?;
@@ -2098,6 +2111,20 @@ impl Backend for MetalBackend {
             1024,
             &[],
         )?;
+        if prompt {
+            let ints = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?];
+            self.dispatch(
+                &mut r,
+                "attention_gqa8",
+                &[B::T(&out), B::T(q), B::T(k_cache), B::T(v_cache), B::M(&keys), B::H(bytes_of(&off))],
+                &ints,
+                &[scale],
+                (n * kv_heads, 1),
+                256,
+                &[],
+            )?;
+            return Ok(Some(out));
+        }
         let splits = off.windows(2).map(|w| { let len = (w[1] - w[0]) as usize; len.div_ceil(len.div_ceil(32).max(256)) }).max().unwrap_or(1).max(1);
         let part = self.alloc(n * heads * splits * (head_dim + 2) * 4, false)?;
         let iv = [i32_of(heads, "heads")?, i32_of(kv_heads, "heads")?, i32_of(head_dim, "dim")?, splits as i32];

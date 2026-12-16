@@ -859,3 +859,49 @@ fn moe_route_matches_the_earlier_kernel() {
         }
     }
 }
+
+/// Sparse attention for prompts: the key groups chosen on the GPU
+/// (`attention_topk`'s prompt path) give exactly the attention the host's
+/// choice (`select_groups`) gives, scores with many ties included, and
+/// queries both under and over the budget.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn prompt_sparse_attention_matches_the_host_choice() {
+    use squatchserve_core::backend::*;
+    let metal = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let gpu: &dyn Backend = &metal;
+    let mut seed = 99u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| squatchserve_core::numerics::f32_to_bf16_bits(x)).collect() };
+    let (heads, kvh, hd, gs, budget) = (16usize, 2usize, 256usize, 4usize, 64usize);
+    let rows = 760;
+    let rnd = |n: usize, next: &mut dyn FnMut() -> u64| -> Vec<f32> { (0..n).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect() };
+    let kc = gpu.upload(HostData::Bf16(&bf(&rnd(rows * kvh * hd, &mut next))), &[rows, kvh * hd]).unwrap();
+    let vc = gpu.upload(HostData::Bf16(&bf(&rnd(rows * kvh * hd, &mut next))), &[rows, kvh * hd]).unwrap();
+    // queries 200..=499 (some under the budget of 64 groups = 256 tokens) and 460..=759
+    for p0 in [200usize, 460] {
+        let n = 300;
+        let positions: Vec<u32> = (p0..p0 + n).map(|p| p as u32).collect();
+        let ncols = (p0 + n) / gs;
+        let q = gpu.upload(HostData::Bf16(&bf(&rnd(n * heads * hd, &mut next))), &[n, heads * hd]).unwrap();
+        let gate = gpu.upload(HostData::Bf16(&bf(&rnd(n * heads * hd, &mut next))), &[n, heads * hd]).unwrap();
+        // scores from 8 values: ties everywhere
+        let sc: Vec<f32> = (0..n * ncols).map(|_| (next() % 8) as f32 * 0.25).collect();
+        let scores = gpu.upload(HostData::F32(&sc), &[n, ncols]).unwrap();
+        let mut outs = Vec::new();
+        for on in [true, false] {
+            metal.prompt_topk.store(on, std::sync::atomic::Ordering::Relaxed);
+            metal.start_trace();
+            let a = gpu.attention_indexed(&q, &gate, &kc, &vc, &positions, &scores, budget, heads, kvh, hd, gs, 1.0 / 16.0).unwrap();
+            let kernels: Vec<String> = metal.take_trace().into_iter().map(|t| t.0).collect();
+            assert_eq!(kernels.iter().any(|k| k == "index_select"), on, "from {p0}, GPU choice {on}: kernels {kernels:?}");
+            outs.push(gpu.to_host_f32(&a).unwrap());
+        }
+        metal.prompt_topk.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits()), "from {p0}: GPU and host key choices give different attention");
+        assert!(outs[0].iter().any(|v| *v != 0.0));
+    }
+}
