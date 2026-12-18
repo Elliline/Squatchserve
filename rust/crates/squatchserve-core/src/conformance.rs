@@ -82,6 +82,21 @@ impl Ctx<'_> {
         Ok((mk(self.a)?, mk(self.b)?))
     }
 
+    /// A random NVFP4 weight `[m, k]` whose values have about the spread
+    /// `std` (as `bf` weights of that scale): the global scale is set from
+    /// the RMS of a random nibble (2.93) and of the scales below (2.8).
+    /// With `fp4`'s fixed small global the fused ops' outputs sit near zero,
+    /// where a one-step bf16 rounding flip counts as a large relative error.
+    fn fp4_std(&mut self, m: usize, k: usize, std: f32) -> Result<(LinearWeight, LinearWeight)> {
+        let bytes: Vec<u8> = (0..m * k / 2).map(|_| self.rng.next_u64() as u8).collect();
+        let sc: Vec<u8> = (0..m * k / 16).map(|_| 0x30 + (self.rng.next_u64() % 32) as u8).collect();
+        let global = std / (2.93 * 2.8) * (0.8 + 0.4 * self.rng.next_f64() as f32);
+        let mk = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Nvfp4 { w: be.upload(HostData::U8(&bytes), &[m, k / 2])?, scale: be.upload(HostData::U8(&sc), &[m, k / 16])?, global })
+        };
+        Ok((mk(self.a)?, mk(self.b)?))
+    }
+
     fn quant(&mut self, m: usize, k: usize, bits: u32, group: usize) -> Result<(LinearWeight, LinearWeight)> {
         // its own random stream, so adding these cases left every other
         // case's inputs as they were
@@ -536,8 +551,95 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         let (cda, cdb) = c.bf(&[5, 64], 0.3)?;
         c.compare(&format!("block_conv2 5 rows, corrections from column {col}"), c.a.block_conv2(&cxa, &cba, &cda, col, 16), c.b.block_conv2(&cxb, &cbb, &cdb, col, 16), true);
     }
+    // NVFP4 dense layers (SAIT's full NVFP4 layout: attention, DeltaNet, the
+    // shared expert and the hyper-connections in 4 bits), where the backend
+    // runs NVFP4 experts; a backend that refuses dense NVFP4 is reported, not
+    // failed. Last of all, so every case above keeps its inputs.
+    if c.a.supports_nvfp4_experts() {
+        nvfp4_dense(&mut c, candidate.as_ref())?;
+    }
 
     Ok(c.out)
+}
+
+/// Is this a backend's refusal of dense NVFP4 weights (not a wrong result)?
+fn dense_fp4_refused(e: &crate::error::Error) -> bool {
+    e.message.contains("NVFP4") && (e.message.contains("not supported") || e.message.contains("only for MoE experts"))
+}
+
+/// The dense NVFP4 cases of `run`: linear for decode (1-8 rows, the small-batch
+/// kernels) and prompt (more rows) sizes, then the fused ops with NVFP4 dense
+/// weights, strictly against the candidate's own primitives and leniently
+/// against the reference.
+fn nvfp4_dense(c: &mut Ctx, candidate: &dyn Backend) -> Result<()> {
+    let mut refused = None;
+    for (rows, k, m) in [(1usize, 512usize, 384usize), (3, 1024, 200), (8, 256, 256), (40, 512, 200), (130, 256, 96)] {
+        let (xa, xb) = c.bf(&[rows, k], 1.0)?;
+        let (fa, fb) = c.fp4(m, k)?;
+        let name = format!("linear nvfp4 {rows}x{k}->{m}");
+        match c.a.linear(&xa, &fa) {
+            Err(e) if dense_fp4_refused(&e) => {
+                refused = Some(e.message.clone());
+                c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
+            }
+            ra => c.compare(&name, ra, c.b.linear(&xb, &fb), true),
+        }
+        let ops = [Unary::Scale(0.25), Unary::Silu];
+        if refused.is_none() {
+            c.compare(&format!("linear_unary nvfp4 silu {rows}x{k}->{m}"), c.a.linear_unary(&xa, &fa, &ops), c.b.linear_unary(&xb, &fb, &ops), true);
+        }
+    }
+    if let Some(msg) = refused {
+        c.out.push(OpResult { op: "fused ops with NVFP4 dense weights".into(), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(msg) });
+        return Ok(());
+    }
+    let composed = Composed(candidate);
+    let mut strict = Ctx { a: candidate, b: &composed, rng: Rng::new(0x4e56_4634), quants: 0, out: Vec::new(), lenient: false };
+    let fx = FusedSet::build(&mut strict, true)?;
+    for rows in [1usize, 3, 12] {
+        strict.lenient = rows > 8;
+        fx.compare_all(&mut strict, rows, " nvfp4 dense")?;
+    }
+    // A backend's composed MoE (moe_experts) may take only FP8 experts, as on
+    // CUDA: there the strict MoE case has nothing to compare with, and the
+    // check against the reference below covers it (as for the NVFP4 experts
+    // in `run`).
+    for r in strict.out.iter_mut() {
+        if r.op.starts_with("moe ") && r.error.as_deref().is_some_and(|e| e.contains("needs FP8 experts")) {
+            r.ok = true;
+            r.max_rel = 0.0;
+            // (kept as the note; the report prints it as "skipped")
+        }
+    }
+    let lenient = c.lenient;
+    c.lenient = true;
+    let fx = FusedSet::build(c, true)?;
+    let first = c.out.len();
+    for rows in [1usize, 3, 12] {
+        fx.compare_all(c, rows, " nvfp4 dense vs ref")?;
+    }
+    c.lenient = lenient;
+    // The composed attention projection rounds q to bf16 after the norm and
+    // again after the rotation, where the fused op rounds once; where the
+    // rotation cancels two near-equal terms one rounding flip upstream moves a
+    // near-zero q by much more than its size (and the attention that reads it).
+    // A strict attention mismatch is excused only when the projections alone
+    // match exactly (the v cache, written straight from them) and the same
+    // case of the vs-reference pass (its own random inputs) matches the
+    // reference backend; it stays listed, with the reason.
+    let exact: Vec<String> = strict.out.iter().filter(|r| r.ok && r.off == 0 && r.max_rel == 0.0 && r.error.is_none()).map(|r| r.op.clone()).collect();
+    let ref_ok: Vec<String> = c.out[first..].iter().filter(|r| r.ok && r.error.is_none()).map(|r| r.op.clone()).collect();
+    for r in strict.out.iter_mut().filter(|r| !r.ok && r.error.is_none() && (r.op.starts_with("attn_project ") || r.op.starts_with("attention_"))) {
+        let rows = r.op.split(' ').nth(1).unwrap_or("");
+        let vcache = format!("attn_project {rows} rows v cache nvfp4 dense");
+        let same_vs_ref = format!("{} vs ref", r.op);
+        if exact.contains(&vcache) && ref_ok.contains(&same_vs_ref) {
+            r.ok = true;
+            r.error = Some("excused: q rounded twice in the composed op (projections exact; the vs-ref case passes)".into());
+        }
+    }
+    c.out.append(&mut strict.out);
+    Ok(())
 }
 
 /// On a backend that says it doesn't run NVFP4 experts: the comparison is
@@ -760,16 +862,26 @@ const FD_INV: [f32; 32] = {
 
 impl FusedSet {
     fn new(c: &mut Ctx) -> Result<FusedSet> {
+        Self::build(c, false)
+    }
+
+    /// With `fp4`, the weights a full NVFP4 build stores in 4 bits are NVFP4
+    /// (hyper-connection down/up, DeltaNet qkv/z/out, attention q/k/v, the
+    /// experts and the shared expert's gate/up/down), the rest bf16, as in
+    /// SAIT's `nvfp4-modelopt-full` layout. Without it, every weight (and
+    /// every random draw) is as it always was.
+    fn build(c: &mut Ctx, fp4: bool) -> Result<FusedSet> {
         let d = FD_D;
         let lin = |c: &mut Ctx, m: usize, k: usize, sc: f32| -> Result<(LinearWeight, LinearWeight)> {
             let (a, b) = c.bf(&[m, k], sc)?;
             Ok((LinearWeight::Bf16(a), LinearWeight::Bf16(b)))
         };
+        let lin4 = |c: &mut Ctx, m: usize, k: usize, sc: f32| -> Result<(LinearWeight, LinearWeight)> { if fp4 { c.fp4_std(m, k, sc) } else { lin(c, m, k, sc) } };
         // hyper-connections: 4 streams of 256, low rank 256
         let (s, hd_) = (4usize, 256usize);
         let (na, nb) = c.bf(&[s * hd_], 0.3)?;
-        let (da, db) = lin(c, 256, s * hd_, 0.05)?;
-        let (ua, ub) = lin(c, s * hd_, 256, 0.1)?;
+        let (da, db) = lin4(c, 256, s * hd_, 0.05)?;
+        let (ua, ub) = lin4(c, s * hd_, 256, 0.1)?;
         let (ia, ib) = lin(c, s, s * hd_, 0.05)?;
         let hc = [HcW { norm: na, down: da, up: ua, inject: ia }, HcW { norm: nb, down: db, up: ub, inject: ib }];
         // DeltaNet: 2 key heads, 4 value heads of 128, input d
@@ -777,8 +889,9 @@ impl FusedSet {
         let cd = 2 * hk * dk + hv * dk;
         let mut la = Vec::new();
         let mut lb = Vec::new();
-        for (m, k, sc) in [(cd, d, 0.05f32), (hv * dk, d, 0.05), (hv, d, 0.05), (hv, d, 0.05), (d, hv * dk, 0.05)] {
-            let (x, y) = lin(c, m, k, sc)?;
+        for (i, (m, k, sc)) in [(cd, d, 0.05f32), (hv * dk, d, 0.05), (hv, d, 0.05), (hv, d, 0.05), (d, hv * dk, 0.05)].into_iter().enumerate() {
+            // in_b and in_a stay bf16 in the full NVFP4 layout
+            let (x, y) = if i == 2 || i == 3 { lin(c, m, k, sc)? } else { lin4(c, m, k, sc)? };
             la.push(x);
             lb.push(y);
         }
@@ -798,9 +911,10 @@ impl FusedSet {
         let mut ea = Vec::new();
         let mut eb = Vec::new();
         for _ in 0..8 {
-            let (g1, g2) = c.fp8(inter, d, [128, 128])?;
-            let (u1, u2) = c.fp8(inter, d, [128, 128])?;
-            let (d1, d2) = c.fp8(d, inter, [128, 128])?;
+            let ex = |c: &mut Ctx, m: usize, k: usize| if fp4 { c.fp4(m, k) } else { c.fp8(m, k, [128, 128]) };
+            let (g1, g2) = ex(c, inter, d)?;
+            let (u1, u2) = ex(c, inter, d)?;
+            let (d1, d2) = ex(c, d, inter)?;
             ea.push(Expert { gate: g1, up: u1, down: d1 });
             eb.push(Expert { gate: g2, up: u2, down: d2 });
         }
@@ -808,7 +922,8 @@ impl FusedSet {
         let mut sa = Vec::new();
         let mut sb = Vec::new();
         for (m, k) in [(inter, d), (inter, d), (d, inter), (1, d)] {
-            let (x, y) = lin(c, m, k, 0.05)?;
+            // the shared expert's gate (one row) stays bf16
+            let (x, y) = if m == 1 { lin(c, m, k, 0.05)? } else { lin4(c, m, k, 0.05)? };
             sa.push(x);
             sb.push(y);
         }
@@ -818,8 +933,9 @@ impl FusedSet {
         let (h, hkv, ahd, hi, di) = (4usize, 2usize, 256usize, 4usize, 128usize);
         let mut aa = Vec::new();
         let mut ab = Vec::new();
-        for m in [2 * h * ahd, hkv * ahd, hkv * ahd, (hi + 1) * di] {
-            let (x, y) = lin(c, m, d, 0.05)?;
+        for (i, m) in [2 * h * ahd, hkv * ahd, hkv * ahd, (hi + 1) * di].into_iter().enumerate() {
+            // the indexer's projection stays bf16
+            let (x, y) = if i == 3 { lin(c, m, d, 0.05)? } else { lin4(c, m, d, 0.05)? };
             aa.push(x);
             ab.push(y);
         }
@@ -1136,6 +1252,44 @@ pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResul
     // a linear with an elementwise chain (hyper-connection reads)
     let chain = [Unary::Scale(0.25), Unary::Sigmoid, Unary::Scale(2.0)];
     exact("linear_unary".into(), b.linear_unary(&x, lw, &chain), one_by_one(&x, &mut |r| b.linear_unary(r, lw, &chain)), &mut out);
+    // NVFP4 dense weights (the full NVFP4 layout), last so every case above
+    // keeps its inputs; a backend that refuses dense NVFP4 is skipped
+    if b.supports_nvfp4_experts() {
+        let f4 = FusedSet::build(&mut c, true)?;
+        let (x, _) = c.bf(&[rows, d], 1.0)?;
+        let lw = &f4.moe[0].sh[0];
+        match b.linear(&x, lw) {
+            Err(e) if dense_fp4_refused(&e) => out.push(OpResult { op: "nvfp4 dense".into(), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) }),
+            r => {
+                exact("linear nvfp4".into(), r, one_by_one(&x, &mut |r| b.linear(r, lw)), &mut out);
+                let (hs, _) = c.bf(&[rows, 1024], 1.0)?;
+                let p = f4.hc_params(0, true);
+                exact("hc_read x nvfp4 dense".into(), b.hc_read(&hs, &p).map(|r| r.0), one_by_one(&hs, &mut |r| b.hc_read(r, &p).map(|t| t.0)), &mut out);
+                let mp = f4.moe_params(0);
+                exact("moe nvfp4 dense".into(), b.moe(&x, &mp), one_by_one(&x, &mut |r| b.moe(r, &mp)), &mut out);
+                let dp = f4.dn_params(0);
+                let (s1, r1) = st()?;
+                let (s2, r2) = st()?;
+                exact("deltanet nvfp4 dense".into(), b.deltanet(&x, &dp, &s1, &r1), one_by_one(&x, &mut |r| b.deltanet(r, &dp, &s2, &r2)), &mut out);
+                let ap = f4.at_params(0);
+                let (k1, v1, i1) = caches()?;
+                let (k2, v2, i2) = caches()?;
+                let all = b.attn_project(&x, &ap, &pos, 10, &k1, &v1, &i1)?;
+                let mut q1 = Vec::new();
+                for i in 0..rows {
+                    let r = b.zeros(DType::BF16, &[1, d])?;
+                    b.copy_rows(&r, 0, &x, i, 1)?;
+                    q1.push(b.attn_project(&r, &ap, &pos[i..i + 1], 10 + i, &k2, &v2, &i2)?.0);
+                }
+                let t = b.zeros(DType::BF16, &[rows, all.0.cols()])?;
+                for (i, q) in q1.iter().enumerate() {
+                    b.copy_rows(&t, i, q, 0, 1)?;
+                }
+                exact("attn_project q nvfp4 dense".into(), Ok(all.0.clone()), Ok(t), &mut out);
+                exact("attn_project v cache nvfp4 dense".into(), Ok(v1), Ok(v2), &mut out);
+            }
+        }
+    }
     Ok(out)
 }
 

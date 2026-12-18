@@ -287,7 +287,12 @@ struct GvSeg {
     ldy: i32,
     epi: i32,
     c: f32,
+    /// NVFP4 scales (0 for bf16 weights) and global scale
+    s: u64,
+    g: f32,
+    pad: i32,
 }
+const _: () = assert!(std::mem::size_of::<GvSeg>() == 48);
 const GV_SEGS: usize = 6;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -301,7 +306,7 @@ struct GvArgs {
     n: i32,
     ksplit: i32,
 }
-const _: () = assert!(std::mem::size_of::<GvArgs>() == 248);
+const _: () = assert!(std::mem::size_of::<GvArgs>() == 344);
 
 /// gemv epilogues (kernels/fused.cu `gv_epilogue`).
 const EPI_NONE: i32 = 0;
@@ -309,15 +314,50 @@ const EPI_HC_DOWN: i32 = 1;
 const EPI_HC_INJECT: i32 = 2;
 const EPI_SIGMOID: i32 = 3;
 
-/// One output block of a small-batch gemv: weight `[rows, K]` bf16 pointer,
-/// output pointer and its row stride, epilogue.
+/// One output block of a small-batch gemv: weight `[rows, K]` (bf16, or
+/// NVFP4 packed `[rows, K/2]` with E4M3 scales `s` and global `g`), output
+/// pointer and its row stride, epilogue.
 struct Seg {
     w: u64,
+    s: u64,
+    g: f32,
     rows: usize,
     y: u64,
     ldy: usize,
     epi: i32,
     c: f32,
+}
+
+/// A weight the small-batch gemv (and the fused ops built on it) reads
+/// directly: bf16, or NVFP4 straight from its 4-bit data.
+#[derive(Clone, Copy)]
+enum GvW<'a> {
+    Bf16(&'a Tensor),
+    Fp4 { w: &'a Tensor, s: &'a Tensor, g: f32 },
+}
+
+impl GvW<'_> {
+    /// output rows and input columns
+    fn rows(&self) -> usize {
+        match self {
+            GvW::Bf16(t) => t.shape[0],
+            GvW::Fp4 { w, .. } => w.shape[0],
+        }
+    }
+    fn cols(&self) -> usize {
+        match self {
+            GvW::Bf16(t) => t.shape[1],
+            GvW::Fp4 { w, .. } => 2 * w.shape[1],
+        }
+    }
+}
+
+fn gv_weight(w: &LinearWeight) -> Option<GvW<'_>> {
+    match w {
+        LinearWeight::Bf16(t) => Some(GvW::Bf16(t)),
+        LinearWeight::Nvfp4 { w, scale, global } => Some(GvW::Fp4 { w, s: scale, g: *global }),
+        _ => None,
+    }
 }
 
 fn bf16_ptr(w: &LinearWeight) -> Option<&Tensor> {
@@ -335,13 +375,13 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 52] = [
+const FUNCS: [&str; 54] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
     "attn_split", "attn_merge", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
-    "concat_part", "block_conv2",
+    "concat_part", "block_conv2", "hc_up_mix_fp4", "gemm_fp4",
 ];
 
 /// The kernel code a backend loaded, as the driver reports it.
@@ -683,7 +723,18 @@ impl CudaBackend {
                 self.dequant(w, scale, *block, tmp.ptr)?;
                 self.gemm(x, n, k, tmp.ptr, m, y)
             }
-            LinearWeight::Nvfp4 { .. } => Err(Error::backend("the CUDA backend runs NVFP4 only for MoE experts (dense NVFP4 layers aren't supported)")),
+            LinearWeight::Nvfp4 { w, scale, global } => {
+                // straight from the 4-bit data (kernels/fused.cu gemm_fp4); k is a multiple of 32
+                if k % 32 != 0 {
+                    return Err(Error::backend("NVFP4 linear: the input size must be a multiple of 32"));
+                }
+                self.launch(
+                    "gemm_fp4",
+                    (m.div_ceil(64) as u32, n.div_ceil(32) as u32),
+                    128,
+                    &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::F(*global), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)],
+                )
+            }
             LinearWeight::Quant { .. } => Err(Error::backend("integer weights (--weights q8 / q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
             LinearWeight::Gguf { .. } => Err(Error::backend("GGUF weights are supported by the Vulkan, ROCm and CPU backends, not CUDA")),
             LinearWeight::Affine { .. } => Err(Error::backend("the CUDA backend doesn't read MLX-quantized weights (use the FP8 checkpoint)")),
@@ -700,7 +751,7 @@ impl CudaBackend {
         let mut a = GvArgs { x, ldx: ldx as i32, k: k as i32, n: n as i32, nseg: segs.len() as i32, ..Default::default() };
         let mut total = 0usize;
         for (i, sg) in segs.iter().enumerate() {
-            a.seg[i] = GvSeg { w: sg.w, y: sg.y, rows: sg.rows as i32, ldy: sg.ldy as i32, epi: sg.epi, c: sg.c };
+            a.seg[i] = GvSeg { w: sg.w, y: sg.y, rows: sg.rows as i32, ldy: sg.ldy as i32, epi: sg.epi, c: sg.c, s: sg.s, g: sg.g, pad: 0 };
             a.row_start[i] = total as i32;
             total += sg.rows;
         }
@@ -725,6 +776,14 @@ impl CudaBackend {
         // SAFETY: GvArgs is repr(C) plain data (pointers and numbers).
         let bytes = unsafe { std::slice::from_raw_parts(&a as *const GvArgs as *const u8, std::mem::size_of::<GvArgs>()) }.to_vec();
         self.launch(name, (blocks as u32, 1), 256, &[Arg::B(bytes)])
+    }
+
+    /// A gemv segment for a weight of either form gv_weight accepts.
+    fn wseg(&self, w: GvW, rows: usize, y: u64, ldy: usize, epi: i32, c: f32) -> Result<Seg> {
+        Ok(match w {
+            GvW::Bf16(t) => Seg { w: self.ptr(t)?, s: 0, g: 0.0, rows, y, ldy, epi, c },
+            GvW::Fp4 { w, s, g } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g, rows, y, ldy, epi, c },
+        })
     }
 
     /// conv_step kernel: causal depthwise conv over `n` rows of x (row stride
@@ -887,7 +946,7 @@ impl CudaBackend {
         let (n, d) = shape2(x);
         let cdim = 2 * p.hk * p.dk + p.hv * p.dv;
         let vd = p.hv * p.dv;
-        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(bf16_ptr);
+        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(gv_weight);
         let shapes_ok = p.dk == 128
             && p.dv == 128
             && p.hv % p.hk == 0
@@ -912,10 +971,10 @@ impl CudaBackend {
         let a = self.act(&[n, p.hv])?;
         if n <= SMALL_N && d % 256 == 0 && ws.iter().all(Option::is_some) {
             let segs = [
-                Seg { w: self.ptr(ws[0].unwrap())?, rows: cdim, y: self.ptr(&qkv)?, ldy: cdim, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[1].unwrap())?, rows: vd, y: self.ptr(&z)?, ldy: vd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[2].unwrap())?, rows: p.hv, y: self.ptr(&b)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[3].unwrap())?, rows: p.hv, y: self.ptr(&a)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+                self.wseg(ws[0].unwrap(), cdim, self.ptr(&qkv)?, cdim, EPI_NONE, 0.0)?,
+                self.wseg(ws[1].unwrap(), vd, self.ptr(&z)?, vd, EPI_NONE, 0.0)?,
+                self.wseg(ws[2].unwrap(), p.hv, self.ptr(&b)?, p.hv, EPI_NONE, 0.0)?,
+                self.wseg(ws[3].unwrap(), p.hv, self.ptr(&a)?, p.hv, EPI_NONE, 0.0)?,
             ];
             self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         } else {
@@ -951,9 +1010,9 @@ impl CudaBackend {
             ],
         )?;
         let out = self.act(&[n, p.out.out_features()])?;
-        match bf16_ptr(p.out) {
+        match gv_weight(p.out) {
             Some(t) if n <= SMALL_N && vd % 256 == 0 => {
-                self.gemv(self.ptr(&o)?, vd, n, vd, &[Seg { w: self.ptr(t)?, rows: t.shape[0], y: self.ptr(&out)?, ldy: t.shape[0], epi: EPI_NONE, c: 0.0 }])?
+                self.gemv(self.ptr(&o)?, vd, n, vd, &[self.wseg(t, t.rows(), self.ptr(&out)?, t.rows(), EPI_NONE, 0.0)?])?
             }
             _ => self.linear_into(self.ptr(&o)?, n, p.out, self.ptr(&out)?)?,
         }
@@ -996,10 +1055,10 @@ impl CudaBackend {
     }
 
     /// Small-batch hyper-connection read (see fused::hc_read).
-    fn hc_read_small(&self, hs: &Tensor, p: &squatchserve_core::fused::HcParams, down: &Tensor, up: &Tensor, inject: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>)> {
+    fn hc_read_small(&self, hs: &Tensor, p: &squatchserve_core::fused::HcParams, down: GvW, up: GvW, inject: Option<GvW>) -> Result<(Tensor, Option<Tensor>)> {
         let (n, c) = shape2(hs);
         let (s, d) = (p.streams, p.dim);
-        let r = down.shape[0];
+        let r = down.rows();
         let normed = self.act(&[n, c])?;
         self.launch(
             "rms_norm",
@@ -1012,18 +1071,19 @@ impl CudaBackend {
             Some(_) => Some(self.act(&[n, s])?),
             None => None,
         };
-        let mut segs = vec![Seg { w: self.ptr(down)?, rows: r, y: self.ptr(&m)?, ldy: r, epi: EPI_HC_DOWN, c: 1.0 / s as f32 }];
+        let mut segs = vec![self.wseg(down, r, self.ptr(&m)?, r, EPI_HC_DOWN, 1.0 / s as f32)?];
         if let (Some(inj), Some(iw)) = (inject, iw.as_ref()) {
-            segs.push(Seg { w: self.ptr(inj)?, rows: s, y: self.ptr(iw)?, ldy: s, epi: EPI_HC_INJECT, c: 1.0 / s as f32 });
+            segs.push(self.wseg(inj, s, self.ptr(iw)?, s, EPI_HC_INJECT, 1.0 / s as f32)?);
         }
         self.gemv(self.ptr(&normed)?, c, n, c, &segs)?;
         let x = self.act(&[n, d])?;
-        self.launch(
-            "hc_up_mix",
-            ((n * d * 32).div_ceil(256) as u32, 1),
-            256,
-            &[Arg::P(self.ptr(&x)?), Arg::P(self.ptr(&m)?), Arg::P(self.ptr(up)?), Arg::P(self.ptr(&normed)?), Arg::I(n as i32), Arg::I(d as i32), Arg::I(s as i32), Arg::I(r as i32)],
-        )?;
+        let grid = ((n * d * 32).div_ceil(256) as u32, 1);
+        let (out, mp, xn) = (Arg::P(self.ptr(&x)?), Arg::P(self.ptr(&m)?), Arg::P(self.ptr(&normed)?));
+        let dims = [Arg::I(n as i32), Arg::I(d as i32), Arg::I(s as i32), Arg::I(r as i32)];
+        match up {
+            GvW::Bf16(t) => self.launch("hc_up_mix", grid, 256, &[[out, mp, Arg::P(self.ptr(t)?), xn].as_slice(), &dims].concat())?,
+            GvW::Fp4 { w, s: sc, g } => self.launch("hc_up_mix_fp4", grid, 256, &[[out, mp, Arg::P(self.ptr(w)?), Arg::P(self.ptr(sc)?), Arg::F(g), xn].as_slice(), &dims].concat())?,
+        }
         Ok((x, iw))
     }
 }
@@ -1201,9 +1261,9 @@ impl Backend for CudaBackend {
             return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
         }
         let out = self.act(&[n, w.out_features()])?;
-        match bf16_ptr(w) {
+        match gv_weight(w) {
             Some(t) if n <= SMALL_N && k % 256 == 0 => {
-                self.gemv(self.ptr(x)?, k, n, k, &[Seg { w: self.ptr(t)?, rows: w.out_features(), y: self.ptr(&out)?, ldy: w.out_features(), epi: EPI_NONE, c: 0.0 }])?
+                self.gemv(self.ptr(x)?, k, n, k, &[self.wseg(t, w.out_features(), self.ptr(&out)?, w.out_features(), EPI_NONE, 0.0)?])?
             }
             _ => self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?)?,
         }
@@ -1625,14 +1685,14 @@ impl Backend for CudaBackend {
 
     fn hc_read(&self, hs: &Tensor, p: &fused::HcParams) -> Result<(Tensor, Option<Tensor>)> {
         let n = hs.rows();
-        let (down, up) = (bf16_ptr(p.down), bf16_ptr(p.up));
-        let inject = p.inject.map(bf16_ptr);
+        let (down, up) = (gv_weight(p.down), gv_weight(p.up));
+        let inject = p.inject.map(gv_weight);
         let c = p.streams * p.dim;
         let fits = n <= SMALL_N
             && hs.cols() == c
             && c % 256 == 0
-            && down.is_some_and(|t| t.shape[1] == c)
-            && up.is_some_and(|t| t.shape[1] % 256 == 0 && t.shape[0] == c)
+            && down.is_some_and(|t| t.cols() == c)
+            && up.is_some_and(|t| t.cols() % 256 == 0 && t.rows() == c)
             && inject.is_none_or(|i| i.is_some());
         if !fits {
             return fused::hc_read(self, hs, p);
@@ -1653,13 +1713,13 @@ impl Backend for CudaBackend {
         let (n, d) = shape2(x);
         let cdim = 2 * p.hk * p.dk + p.hv * p.dv;
         let vd = p.hv * p.dv;
-        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(bf16_ptr);
+        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(gv_weight);
         let ok = states.len() == n
             && n <= SMALL_N
             && d % 256 == 0
             && vd % 256 == 0
             && ws.iter().all(Option::is_some)
-            && bf16_ptr(p.out).is_some()
+            && gv_weight(p.out).is_some()
             && p.dk == 128
             && p.dv == 128
             && p.hv % p.hk == 0
@@ -1675,10 +1735,10 @@ impl Backend for CudaBackend {
         let b = self.act(&[n, p.hv])?;
         let a = self.act(&[n, p.hv])?;
         let segs = [
-            Seg { w: self.ptr(ws[0].unwrap())?, rows: cdim, y: self.ptr(&qkv)?, ldy: cdim, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[1].unwrap())?, rows: vd, y: self.ptr(&z)?, ldy: vd, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[2].unwrap())?, rows: p.hv, y: self.ptr(&b)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[3].unwrap())?, rows: p.hv, y: self.ptr(&a)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+            self.wseg(ws[0].unwrap(), cdim, self.ptr(&qkv)?, cdim, EPI_NONE, 0.0)?,
+            self.wseg(ws[1].unwrap(), vd, self.ptr(&z)?, vd, EPI_NONE, 0.0)?,
+            self.wseg(ws[2].unwrap(), p.hv, self.ptr(&b)?, p.hv, EPI_NONE, 0.0)?,
+            self.wseg(ws[3].unwrap(), p.hv, self.ptr(&a)?, p.hv, EPI_NONE, 0.0)?,
         ];
         self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         let qc = self.act(&[n, cdim])?;
@@ -1711,9 +1771,9 @@ impl Backend for CudaBackend {
                 ],
             )?;
         }
-        let t = bf16_ptr(p.out).unwrap();
-        let out = self.act(&[n, t.shape[0]])?;
-        self.gemv(self.ptr(&o)?, vd, n, vd, &[Seg { w: self.ptr(t)?, rows: t.shape[0], y: self.ptr(&out)?, ldy: t.shape[0], epi: EPI_NONE, c: 0.0 }])?;
+        let t = gv_weight(p.out).unwrap();
+        let out = self.act(&[n, t.rows()])?;
+        self.gemv(self.ptr(&o)?, vd, n, vd, &[self.wseg(t, t.rows(), self.ptr(&out)?, t.rows(), EPI_NONE, 0.0)?])?;
         Ok(out)
     }
 
@@ -1763,12 +1823,20 @@ impl Backend for CudaBackend {
         let pe = Packed::of(p.experts);
         let ne = p.router.out_features();
         let k = p.top_k;
-        let shared = [p.router, p.sh_gate, p.sh_up, p.sh_gate_w, p.sh_down].map(bf16_ptr);
+        let shared = [p.router, p.sh_gate, p.sh_up, p.sh_gate_w, p.sh_down].map(gv_weight);
+        // the shared down projection is read by the routed down kernel: bf16 always,
+        // NVFP4 only by moe_down_fp4
+        let sh_down_ok = match shared[4] {
+            Some(GvW::Bf16(_)) => true,
+            Some(GvW::Fp4 { .. }) => matches!(pe, Some(Packed::Fp4(_))) && p.sh_down.in_features() % 256 == 0,
+            None => false,
+        };
         let small_ok = n <= SMALL_N
             && d % 512 == 0
             && ne <= 1024
             && (1..=32).contains(&k)
             && shared.iter().all(Option::is_some)
+            && sh_down_ok
             && pe.is_some_and(|pe| pe.hidden() == d && pe.small_ok() && pe.inter() == p.sh_gate.out_features())
             && p.experts.experts.len() == ne;
         if !small_ok {
@@ -1795,10 +1863,10 @@ impl Backend for CudaBackend {
         let ush = self.act(&[n, si])?;
         let sg = self.act(&[n, 1])?;
         let segs = [
-            Seg { w: self.ptr(shared[0].unwrap())?, rows: ne, y: self.ptr(&logits)?, ldy: ne, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(shared[1].unwrap())?, rows: si, y: self.ptr(&gsh)?, ldy: si, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(shared[2].unwrap())?, rows: si, y: self.ptr(&ush)?, ldy: si, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(shared[3].unwrap())?, rows: 1, y: self.ptr(&sg)?, ldy: 1, epi: EPI_SIGMOID, c: 0.0 },
+            self.wseg(shared[0].unwrap(), ne, self.ptr(&logits)?, ne, EPI_NONE, 0.0)?,
+            self.wseg(shared[1].unwrap(), si, self.ptr(&gsh)?, si, EPI_NONE, 0.0)?,
+            self.wseg(shared[2].unwrap(), si, self.ptr(&ush)?, si, EPI_NONE, 0.0)?,
+            self.wseg(shared[3].unwrap(), 1, self.ptr(&sg)?, 1, EPI_SIGMOID, 0.0)?,
         ];
         self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         let eb = self.alloc_raw(n * k * 4, true)?;
@@ -1829,11 +1897,17 @@ impl Backend for CudaBackend {
             Packed::Fp8(q) => ("moe_down_fp8", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)]),
             Packed::Fp4(q) => ("moe_down_fp4", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::P(q.down_g.ptr), Arg::I(d as i32), Arg::I(inter as i32)]),
         };
+        let (sh_w, sh_tail) = match shared[4].unwrap() {
+            GvW::Bf16(t) => (self.ptr(t)?, vec![]),
+            GvW::Fp4 { w, s, g } => (self.ptr(w)?, vec![Arg::P(self.ptr(s)?), Arg::F(g)]),
+        };
+        // moe_down_fp4 always takes the two NVFP4 shared-expert arguments (null: bf16)
+        let sh_tail = if matches!(pe, Packed::Fp4(_)) && sh_tail.is_empty() { vec![Arg::P(0), Arg::F(0.0)] } else { sh_tail };
         let dn_args: Vec<Arg> = [Arg::P(self.ptr(&y)?), Arg::P(a.ptr), Arg::P(eb.ptr), Arg::P(wb.ptr), Arg::I(k as i32)]
             .into_iter()
             .chain(dn_w)
             .chain([
-                Arg::P(self.ptr(shared[4].unwrap())?),
+                Arg::P(sh_w),
                 Arg::P(self.ptr(&gsh)?),
                 Arg::P(self.ptr(&ush)?),
                 Arg::I(si as i32),
@@ -1841,6 +1915,7 @@ impl Backend for CudaBackend {
                 Arg::I(1),
                 Arg::I(n as i32),
             ])
+            .chain(sh_tail)
             .collect();
         self.launch(dn_name, ((n * d * 32).div_ceil(256) as u32, 1), 256, &dn_args)?;
         Ok(y)
@@ -1852,7 +1927,7 @@ impl Backend for CudaBackend {
     fn attn_project_rows(&self, x: &Tensor, p: &fused::AttnParams, positions: &[u32], caches: &[(&Tensor, &Tensor, &Tensor)]) -> Result<(Tensor, Tensor, Tensor)> {
         let (n, d) = shape2(x);
         let (h, hkv, hd, hi, di) = (p.heads, p.kv_heads, p.head_dim, p.idx_heads, p.idx_dim);
-        let ws = [p.q, p.k, p.v, p.idx_qk].map(bf16_ptr);
+        let ws = [p.q, p.k, p.v, p.idx_qk].map(gv_weight);
         let ok = positions.len() == n
             && caches.len() == n
             && n <= SMALL_N
@@ -1879,10 +1954,10 @@ impl Backend for CudaBackend {
         let vraw = self.act(&[n, kw])?;
         let qk = self.act(&[n, iw])?;
         let segs = [
-            Seg { w: self.ptr(ws[0].unwrap())?, rows: qw, y: self.ptr(&qg)?, ldy: qw, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[1].unwrap())?, rows: kw, y: self.ptr(&kraw)?, ldy: kw, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[2].unwrap())?, rows: kw, y: self.ptr(&vraw)?, ldy: kw, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[3].unwrap())?, rows: iw, y: self.ptr(&qk)?, ldy: iw, epi: EPI_NONE, c: 0.0 },
+            self.wseg(ws[0].unwrap(), qw, self.ptr(&qg)?, qw, EPI_NONE, 0.0)?,
+            self.wseg(ws[1].unwrap(), kw, self.ptr(&kraw)?, kw, EPI_NONE, 0.0)?,
+            self.wseg(ws[2].unwrap(), kw, self.ptr(&vraw)?, kw, EPI_NONE, 0.0)?,
+            self.wseg(ws[3].unwrap(), iw, self.ptr(&qk)?, iw, EPI_NONE, 0.0)?,
         ];
         self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         let q = self.act(&[n, h * hd])?;
@@ -1953,13 +2028,13 @@ impl Backend for CudaBackend {
         let kraw = self.act(&[n, hkv * hd])?;
         let qk = self.act(&[n, (hi + 1) * di])?;
         let vdst = self.ptr(vc)? + (p0 * hkv * hd * 2) as u64;
-        let ws = [p.q, p.k, p.v, p.idx_qk].map(bf16_ptr);
+        let ws = [p.q, p.k, p.v, p.idx_qk].map(gv_weight);
         if n <= SMALL_N && d % 256 == 0 && ws.iter().all(Option::is_some) {
             let segs = [
-                Seg { w: self.ptr(ws[0].unwrap())?, rows: 2 * h * hd, y: self.ptr(&qg)?, ldy: 2 * h * hd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[1].unwrap())?, rows: hkv * hd, y: self.ptr(&kraw)?, ldy: hkv * hd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[2].unwrap())?, rows: hkv * hd, y: vdst, ldy: hkv * hd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[3].unwrap())?, rows: (hi + 1) * di, y: self.ptr(&qk)?, ldy: (hi + 1) * di, epi: EPI_NONE, c: 0.0 },
+                self.wseg(ws[0].unwrap(), 2 * h * hd, self.ptr(&qg)?, 2 * h * hd, EPI_NONE, 0.0)?,
+                self.wseg(ws[1].unwrap(), hkv * hd, self.ptr(&kraw)?, hkv * hd, EPI_NONE, 0.0)?,
+                self.wseg(ws[2].unwrap(), hkv * hd, vdst, hkv * hd, EPI_NONE, 0.0)?,
+                self.wseg(ws[3].unwrap(), (hi + 1) * di, self.ptr(&qk)?, (hi + 1) * di, EPI_NONE, 0.0)?,
             ];
             self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         } else {
