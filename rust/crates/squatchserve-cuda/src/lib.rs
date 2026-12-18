@@ -321,6 +321,8 @@ struct Seg {
     w: u64,
     s: u64,
     g: f32,
+    /// the weight's input columns (gemv checks them against its K)
+    cols: usize,
     rows: usize,
     y: u64,
     ldy: usize,
@@ -748,6 +750,9 @@ impl CudaBackend {
         if n == 0 || n > SMALL_N || k % 256 != 0 || segs.is_empty() || segs.len() > GV_SEGS {
             return Err(Error::backend("gemv: unsupported shape"));
         }
+        if segs.iter().any(|sg| sg.cols != k) {
+            return Err(Error::backend("gemv: a weight's input size differs from K"));
+        }
         let mut a = GvArgs { x, ldx: ldx as i32, k: k as i32, n: n as i32, nseg: segs.len() as i32, ..Default::default() };
         let mut total = 0usize;
         for (i, sg) in segs.iter().enumerate() {
@@ -780,9 +785,19 @@ impl CudaBackend {
 
     /// A gemv segment for a weight of either form gv_weight accepts.
     fn wseg(&self, w: GvW, rows: usize, y: u64, ldy: usize, epi: i32, c: f32) -> Result<Seg> {
+        // the kernel reads `rows` rows of the weight (and of its scales)
+        if rows != w.rows() {
+            return Err(Error::backend(format!("gemv: {rows} rows asked of a weight with {}", w.rows())));
+        }
+        if let GvW::Fp4 { s, .. } = w {
+            if s.shape != [w.rows(), w.cols() / 16] {
+                return Err(Error::backend("gemv: NVFP4 scales don't match the weight"));
+            }
+        }
+        let cols = w.cols();
         Ok(match w {
-            GvW::Bf16(t) => Seg { w: self.ptr(t)?, s: 0, g: 0.0, rows, y, ldy, epi, c },
-            GvW::Fp4 { w, s, g } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g, rows, y, ldy, epi, c },
+            GvW::Bf16(t) => Seg { w: self.ptr(t)?, s: 0, g: 0.0, cols, rows, y, ldy, epi, c },
+            GvW::Fp4 { w, s, g } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g, cols, rows, y, ldy, epi, c },
         })
     }
 
@@ -1692,7 +1707,7 @@ impl Backend for CudaBackend {
             && hs.cols() == c
             && c % 256 == 0
             && down.is_some_and(|t| t.cols() == c)
-            && up.is_some_and(|t| t.cols() % 256 == 0 && t.rows() == c)
+            && up.is_some_and(|t| t.cols() % 256 == 0 && t.rows() == c && down.is_some_and(|d| d.rows() == t.cols()))
             && inject.is_none_or(|i| i.is_some());
         if !fits {
             return fused::hc_read(self, hs, p);
@@ -1837,6 +1852,8 @@ impl Backend for CudaBackend {
             && (1..=32).contains(&k)
             && shared.iter().all(Option::is_some)
             && sh_down_ok
+            && p.sh_down.in_features() == p.sh_gate.out_features()
+            && p.sh_down.out_features() == d
             && pe.is_some_and(|pe| pe.hidden() == d && pe.small_ok() && pe.inter() == p.sh_gate.out_features())
             && p.experts.experts.len() == ne;
         if !small_ok {

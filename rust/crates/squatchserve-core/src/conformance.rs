@@ -73,7 +73,7 @@ impl Ctx<'_> {
     /// A random NVFP4 weight `[m, k]` for both backends.
     fn fp4(&mut self, m: usize, k: usize) -> Result<(LinearWeight, LinearWeight)> {
         let bytes: Vec<u8> = (0..m * k / 2).map(|_| self.rng.next_u64() as u8).collect();
-        // positive E4M3 scales between 0.5 and 4.5 (codes 0x30..0x4F)
+        // positive E4M3 scales between 0.5 and 7.5 (codes 0x30..0x4F)
         let sc: Vec<u8> = (0..m * k / 16).map(|_| 0x30 + (self.rng.next_u64() % 32) as u8).collect();
         let global = (self.rng.next_f64() * 0.002 + 0.001) as f32;
         let mk = |be: &dyn Backend| -> Result<LinearWeight> {
@@ -84,13 +84,13 @@ impl Ctx<'_> {
 
     /// A random NVFP4 weight `[m, k]` whose values have about the spread
     /// `std` (as `bf` weights of that scale): the global scale is set from
-    /// the RMS of a random nibble (2.93) and of the scales below (2.8).
+    /// the RMS of a random nibble (2.93) and of the scale codes below (3.38).
     /// With `fp4`'s fixed small global the fused ops' outputs sit near zero,
     /// where a one-step bf16 rounding flip counts as a large relative error.
     fn fp4_std(&mut self, m: usize, k: usize, std: f32) -> Result<(LinearWeight, LinearWeight)> {
         let bytes: Vec<u8> = (0..m * k / 2).map(|_| self.rng.next_u64() as u8).collect();
         let sc: Vec<u8> = (0..m * k / 16).map(|_| 0x30 + (self.rng.next_u64() % 32) as u8).collect();
-        let global = std / (2.93 * 2.8) * (0.8 + 0.4 * self.rng.next_f64() as f32);
+        let global = std / (2.93 * 3.38) * (0.8 + 0.4 * self.rng.next_f64() as f32);
         let mk = |be: &dyn Backend| -> Result<LinearWeight> {
             Ok(LinearWeight::Nvfp4 { w: be.upload(HostData::U8(&bytes), &[m, k / 2])?, scale: be.upload(HostData::U8(&sc), &[m, k / 16])?, global })
         };
@@ -603,9 +603,12 @@ fn nvfp4_dense(c: &mut Ctx, candidate: &dyn Backend) -> Result<()> {
     // A backend's composed MoE (moe_experts) may take only FP8 experts, as on
     // CUDA: there the strict MoE case has nothing to compare with, and the
     // check against the reference below covers it (as for the NVFP4 experts
-    // in `run`).
+    // in `run`). Skipped only if the candidate's own fused MoE runs on this
+    // set (so the error came from the composed side).
+    let (mx, _) = strict.bf(&[3, FD_D], 1.0)?;
+    let cand_moe_runs = candidate.moe(&mx, &fx.moe_params(0)).is_ok();
     for r in strict.out.iter_mut() {
-        if r.op.starts_with("moe ") && r.error.as_deref().is_some_and(|e| e.contains("needs FP8 experts")) {
+        if cand_moe_runs && r.op.starts_with("moe ") && r.error.as_deref().is_some_and(|e| e.contains("needs FP8 experts")) {
             r.ok = true;
             r.max_rel = 0.0;
             // (kept as the note; the report prints it as "skipped")
@@ -620,20 +623,27 @@ fn nvfp4_dense(c: &mut Ctx, candidate: &dyn Backend) -> Result<()> {
     }
     c.lenient = lenient;
     // The composed attention projection rounds q to bf16 after the norm and
-    // again after the rotation, where the fused op rounds once; where the
-    // rotation cancels two near-equal terms one rounding flip upstream moves a
-    // near-zero q by much more than its size (and the attention that reads it).
-    // A strict attention mismatch is excused only when the projections alone
-    // match exactly (the v cache, written straight from them) and the same
-    // case of the vs-reference pass (its own random inputs) matches the
-    // reference backend; it stays listed, with the reason.
+    // again after the rotation, where the fused op rounds once (and its
+    // per-weight gemv may split rows over warps differently, so even its
+    // projections are only rounding-close); where the rotation cancels two
+    // near-equal terms one rounding flip upstream moves a near-zero q by much
+    // more than its size, and the attention that reads q with it. Only q and
+    // the attention outputs are excused, only when at most 1% of their values
+    // differ, the raw projections match exactly (the gate half of q and the v
+    // cache, written straight from them), and the same case of the
+    // vs-reference pass (its own random inputs) passes; it stays listed, with
+    // the reason.
     let exact: Vec<String> = strict.out.iter().filter(|r| r.ok && r.off == 0 && r.max_rel == 0.0 && r.error.is_none()).map(|r| r.op.clone()).collect();
     let ref_ok: Vec<String> = c.out[first..].iter().filter(|r| r.ok && r.error.is_none()).map(|r| r.op.clone()).collect();
-    for r in strict.out.iter_mut().filter(|r| !r.ok && r.error.is_none() && (r.op.starts_with("attn_project ") || r.op.starts_with("attention_"))) {
+    let excusable = |op: &str| {
+        let w: Vec<&str> = op.split(' ').collect();
+        w.len() >= 4 && w[2] == "rows" && ((w[0] == "attn_project" && w[3] == "q") || w[0] == "attention_gated" || w[0] == "attention_indexed")
+    };
+    for r in strict.out.iter_mut().filter(|r| !r.ok && r.error.is_none() && excusable(&r.op) && r.off * 100 <= r.elements) {
         let rows = r.op.split(' ').nth(1).unwrap_or("");
-        let vcache = format!("attn_project {rows} rows v cache nvfp4 dense");
+        let raw = [format!("attn_project {rows} rows v cache nvfp4 dense"), format!("attn_project {rows} rows gate nvfp4 dense")];
         let same_vs_ref = format!("{} vs ref", r.op);
-        if exact.contains(&vcache) && ref_ok.contains(&same_vs_ref) {
+        if raw.iter().all(|o| exact.contains(o)) && ref_ok.contains(&same_vs_ref) {
             r.ok = true;
             r.error = Some("excused: q rounded twice in the composed op (projections exact; the vs-ref case passes)".into());
         }
