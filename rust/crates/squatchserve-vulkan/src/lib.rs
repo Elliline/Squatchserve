@@ -1370,9 +1370,10 @@ impl Backend for VulkanBackend {
         if n == 0 || rec_ck.rows() + 1 != n || rec_ck.numel() != (n - 1) * rec_state.numel() || conv_ck.rows() != (n - 1) * hist || conv_ck.cols() != c || rec_ck.dtype != DType::F32 || conv_ck.dtype != conv_state.dtype {
             return Err(Error::backend("deltanet_ckpt: checkpoint shapes don't fit"));
         }
-        if conv_state.dtype != DType::BF16 || p.dk != 128 || p.dv == 0 || p.dv > 128 {
-            // not this kernel's shapes: the generic one-token-at-a-time version
-            return squatchserve_core::fused::deltanet_ckpt(self, x, p, conv_state, rec_state, conv_ck, rec_ck);
+        if conv_state.dtype != DType::BF16 || rec_state.dtype != DType::F32 || p.dk != 128 || p.dv == 0 || p.dv > 128 {
+            // the Vulkan conv and delta-rule kernels have no other shapes (the generic
+            // one-token-at-a-time version would run the same kernels)
+            return Err(Error::backend("deltanet_ckpt: the Vulkan kernels need a bf16 conv state, an f32 state and key heads of 128"));
         }
         // the four projections as `fused::deltanet` issues them (ordering
         // between them relaxed; switched back however they end)
