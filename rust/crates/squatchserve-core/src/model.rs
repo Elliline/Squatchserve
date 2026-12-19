@@ -1002,6 +1002,8 @@ enum MtpHead {
     Skip,
     /// The argmax of the last row.
     LastArgmax,
+    /// The argmax of the last row and its probability (host softmax).
+    LastArgmaxConf,
     /// The full-vocabulary logits of the last row (sampled drafting).
     LastLogits,
     /// The argmax of every row.
@@ -1877,6 +1879,18 @@ impl Model {
         Ok((last, hs))
     }
 
+    /// `mtp_step_last` that also returns the head's probability of its
+    /// prediction (softmax over the head's vocabulary, the cut head's when
+    /// it has one): for drafting another token only when the head is sure
+    /// of this one. The logits come to the host (as the default
+    /// `argmax_rows` reads them anyway); the token is the same argmax.
+    pub fn mtp_step_last_conf(&self, ms: &mut MtpState, hidden: &Tensor, ids: &[u32], p0: usize) -> Result<(u32, f32, Tensor)> {
+        let (am, hs, conf) = self.mtp_run(ms, hidden, ids, p0, MtpHead::LastArgmaxConf)?;
+        let last = am.last().copied().ok_or_else(|| Error::invalid("mtp_step_last_conf: no tokens"))?;
+        let p = conf.and_then(|c| c.first().copied()).ok_or_else(|| Error::backend("mtp_step_last_conf: no confidence"))?;
+        Ok((last, p, hs))
+    }
+
     /// `mtp_step` without any prediction: only fills the head's caches and
     /// returns the streams (catching up on a prompt chunk that isn't the
     /// last: its output layer, ~1 GFLOP per row, would be thrown away).
@@ -1940,8 +1954,8 @@ impl Model {
         let rows = match head {
             MtpHead::Skip => return Ok((Vec::new(), hs, None)),
             MtpHead::AllArgmax => hs.clone(),
-            MtpHead::LastArgmax | MtpHead::LastLogits if n == 1 => hs.clone(),
-            MtpHead::LastArgmax | MtpHead::LastLogits => {
+            MtpHead::LastArgmax | MtpHead::LastArgmaxConf | MtpHead::LastLogits if n == 1 => hs.clone(),
+            MtpHead::LastArgmax | MtpHead::LastArgmaxConf | MtpHead::LastLogits => {
                 let r = be.empty(hs.dtype, &[1, hs.cols()])?;
                 be.copy_rows(&r, 0, &hs, n - 1, 1)?;
                 r
@@ -1952,6 +1966,23 @@ impl Model {
             // the full head: a sampled draft's distribution must cover every token
             let lg = be.to_host_f32(&be.linear(&x, &self.lm_head)?)?;
             return Ok((Vec::new(), hs, Some(lg)));
+        }
+        if head == MtpHead::LastArgmaxConf {
+            let (w, map) = match &mtp.head {
+                Some((w, map)) => (w, Some(map)),
+                None => (&self.lm_head, None),
+            };
+            let lg = be.to_host_f32(&be.linear(&x, w)?)?;
+            let i = crate::sampling::argmax(&lg) as usize;
+            let m = lg.get(i).copied().unwrap_or(f32::NEG_INFINITY);
+            // p(argmax) = 1 / sum exp(l - max)
+            let z: f64 = lg.iter().map(|&l| ((l - m) as f64).exp()).sum();
+            let p = if z.is_finite() && z > 0.0 { (1.0 / z) as f32 } else { 0.0 };
+            let id = match map {
+                Some(map) => *map.get(i).ok_or_else(|| Error::backend("mtp head map is shorter than its vocabulary"))?,
+                None => i as u32,
+            };
+            return Ok((vec![id], hs, Some(vec![p])));
         }
         let ids = match &mtp.head {
             Some((w, map)) => be.argmax_rows(&be.linear(&x, w)?)?.into_iter().map(|i| map[i as usize]).collect(),
@@ -1969,7 +2000,8 @@ impl Model {
         let be = self.backend.as_ref();
         // a whole copy keeps the shape (3-D states); a slice is [count, cols]
         let shape = if start == 0 && count == t.rows() { t.shape.clone() } else { vec![count, t.cols()] };
-        let out = be.zeros(t.dtype, &shape)?;
+        // every element is written below (count == 0: an empty tensor)
+        let out = be.empty(t.dtype, &shape)?;
         if count > 0 {
             be.copy_rows(&out, 0, t, start, count)?;
         }
@@ -1984,7 +2016,8 @@ impl Model {
         if hist == 0 {
             return Ok(());
         }
-        let fresh = be.zeros(old.dtype, &old.shape)?;
+        // all `hist` rows are written below
+        let fresh = be.empty(old.dtype, &old.shape)?;
         if keep >= hist {
             be.copy_rows(&fresh, 0, inputs, keep - hist, hist)?;
         } else {
