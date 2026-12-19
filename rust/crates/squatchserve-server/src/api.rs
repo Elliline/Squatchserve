@@ -756,7 +756,8 @@ pub fn parse_chat_request(body: &Value, limits: &Limits) -> Result<ChatRequest, 
         if let Some(t) = num(body, "min_p")? {
             p.min_p = t as f32;
         }
-        if let Some(t) = num(body, "presence_penalty")? {
+        let presence = num(body, "presence_penalty")?;
+        if let Some(t) = presence {
             p.presence_penalty = t as f32;
         }
         if let Some(t) = num(body, "frequency_penalty")? {
@@ -767,6 +768,13 @@ pub fn parse_chat_request(body: &Value, limits: &Limits) -> Result<ChatRequest, 
         }
         if let Some(Value::Number(n)) = body.get("seed") {
             p.seed = Some(n.as_f64() as i64 as u64);
+        }
+        // Temperature 0 asks for greedy output. Qwen's non-thinking default
+        // presence penalty (1.5) would make it a sampled request, which
+        // changes the text and keeps it off the greedy-only drafter
+        // (DFlash2 for code), so drop it unless the caller set one.
+        if p.temperature == 0.0 && presence.is_none() {
+            p.presence_penalty = 0.0;
         }
         p.validate().map_err(|e| e.message)?;
         Some(p)
@@ -940,5 +948,51 @@ fn stream_events(sub: Submission, tx: SyncSender<Vec<u8>>, id: String, model: St
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use squatchserve_core::spec::plain_greedy;
+
+    fn sampling(body: &str) -> SamplingParams {
+        let v = json::parse(body).unwrap();
+        parse_chat_request(&v, &Limits::default()).unwrap().request.sampling.unwrap()
+    }
+
+    const MSG: &str = r#""model":"m","messages":[{"role":"user","content":"hi"}]"#;
+    const NO_THINK: &str = r#""chat_template_kwargs":{"enable_thinking":false}"#;
+
+    fn non_thinking(extra: &str) -> SamplingParams {
+        sampling(&format!("{{{MSG},{NO_THINK},{extra}}}"))
+    }
+
+    #[test]
+    fn temperature_zero_is_plain_greedy() {
+        for extra in [r#""temperature":0"#, r#""temperature":0.0"#, r#""temperature":0,"presence_penalty":null"#, r#""temperature":0,"presence_penalty":0"#] {
+            let p = non_thinking(extra);
+            assert_eq!(p.presence_penalty, 0.0, "{extra}");
+            assert!(plain_greedy(&p), "{extra}");
+        }
+        // Thinking on: its default penalty is already 0.
+        assert!(plain_greedy(&sampling(&format!("{{{MSG},\"temperature\":0}}"))));
+    }
+
+    #[test]
+    fn temperature_zero_keeps_penalties_the_caller_set() {
+        let p = non_thinking(r#""temperature":0,"presence_penalty":1.25"#);
+        assert_eq!(p.presence_penalty, 1.25);
+        assert!(!plain_greedy(&p));
+        for extra in [r#""temperature":0,"frequency_penalty":0.5"#, r#""temperature":0,"repetition_penalty":1.25"#] {
+            let p = non_thinking(extra);
+            assert_eq!(p.presence_penalty, 0.0, "{extra}");
+            assert!(!plain_greedy(&p), "{extra}");
+        }
+    }
+
+    #[test]
+    fn sampled_requests_keep_qwens_default_presence_penalty() {
+        assert_eq!(non_thinking(r#""temperature":0.7"#).presence_penalty, 1.5);
     }
 }
