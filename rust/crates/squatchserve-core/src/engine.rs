@@ -139,7 +139,9 @@ pub fn dflash2_default_block(_backend: &str) -> usize {
 /// - Vulkan and ROCm with a GGUF file: auto, MTP for chat and DFlash2
 ///   for code (Halo, UD-Q4_K_M, 2026-12-15: Vulkan chat 63.0 MTP vs
 ///   54.6 DFlash2, code 90.0 DFlash2 vs 71.4 MTP; ROCm the same way;
-///   the owner's choice, 2026-12-16);
+///   the owner's choice, 2026-12-16; with MTP's cut draft head,
+///   2026-12-18: chat 66.9 MTP vs 54.4 DFlash2, code 90.2 DFlash2 vs
+///   76.6 MTP, so the choice holds);
 /// - Vulkan otherwise: DFlash2 (faster than MTP for chat and code on
 ///   Halo with the FP8 files, 2026-12-15);
 /// - ROCm otherwise: MTP (DFlash2 only ties MTP on chat there).

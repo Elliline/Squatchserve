@@ -32,6 +32,13 @@ with `auto` on Vulkan and ROCm: MTP for chat, DFlash2 for greedy code
 requests (Halo's measurements: chat 63.0 MTP vs 54.6 DFlash2, code 90.0
 DFlash2 vs 71.4 MTP on Vulkan).
 
+MTP drafts with a cut head by default on a GGUF file: the first 65,536
+ids plus the last 384 (`GGUF_MTP_VOCAB`; greedy drafts only, the verify
+step uses the whole head, so the text is unchanged). On Halo's Vulkan
+(2026-12-18) that took MTP chat 63.0 -> 66.9, prose 58.1 -> 62.2 and
+code 71.3 -> 76.6 tok/s. `SQUATCHSERVE_MTP_VOCAB=N` sets another cut; 0
+keeps the whole head.
+
 ## How it maps
 
 - `gguf.rs`: the reader (bounded: header budgets across split parts,

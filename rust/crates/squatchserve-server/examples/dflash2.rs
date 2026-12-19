@@ -7,7 +7,7 @@
 //!
 //!   cargo run --release -p squatchserve-server --features rocm,vulkan --example dflash2 -- \
 //!       <model_dir> <drafter_dir> [--backend auto|rocm|vulkan|...]
-//!       [--modes plain,mtp1,mtp3,b3,b4,b6,b8,auto] [--kinds chat,code] [--tokens 512]
+//!       [--modes plain,mtp1,mtp3,b3,b4,b6,b8,auto] [--kinds chat,prose,code] [--tokens 512]
 //!       [--runs 3] [--cool 40] [--taps mix] [--configs v0:c0] [--profile]
 //!
 //! Every cell is the middle of `--runs` runs, each after `--cool` seconds
@@ -34,6 +34,7 @@ use std::time::Instant;
 
 const CODE: &str = "Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.";
 const CHAT: &str = "A colleague asked how my weekend was. I went hiking and it rained the whole time. Write a short, friendly reply.";
+const PROSE: &str = "Write a 400-word short story about a lighthouse keeper who finds a message in a bottle.";
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
@@ -282,6 +283,10 @@ fn main() {
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let modes = list(&flag("--modes").unwrap_or("plain,mtp1,mtp3,b3,b4,b6,b8".into()));
     let kinds = list(&flag("--kinds").unwrap_or("chat,code".into()));
+    // checked before the model loads (--profile and --taps always use chat and code)
+    if let Some(k) = kinds.iter().find(|k| !["chat", "prose", "code"].contains(&k.as_str())) {
+        panic!("--kinds: unknown kind {k:?} (chat, prose or code)");
+    }
     let tokens: usize = flag("--tokens").and_then(|s| s.parse().ok()).unwrap_or(512);
     let runs: usize = flag("--runs").and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     let cool: u64 = flag("--cool").and_then(|s| s.parse().ok()).unwrap_or(40);
@@ -353,7 +358,12 @@ fn main() {
     println!("| kind | mode | setting | tok/s | tokens a step | drafts kept | chip C before runs | same as plain |");
     println!("|---|---|---|---|---|---|---|---|");
     for kind in &kinds {
-        let msg = if kind == "code" { CODE } else { CHAT };
+        let msg = match kind.as_str() {
+            "code" => CODE,
+            "chat" => CHAT,
+            "prose" => PROSE,
+            k => panic!("--kinds: unknown kind {k:?} (chat, prose or code)"),
+        };
         let mut plain = None;
         let runs_of: Vec<(String, String)> = modes
             .iter()
