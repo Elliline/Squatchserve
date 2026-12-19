@@ -11,10 +11,10 @@ systemctl is-active -q agentsrv agentsrv.timer && { echo "REFUSED: agentsrv runn
 ss -ltn "sport = :8130" | grep -q LISTEN && { echo "port 8130 in use"; exit 2; }
 $HOME/rust-core-work/merge-dec6/guarded.sh "juno-vllm-$label" 80 $J/tools/serve-sparky.sh "$label" "$spec" "$num" &
 gp=$!
-trap 'docker stop -t 30 juno-test >/dev/null 2>&1; wait $gp; exit 130' INT TERM
+trap 'docker kill juno-test >/dev/null 2>&1; wait $gp; exit 130' INT TERM
 VCHECK_GUARD_PID=$gp VCHECK_LABEL=$label python3 -I $J/tools/vcheck.py 8130 qwen4-35b-a3b-w4a16 "$OUT" "$@"
 rc=$?
-docker stop -t 30 juno-test >/dev/null 2>&1
+docker kill juno-test >/dev/null 2>&1
 wait $gp
 trap - INT TERM
 echo "phase $label: vcheck exit $rc"

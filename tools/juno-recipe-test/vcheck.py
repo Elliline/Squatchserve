@@ -11,6 +11,7 @@ usage: vcheck.py <port> <model name> <out dir> <step...>
           (written to kld-info.json as kl_upper_bias_nats).
   facts   the 5 fact prompts, sent as SquatchServe's own prompt token ids, greedy
   answers the 10 everyday questions of stage 6, greedy, thinking off, 256 tokens
+  template whether vLLM's chat template renders SquatchServe's prompt tokens (thinking off)
   speed   chat and code, 512 tokens, greedy, thinking off, median of 3, decode only
 Only talks to 127.0.0.1:<port>. Writes nothing outside <out dir>.
 """
@@ -133,10 +134,41 @@ def facts():
     save("facts.json", {"facts": sum(x["ok"] for x in res), "of": len(res), "answers": res})
 
 
+def template():
+    """Does vLLM's chat template give SquatchServe's prompt tokens? (reference prompts with thinking off)"""
+    ref = json.load(open(os.path.join(SS, "tests/reference/reference.json")))["prompts"]
+    res = []
+    for p in ref:
+        if p["reasoning_effort"] != "off" or p.get("tools"):
+            continue
+        ids = prompt_ids(p["messages"])
+        same = ids == p["prompt_ids"]
+        res.append({"id": p["id"], "same": same, "vllm": ids[-12:], "squatchserve": p["prompt_ids"][-12:]})
+        print("template", p["id"], "same" if same else "DIFFERENT", flush=True)
+    save("template.json", res)
+    if not all(x["same"] for x in res):
+        sys.exit("vLLM's thinking-off prompt is not SquatchServe's: stopping")
+
+
+THINK_OPEN, THINK_CLOSE = 248068, 248069
+
+
+def prompt_ids(messages):
+    """SquatchServe's prompt for thinking off. The model's template writes "Reasoning effort is set to <x>"
+    into the system line; vLLM's top-level reasoning_effort "none" renders as "high" with an open <think>,
+    so "off" goes to the template itself. Checked token for token against reference.json (template step)."""
+    ids = call("/tokenize", {"model": model, "messages": messages, "add_generation_prompt": True,
+                             "chat_template_kwargs": {"reasoning_effort": "off"}, "add_special_tokens": False})["tokens"]
+    if not ids or ids[-2:] != [THINK_OPEN, THINK_CLOSE]:
+        raise RuntimeError("thinking-off prompt does not end with <think></think>")
+    return ids
+
+
 def chat(msg, max_tokens, stream=False):
-    return {"model": model, "messages": [{"role": "user", "content": msg}], "reasoning_effort": "none",
-            "max_tokens": max_tokens, "temperature": 0, "presence_penalty": 0, "frequency_penalty": 0,
-            "repetition_penalty": 1.0, **({"stream": True, "stream_options": {"include_usage": True}} if stream else {})}
+    return {"model": model, "prompt": prompt_ids([{"role": "user", "content": msg}]), "add_special_tokens": False,
+            "skip_special_tokens": True, "max_tokens": max_tokens, "temperature": 0, "presence_penalty": 0,
+            "frequency_penalty": 0, "repetition_penalty": 1.0,
+            **({"stream": True, "stream_options": {"include_usage": True}} if stream else {})}
 
 
 def answers():
@@ -145,12 +177,10 @@ def answers():
     res = []
     for q in qs:
         t = time.time()
-        r = call("/v1/chat/completions", chat(q, 256))
+        r = call("/v1/completions", chat(q, 256))
         dt = time.time() - t
-        m = r["choices"][0]["message"]
         n = r["usage"]["completion_tokens"]
-        res.append({"question": q, "answer": m.get("content") or "", "reasoning": m.get("reasoning_content") or m.get("reasoning") or "",
-                    "tokens": n, "seconds": dt, "finish_reason": r["choices"][0].get("finish_reason")})
+        res.append({"question": q, "answer": r["choices"][0]["text"], "tokens": n, "seconds": dt, "finish_reason": r["choices"][0].get("finish_reason")})
         print(f"\n=== {q}\n({n} tokens, {dt:.1f} s)\n{res[-1]['answer']}", flush=True)
     save("answers.json", {"model": model, "answers": res})
 
@@ -158,7 +188,7 @@ def answers():
 def one_run(msg, tokens):
     body = chat(msg, tokens, stream=True)
     body["ignore_eos"] = True
-    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+    req = urllib.request.Request(base + "/v1/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     first = last = None
     n = 0
@@ -171,8 +201,7 @@ def one_run(msg, tokens):
             if ev.get("usage"):
                 n = ev["usage"]["completion_tokens"]
             if ev.get("choices"):
-                d = ev["choices"][0].get("delta", {})
-                if d.get("content") or d.get("reasoning_content") or d.get("reasoning"):
+                if ev["choices"][0].get("text"):
                     now = time.time()
                     first = first or now
                     last = now
@@ -199,4 +228,4 @@ def speed():
 
 wait_ready()
 for s in steps:
-    {"kld": kld, "facts": facts, "answers": answers, "speed": speed}[s]()
+    {"kld": kld, "facts": facts, "template": template, "answers": answers, "speed": speed}[s]()
