@@ -164,7 +164,16 @@ impl Qwen4Config {
                     if algo != "MIXED_PRECISION" && algo != "NVFP4" {
                         return Err(Error::model(format!("unsupported ModelOpt quantization {algo:?} (NVFP4 is supported)")));
                     }
-                    None
+                    // a mixed build may also hold FP8 matrices in Qwen's 128 x 128 block layout
+                    // (`weight_scale_inv`); then the config gives their block size
+                    match q.get("weight_block_size") {
+                        None => None,
+                        Some(b) => {
+                            let b = b.as_array().filter(|b| b.len() == 2).ok_or_else(|| Error::model("bad weight_block_size"))?;
+                            let side = |v: &Value| v.as_i64().filter(|&x| x > 0 && x <= 1 << 20).map(|x| x as usize).ok_or_else(|| Error::model("bad weight_block_size"));
+                            Some([side(&b[0])?, side(&b[1])?])
+                        }
+                    }
                 } else {
                     if method != "fp8" {
                         return Err(Error::model(format!("unsupported quantization {method:?} (this build reads Qwen's official FP8 checkpoint or a ModelOpt NVFP4 one)")));

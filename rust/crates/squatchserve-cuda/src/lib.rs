@@ -287,10 +287,11 @@ struct GvSeg {
     ldy: i32,
     epi: i32,
     c: f32,
-    /// NVFP4 scales (0 for bf16 weights) and global scale
+    /// NVFP4 scales (0 for bf16 weights) and global scale; FP8: float32 block scales
     s: u64,
     g: f32,
-    pad: i32,
+    /// 0, or FP8 weights: 1 | log2(block rows) << 8 | log2(block cols) << 16 (kernels/fused.cu)
+    f8: i32,
 }
 const _: () = assert!(std::mem::size_of::<GvSeg>() == 48);
 const GV_SEGS: usize = 6;
@@ -314,13 +315,15 @@ const EPI_HC_DOWN: i32 = 1;
 const EPI_HC_INJECT: i32 = 2;
 const EPI_SIGMOID: i32 = 3;
 
-/// One output block of a small-batch gemv: weight `[rows, K]` (bf16, or
-/// NVFP4 packed `[rows, K/2]` with E4M3 scales `s` and global `g`), output
-/// pointer and its row stride, epilogue.
+/// One output block of a small-batch gemv: weight `[rows, K]` (bf16, NVFP4
+/// packed `[rows, K/2]` with E4M3 scales `s` and global `g`, or FP8 E4M3 with
+/// float32 block scales `s` described by `f8`), output pointer and its row
+/// stride, epilogue.
 struct Seg {
     w: u64,
     s: u64,
     g: f32,
+    f8: i32,
     /// the weight's input columns (gemv checks them against its K)
     cols: usize,
     rows: usize,
@@ -331,11 +334,27 @@ struct Seg {
 }
 
 /// A weight the small-batch gemv (and the fused ops built on it) reads
-/// directly: bf16, or NVFP4 straight from its 4-bit data.
+/// directly: bf16, NVFP4 straight from its 4-bit data, or FP8 straight from
+/// its 8-bit data (`LinearWeight::Fp8Block` whose block is a power of two at
+/// least 8 columns wide, or covers the whole matrix; `f8` as `GvSeg::f8`).
 #[derive(Clone, Copy)]
 enum GvW<'a> {
     Bf16(&'a Tensor),
     Fp4 { w: &'a Tensor, s: &'a Tensor, g: f32 },
+    Fp8 { w: &'a Tensor, s: &'a Tensor, f8: i32 },
+}
+
+/// The block shift the FP8 gemv uses for a block side `b` of a matrix side
+/// `len`: log2(b) for a power of two (columns: at least 8, so a lane's 8
+/// columns share a scale), 24 for a block that covers the whole side.
+fn f8_shift(b: usize, len: usize, min: usize) -> Option<i32> {
+    if b >= len && len < (1 << 24) {
+        Some(24)
+    } else if b.is_power_of_two() && b >= min && b < (1 << 24) {
+        Some(b.trailing_zeros() as i32)
+    } else {
+        None
+    }
 }
 
 impl GvW<'_> {
@@ -344,12 +363,14 @@ impl GvW<'_> {
         match self {
             GvW::Bf16(t) => t.shape[0],
             GvW::Fp4 { w, .. } => w.shape[0],
+            GvW::Fp8 { w, .. } => w.shape[0],
         }
     }
     fn cols(&self) -> usize {
         match self {
             GvW::Bf16(t) => t.shape[1],
             GvW::Fp4 { w, .. } => 2 * w.shape[1],
+            GvW::Fp8 { w, .. } => w.shape[1],
         }
     }
 }
@@ -358,8 +379,22 @@ fn gv_weight(w: &LinearWeight) -> Option<GvW<'_>> {
     match w {
         LinearWeight::Bf16(t) => Some(GvW::Bf16(t)),
         LinearWeight::Nvfp4 { w, scale, global } => Some(GvW::Fp4 { w, s: scale, g: *global }),
+        LinearWeight::Fp8Block { w, scale, block } => {
+            let (m, k) = (w.shape[0], w.shape[1]);
+            let (s0, s1) = (f8_shift(block[0], m, 1)?, f8_shift(block[1], k, 8)?);
+            // the kernel reads scale[(r >> s0) * ncb + (c >> s1)]: the scales must be exactly that grid
+            let grid = |sh: i32, len: usize| if sh >= 24 { 1 } else { len.div_ceil(1 << sh) };
+            (scale.dtype == DType::F32 && scale.shape == [grid(s0, m), grid(s1, k)]).then_some(GvW::Fp8 { w, s: scale, f8: 1 | (s0 << 8) | (s1 << 16) })
+        }
         _ => None,
     }
+}
+
+/// Do FP8 scales `s` match a `[rows, cols]` weight with block shifts `f8`?
+fn f8_scales_fit(s: &Tensor, f8: i32, rows: usize, cols: usize) -> bool {
+    let grid = |sh: i32, len: usize| if sh >= 24 { 1 } else { len.div_ceil(1 << sh) };
+    let (s0, s1) = ((f8 >> 8) & 0xFF, (f8 >> 16) & 0xFF);
+    f8 & 1 == 1 && s.dtype == DType::F32 && s.shape == [grid(s0, rows), grid(s1, cols)]
 }
 
 fn bf16_ptr(w: &LinearWeight) -> Option<&Tensor> {
@@ -377,13 +412,13 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 54] = [
+const FUNCS: [&str; 55] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
     "attn_split", "attn_merge", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
-    "concat_part", "block_conv2", "hc_up_mix_fp4", "gemm_fp4",
+    "concat_part", "block_conv2", "hc_up_mix_fp4", "gemm_fp4", "hc_up_mix_fp8",
 ];
 
 /// The kernel code a backend loaded, as the driver reports it.
@@ -756,7 +791,7 @@ impl CudaBackend {
         let mut a = GvArgs { x, ldx: ldx as i32, k: k as i32, n: n as i32, nseg: segs.len() as i32, ..Default::default() };
         let mut total = 0usize;
         for (i, sg) in segs.iter().enumerate() {
-            a.seg[i] = GvSeg { w: sg.w, y: sg.y, rows: sg.rows as i32, ldy: sg.ldy as i32, epi: sg.epi, c: sg.c, s: sg.s, g: sg.g, pad: 0 };
+            a.seg[i] = GvSeg { w: sg.w, y: sg.y, rows: sg.rows as i32, ldy: sg.ldy as i32, epi: sg.epi, c: sg.c, s: sg.s, g: sg.g, f8: sg.f8 };
             a.row_start[i] = total as i32;
             total += sg.rows;
         }
@@ -794,10 +829,16 @@ impl CudaBackend {
                 return Err(Error::backend("gemv: NVFP4 scales don't match the weight"));
             }
         }
+        if let GvW::Fp8 { s, f8, .. } = w {
+            if !f8_scales_fit(s, f8, w.rows(), w.cols()) {
+                return Err(Error::backend("gemv: FP8 scales don't match the weight"));
+            }
+        }
         let cols = w.cols();
         Ok(match w {
-            GvW::Bf16(t) => Seg { w: self.ptr(t)?, s: 0, g: 0.0, cols, rows, y, ldy, epi, c },
-            GvW::Fp4 { w, s, g } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g, cols, rows, y, ldy, epi, c },
+            GvW::Bf16(t) => Seg { w: self.ptr(t)?, s: 0, g: 0.0, f8: 0, cols, rows, y, ldy, epi, c },
+            GvW::Fp4 { w, s, g } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g, f8: 0, cols, rows, y, ldy, epi, c },
+            GvW::Fp8 { w, s, f8 } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g: 0.0, f8, cols, rows, y, ldy, epi, c },
         })
     }
 
@@ -1098,6 +1139,12 @@ impl CudaBackend {
         match up {
             GvW::Bf16(t) => self.launch("hc_up_mix", grid, 256, &[[out, mp, Arg::P(self.ptr(t)?), xn].as_slice(), &dims].concat())?,
             GvW::Fp4 { w, s: sc, g } => self.launch("hc_up_mix_fp4", grid, 256, &[[out, mp, Arg::P(self.ptr(w)?), Arg::P(self.ptr(sc)?), Arg::F(g), xn].as_slice(), &dims].concat())?,
+            GvW::Fp8 { w, s: sc, f8 } => {
+                if !f8_scales_fit(sc, f8, up.rows(), up.cols()) {
+                    return Err(Error::backend("hc_read: FP8 scales don't match the weight"));
+                }
+                self.launch("hc_up_mix_fp8", grid, 256, &[[out, mp, Arg::P(self.ptr(w)?), Arg::P(self.ptr(sc)?), Arg::I(f8), xn].as_slice(), &dims].concat())?
+            }
         }
         Ok((x, iw))
     }
@@ -1844,7 +1891,8 @@ impl Backend for CudaBackend {
         let sh_down_ok = match shared[4] {
             Some(GvW::Bf16(_)) => true,
             Some(GvW::Fp4 { .. }) => matches!(pe, Some(Packed::Fp4(_))) && p.sh_down.in_features() % 256 == 0,
-            None => false,
+            // the routed down kernels have no FP8 shared-expert read
+            Some(GvW::Fp8 { .. }) | None => false,
         };
         let small_ok = n <= SMALL_N
             && d % 512 == 0
@@ -1917,6 +1965,7 @@ impl Backend for CudaBackend {
         let (sh_w, sh_tail) = match shared[4].unwrap() {
             GvW::Bf16(t) => (self.ptr(t)?, vec![]),
             GvW::Fp4 { w, s, g } => (self.ptr(w)?, vec![Arg::P(self.ptr(s)?), Arg::F(g)]),
+            GvW::Fp8 { .. } => return Err(Error::backend("moe: an FP8 shared-expert down projection is not read by the fused MoE op")),
         };
         // moe_down_fp4 always takes the two NVFP4 shared-expert arguments (null: bf16)
         let sh_tail = if matches!(pe, Packed::Fp4(_)) && sh_tail.is_empty() { vec![Arg::P(0), Arg::F(0.0)] } else { sh_tail };

@@ -50,7 +50,27 @@ __device__ __forceinline__ void nv4x8(uint32_t v, float sc, float w[8]) {
 #endif
 }
 
-// ---------------------------------------------------------------- small-n GEMV (bf16 or NVFP4 weights)
+// 8 FP8 E4M3 weights (8 bytes) -> 8 floats rb(fp8 * sc): the bf16 value of the block-scaled
+// dequantization (LinearWeight::Fp8Block), with the hardware conversion where there is one.
+__device__ __forceinline__ void f8x8(uint2 v, float sc, float w[8]) {
+    const uint32_t ws[2] = {v.x, v.y};
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+#ifdef SS_NATIVE_FP8
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float2 t = e4m3x2_f2(ws[q] >> (16 * j));
+            w[4 * q + 2 * j] = rb(t.x * sc);
+            w[4 * q + 2 * j + 1] = rb(t.y * sc);
+        }
+#else
+#pragma unroll
+        for (int e = 0; e < 4; e++) w[4 * q + e] = rb(fp8_e4m3((ws[q] >> (8 * e)) & 0xFF) * sc);
+#endif
+    }
+}
+
+// ---------------------------------------------------------------- small-n GEMV (bf16, NVFP4 or FP8 weights)
 
 #define GV_SEGS 6
 struct GvSeg {
@@ -60,9 +80,10 @@ struct GvSeg {
     int ldy;
     int epi;        // 0: rb(acc)  1: hc down  2: hc inject  3: sigmoid
     float c;        // epilogue constant (1/S for hc)
-    const uint8_t* s;  // NVFP4: E4M3 scales [rows, K/16]; null for bf16 weights
+    const uint8_t* s;  // NVFP4: E4M3 scales [rows, K/16]; FP8: float32 block scales; null for bf16
     float g;        // NVFP4: the matrix's global scale (weight_scale_2)
-    int pad;
+    int f8;         // 0, or FP8 E4M3 weights [rows, K]: 1 | sh0 << 8 | sh1 << 16, the block's
+                    // log2 rows / columns (a block covers the whole matrix when its shift >= 24)
 };
 struct GvArgs {
     GvSeg seg[GV_SEGS];
@@ -168,6 +189,57 @@ __device__ __forceinline__ void gv_dot4(float acc[N], const uint8_t* __restrict_
     for (; k < k1; k += 256) gv_group4<N, 1>(acc, w, sc, g, x, ldx, k, n);
 }
 
+// The FP8 form: the same lane columns and sum order again (8 columns per lane per 256, k
+// ascending); a step reads 8 weight bytes and the float32 scale of the lane's block (a block
+// is at least 8 columns wide, so the lane's 8 columns share it). `sr` is the scale row of this
+// weight row's block row, `sh1` the block's log2 width.
+template <int N>
+__device__ __forceinline__ void gv_step8(float acc[N], uint2 wv, float sc, const bf16* __restrict__ x, int ldx, int k, int n) {
+    float wf[8];
+    f8x8(wv, sc, wf);
+#pragma unroll
+    for (int t = 0; t < N; t++) {
+        if (t < n) {
+            uint4 xv = __ldg((const uint4*)(x + (size_t)t * ldx + k));
+            float xf[8];
+            unpack8(xv, xf);
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[t] = fmaf(xf[e], wf[e], acc[t]);
+        }
+    }
+}
+
+template <int N, int U>
+__device__ __forceinline__ void gv_group8(float acc[N], const uint8_t* __restrict__ w, const float* __restrict__ sr, int sh1, const bf16* __restrict__ x, int ldx, int k, int n) {
+    uint2 wv[U];
+    float sv[U];
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+        wv[u] = __ldg((const uint2*)(w + k + u * 256));
+        sv[u] = __ldg(sr + ((k + u * 256) >> sh1));
+    }
+#pragma unroll
+    for (int u = 0; u < U; u++) gv_step8<N>(acc, wv[u], sv[u], x, ldx, k + u * 256, n);
+}
+
+template <int N>
+__device__ __forceinline__ void gv_dot8(float acc[N], const uint8_t* __restrict__ w, const float* __restrict__ sr, int sh1, const bf16* __restrict__ x, int ldx,
+                                        int k0, int k1, int lane, int n) {
+    int k = k0 + lane * 8;
+    for (; k + 15 * 256 < k1; k += 16 * 256) gv_group8<N, 16>(acc, w, sr, sh1, x, ldx, k, n);
+    if (k + 7 * 256 < k1) { gv_group8<N, 8>(acc, w, sr, sh1, x, ldx, k, n); k += 8 * 256; }
+    if (k + 3 * 256 < k1) { gv_group8<N, 4>(acc, w, sr, sh1, x, ldx, k, n); k += 4 * 256; }
+    for (; k < k1; k += 256) gv_group8<N, 1>(acc, w, sr, sh1, x, ldx, k, n);
+}
+
+// The scale row of FP8 row r, and the block's log2 width (f8 = GvSeg::f8, K the row length).
+__device__ __forceinline__ const float* f8_scale_row(const uint8_t* s, int f8, int r, int K, int* sh1) {
+    int sh0 = min((f8 >> 8) & 0xFF, 24), s1 = min((f8 >> 16) & 0xFF, 24);
+    *sh1 = s1;
+    int ncb = (K + (1 << s1) - 1) >> s1;
+    return (const float*)s + (size_t)(r >> sh0) * ncb;
+}
+
 template <int N>
 __device__ void gemv_impl(const GvArgs& a) {
     int lane = threadIdx.x & 31, wib = threadIdx.x >> 5;
@@ -189,7 +261,11 @@ __device__ void gemv_impl(const GvArgs& a) {
         const GvSeg& s = a.seg[sidx];
         int r = row - a.row_start[sidx];
         int kc = a.K / ks;
-        if (s.s)
+        if (s.f8) {
+            int sh1;
+            const float* sr = f8_scale_row(s.s, s.f8, r, a.K, &sh1);
+            gv_dot8<N>(acc, (const uint8_t*)s.w + (size_t)r * a.K, sr, sh1, a.x, a.ldx, part * kc, (part + 1) * kc, lane, a.n);
+        } else if (s.s)
             gv_dot4<N>(acc, (const uint8_t*)s.w + (size_t)r * (a.K / 2), s.s + (size_t)r * (a.K / 16), s.g, a.x, a.ldx, part * kc, (part + 1) * kc, lane, a.n);
         else
             gv_dot<N>(acc, s.w + (size_t)r * a.K, a.x, a.ldx, part * kc, (part + 1) * kc, lane, a.n);
@@ -325,6 +401,24 @@ __global__ void moe_topk(int* expert, float* weight, const bf16* logits, int ldl
             weight[t * k + r] = rb(w);
         }
     }
+}
+
+// hc_up_mix with FP8 `up` ([S*D, R] E4M3, float32 block scales, f8 as GvSeg::f8): same sums.
+__global__ void hc_up_mix_fp8(bf16* out, const bf16* m, const uint8_t* upw, const uint8_t* ups, int f8, const bf16* xn, int n, int D, int S, int R) {
+    size_t wid = (blockIdx.x * (size_t)blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (wid >= (size_t)n * D) return;
+    int t = wid / D, i = wid % D;
+    float acc = 0.0f;
+    for (int s = 0; s < S; s++) {
+        float d[1] = {0.0f};
+        int row = s * D + i, sh1;
+        const float* sr = f8_scale_row(ups, f8, row, R, &sh1);
+        gv_dot8<1>(d, upw + (size_t)row * R, sr, sh1, m + (size_t)t * R, R, 0, R, lane, 1);
+        float u = rb(sigmoid_f(rb(warp_sum(d[0]))));
+        acc += rb(u * b2f(xn[(size_t)t * S * D + (size_t)s * D + i]));
+    }
+    if (lane == 0) out[(size_t)t * D + i] = f2b(acc / (float)S);
 }
 
 // 16 FP8 values (one uint4) times 16 bf16 activations, dequantized as the reference does.
