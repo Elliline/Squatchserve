@@ -348,6 +348,11 @@ pub struct Model {
     layers: Vec<Layer>,
     final_hc: HyperWeights,
     lm_head: LinearWeight,
+    /// A cheaper copy of the output layer stored in the checkpoint
+    /// (`draft_head.weight`, e.g. FP8), used only to make drafts (greedy MTP
+    /// drafts and DFlash2); every kept token is still checked with `lm_head`.
+    /// None: drafts use `lm_head` (or its cut, see `draft_head`).
+    draft_lm: Option<LinearWeight>,
     inv_freq: Vec<f32>,
     pub mtp: Option<MtpWeights>,
     pub load_seconds: f64,
@@ -408,8 +413,21 @@ impl Dumper {
 /// plus the last 320 (the special tokens): cheaper drafts, but on the
 /// reference prompts 65,536 lost more accepted drafts than it saved time
 /// (see ~/reports/cuda-speed-night1.md).
-fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, vocab: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+///
+/// With a draft head stored in the checkpoint (`draft`, see `Model::draft_lm`)
+/// the drafts use it, whole by default; SQUATCHSERVE_MTP_VOCAB=N cuts it as
+/// the DFlash2 drafter cuts a head (`dflash::sub_head`: the first N ids,
+/// rounded up to 128, plus the last 384).
+fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, draft: Option<&LinearWeight>, vocab: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
     let lim: usize = std::env::var("SQUATCHSERVE_MTP_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if let Some(dw) = draft {
+        if lim > 0
+            && let Some(cut) = crate::dflash::sub_head(be, dw, vocab, lim)?
+        {
+            return Ok(Some(cut));
+        }
+        return Ok(Some((dw.clone(), (0..vocab as u32).collect())));
+    }
     let tail = 320.min(vocab);
     let LinearWeight::Bf16(w) = lm_head else { return Ok(None) };
     if lim == 0 || lim + tail >= vocab {
@@ -1209,11 +1227,13 @@ impl Model {
         }
         let final_hc = l.hyper("model.language_model.hyper_connection_mixer", false)?;
         let lm_head = l.linear("lm_head", cfg.vocab_size, d)?;
+        // a draft-only copy of the output layer, used as stored (see `draft_lm`)
+        let draft_lm = if ck.contains(&l.name("draft_head.weight")) { Some(l.linear_exact("draft_head", cfg.vocab_size, d)?) } else { None };
         let has_mtp = |ck: &Checkpoint, l: &Loader| ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales");
         let mtp = if !opts.load_mtp {
             None
         } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
-            Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)?)
+            Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, draft_lm.as_ref(), cfg.vocab_size)?)?)
         } else if let Some(mdir) = &opts.mtp_dir {
             // the head from another checkpoint of the same model (same
             // sizes). It is a speed-up only: if it doesn't fit this model,
@@ -1238,7 +1258,7 @@ impl Model {
                 if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
                     return Err(Error::model("no MTP head in that checkpoint"));
                 }
-                load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)
+                load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, draft_lm.as_ref(), cfg.vocab_size)?)
             };
             match from_dir() {
                 Ok(m) => Some(m),
@@ -1300,7 +1320,7 @@ impl Model {
         }
         drop(l);
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
-        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note, force_replay: false, gguf: ck.is_gguf() })
+        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, draft_lm, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note, force_replay: false, gguf: ck.is_gguf() })
     }
 
     /// Debug: with SQUATCHSERVE_DEBUG_FEED_DIR set to a reference dump folder,
@@ -1414,6 +1434,15 @@ impl Model {
     }
     pub(crate) fn output_head(&self) -> &LinearWeight {
         &self.lm_head
+    }
+    /// The head drafts are made with: the checkpoint's draft head if it has
+    /// one, else the output head. Never used to check a token.
+    pub(crate) fn draft_output_head(&self) -> &LinearWeight {
+        self.draft_lm.as_ref().unwrap_or(&self.lm_head)
+    }
+    /// Does the checkpoint carry its own draft head (`draft_head.weight`)?
+    pub fn has_draft_head(&self) -> bool {
+        self.draft_lm.is_some()
     }
 
     pub fn forward(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<Vec<f32>> {

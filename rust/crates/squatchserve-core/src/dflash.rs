@@ -298,7 +298,7 @@ fn env_usize(name: &str, default: usize) -> Result<usize> {
 /// The first `n` rows of the output head plus its last 384 (the special
 /// tokens), as a head of its own; None if that isn't smaller or the head's
 /// format can't be cut (then the whole head is used).
-fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+pub(crate) fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
     let tail = 384usize;
     if n.saturating_add(tail) >= vocab || vocab % 128 != 0 {
         return Ok(None);
@@ -431,7 +431,7 @@ impl DFlash2 {
         let inv_freq = (0..hd / 2).map(|i| 1.0f32 / theta.powf((2 * i) as f32 / hd as f32)).collect();
         let head = match head_n {
             0 => None,
-            n => match sub_head(be, model.output_head(), cfg.vocab, n) {
+            n => match sub_head(be, model.draft_output_head(), cfg.vocab, n) {
                 Ok(Some(h)) => Some(h),
                 Ok(None) => {
                     if n.saturating_add(384) < cfg.vocab {
@@ -453,7 +453,7 @@ impl DFlash2 {
     pub fn set_head_vocab(&mut self, model: &Model, n: usize) -> Result<()> {
         self.head = match n {
             0 => None,
-            n => sub_head(model.backend.as_ref(), model.output_head(), self.cfg.vocab, n)?,
+            n => sub_head(model.backend.as_ref(), model.draft_output_head(), self.cfg.vocab, n)?,
         };
         Ok(())
     }
@@ -633,7 +633,7 @@ impl DFlash2 {
         be.copy_rows(&drafts, 0, &out, 1, n)?;
         let ud = match &self.head {
             Some((w, _)) => be.linear(&drafts, w)?,
-            None => be.linear(&drafts, model.output_head())?,
+            None => be.linear(&drafts, model.draft_output_head())?,
         };
         let hd = be.linear(&drafts, &self.hidden_proj)?;
         prof(be, 2, &mut t);
