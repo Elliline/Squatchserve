@@ -12,7 +12,8 @@ usage: vcheck.py <port> <model name> <out dir> <step...>
   facts   the 5 fact prompts, sent as SquatchServe's own prompt token ids, greedy
   answers the 10 everyday questions of stage 6, greedy, thinking off, 256 tokens
   template whether vLLM's chat template renders SquatchServe's prompt tokens (thinking off)
-  speed   chat and code, 512 tokens, greedy, thinking off, median of 3, decode only
+  speed   chat and code, up to 512 tokens (stops at the end of the reply, as SquatchServe's dflash2
+          example does), greedy, thinking off, median of 3, decode only
 Only talks to 127.0.0.1:<port>. Writes nothing outside <out dir>.
 """
 import hashlib, json, math, os, struct, sys, time, urllib.request
@@ -186,8 +187,7 @@ def answers():
 
 
 def one_run(msg, tokens):
-    body = chat(msg, tokens, stream=True)
-    body["ignore_eos"] = True
+    body = chat(msg, tokens, stream=True)  # stops at the end of the reply, like SquatchServe's dflash2 example
     req = urllib.request.Request(base + "/v1/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     first = last = None
