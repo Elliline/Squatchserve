@@ -70,8 +70,11 @@ const PROMPT_TAIL: usize = 64;
 const DECAY: f64 = 0.85;
 /// Steps with the first drafter before the first try of the other.
 const FIRST_TRY: usize = 8;
-/// Steps a try lasts.
+/// Steps a try lasts: DFlash2's, and MTP's, whose first `MTP_WARM` steps
+/// don't count (its head has only caught up on the last few tokens).
 const TRY_STEPS: usize = 6;
+const MTP_TRY_STEPS: usize = 8;
+const MTP_WARM: usize = 2;
 /// Steps between tries: from `GAP_MIN`, doubling to `GAP_MAX` while the
 /// tries keep losing.
 const GAP_MIN: usize = 24;
@@ -424,7 +427,7 @@ impl<'a> PickDecoder<'a> {
             return false;
         }
         if self.until_try == 0 {
-            self.trying = TRY_STEPS;
+            self.trying = if self.dfl { MTP_TRY_STEPS } else { TRY_STEPS };
             // the try's own steps decide: older ones count for little
             self.speed[usize::from(!self.dfl)].scale(0.25);
             return !self.dfl;
@@ -468,7 +471,10 @@ impl<'a> PickDecoder<'a> {
         if dfl {
             self.dfl_guess.add(n, 0.0);
         }
-        self.speed[usize::from(dfl)].add(n, secs);
+        let warming = !dfl && self.dfl && self.trying > MTP_TRY_STEPS - MTP_WARM;
+        if !warming {
+            self.speed[usize::from(dfl)].add(n, secs);
+        }
         self.log.tokens[usize::from(dfl)] += n;
         if dfl != self.dfl {
             self.trying -= 1;

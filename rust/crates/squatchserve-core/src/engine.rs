@@ -578,7 +578,7 @@ impl Engine {
             Some(o) => {
                 let mut d: Box<dyn Drafting + '_> = match (s.pick, &self.dflash) {
                     (Some((k_mtp, k_dfl)), Some(dr)) => {
-                        Box::new(crate::pick::PickDecoder::new(&self.model, dr, cap + k_mtp.max(k_dfl) + 2, k_mtp, k_dfl, s.drafter == DrafterKind::DFlash2)?)
+                        Box::new(crate::pick::PickDecoder::new(&self.model, dr, cap + k_mtp.max(k_dfl) + 2, k_mtp, k_dfl, false)?)
                     }
                     _ => self.new_drafter_kind(s.drafter, cap, o)?,
                 };
@@ -731,7 +731,8 @@ struct Session {
     /// This request's drafter (`Engine::drafter_for`; never `Auto`).
     drafter: DrafterKind,
     /// Picked while writing (`Engine::pick_drafts`): MTP and DFlash2
-    /// drafts per step; `drafter` is the one it starts with.
+    /// drafts per step; it starts with MTP (faster on Halo for every short
+    /// chat measured, code included: 2026-12-20).
     pick: Option<(usize, usize)>,
     /// Drafting for this request (see `Engine::drafts_for`), used while it
     /// runs alone.
