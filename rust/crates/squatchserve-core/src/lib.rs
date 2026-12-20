@@ -27,6 +27,7 @@ pub mod spec_check;
 pub mod json;
 pub mod model;
 pub mod numerics;
+pub mod pick;
 pub mod profiler;
 pub mod quality;
 pub mod ple;

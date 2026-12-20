@@ -506,6 +506,11 @@ impl DraftState {
         self.ctx == 0
     }
 
+    /// Cap how far the cache may grow.
+    pub(crate) fn set_limit(&mut self, tokens: usize) {
+        self.limit = tokens;
+    }
+
     fn ensure(&mut self, be: &dyn Backend, needed: usize) -> Result<()> {
         if needed <= self.cap {
             return Ok(());

@@ -251,7 +251,7 @@ pub fn sampled_drafts_from_env() -> Option<(usize, bool)> {
     MtpOptions::from_env_var("SQUATCHSERVE_MTP_SAMPLED").map(|o| o.map_or((0, false), |o| (o.max_drafts, o.adaptive)))
 }
 
-fn rows(model: &Model, t: &Tensor, from: usize, n: usize) -> Result<Tensor> {
+pub(crate) fn rows(model: &Model, t: &Tensor, from: usize, n: usize) -> Result<Tensor> {
     let be = model.backend.as_ref();
     if from == 0 && n == t.rows() {
         return Ok(t.clone());
@@ -309,7 +309,7 @@ pub struct MtpDecoder<'a> {
 
 /// SQUATCHSERVE_MTP_CONF=τ (0 < τ < 1): confidence-gated greedy drafting
 /// (see `MtpDecoder::conf`); unset or anything else: off. Read once.
-fn conf_threshold() -> f32 {
+pub(crate) fn conf_threshold() -> f32 {
     static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var("SQUATCHSERVE_MTP_CONF").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|&t| t > 0.0 && t < 1.0).unwrap_or(0.0))
 }

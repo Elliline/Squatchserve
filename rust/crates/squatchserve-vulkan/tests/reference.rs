@@ -345,6 +345,45 @@ fn dflash2_drafting_matches_plain_greedy() {
     squatchserve_core::spec_check::dflash_greedy_matches_plain(&mut engine, &prompts, n, &blocks).unwrap();
 }
 
+/// Picking the drafter while writing (`pick::PickDecoder`) gives exactly
+/// the plain greedy tokens on a chat, a code and a ~2,000-token prompt
+/// (read in pieces of 768): with the measured pick, and with the drafter
+/// changed on a fixed pattern (every step, and in runs) so every hand-over
+/// between MTP and DFlash2 is exercised. MTP 3 drafts (with
+/// SQUATCHSERVE_MTP_CONF if set), DFlash2 7. Run alone (--test-threads=1).
+#[test]
+#[ignore = "needs the GPU, the model (SQUATCHSERVE_MODEL_DIR) and the drafter (SQUATCHSERVE_DFLASH2_DIR)"]
+fn picked_drafting_matches_plain_greedy() {
+    let (engine, prompts) = dflash2_engine();
+    let n: usize = std::env::var("SQUATCHSERVE_DFLASH2_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(160);
+    let dr = engine.dflash.as_ref().unwrap();
+    let stop: Vec<u32> = vec![];
+    let (m, d) = (false, true);
+    let patterns: [(&str, Vec<bool>); 5] = [
+        ("measured", vec![]),
+        ("every step", vec![m, d]),
+        ("every step, DFlash2 first", vec![d, m]),
+        ("runs of 3 and 2", vec![m, m, m, d, d]),
+        ("runs of 1 and 4", vec![m, d, d, d, d]),
+    ];
+    for (name, ids) in &prompts {
+        let (plain, _) = squatchserve_core::spec::greedy(&engine.model, ids, n, &stop).unwrap();
+        for (pname, pat) in &patterns {
+            let (out, st, tok) = squatchserve_core::pick::greedy_pick(&engine.model, dr, ids, n, 3, 7, 768, pat, &stop).unwrap();
+            let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+            eprintln!(
+                "{name}, {pname}: {} of {} drafts kept in {} steps, MTP gave {} tokens, DFlash2 {}; same as plain for {same} of {n}",
+                st.accepted, st.drafted, st.steps, tok[0], tok[1]
+            );
+            assert_eq!(out, plain, "{name}, {pname}: differs from plain greedy at token {same}");
+            if !pat.is_empty() {
+                assert!(tok[0] > 0 && tok[1] > 0, "{name}, {pname}: both drafters should have drafted");
+            }
+            assert!(st.accepted < st.drafted, "{name}, {pname}: no draft was rejected, so rollback went untested");
+        }
+    }
+}
+
 /// Sampled DFlash2 drafting has exactly the plain sampling distribution:
 /// the same chi-square test as MTP's. SQUATCHSERVE_SPEC_RUNS replies per
 /// setting (default 600). Run alone (--test-threads=1): it loads the model.
