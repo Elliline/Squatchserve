@@ -68,7 +68,25 @@ unsafe extern "C" {
     pub fn cuMemcpyDtoDAsync_v2(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize, stream: CUstream) -> CUresult;
     pub fn cuMemsetD8Async(dst: CUdeviceptr, value: u8, bytes: usize, stream: CUstream) -> CUresult;
     pub fn cuProfilerStart() -> CUresult;
+    pub fn cuStreamBeginCapture_v2(stream: CUstream, mode: c_int) -> CUresult;
+    pub fn cuStreamEndCapture(stream: CUstream, graph: *mut CUgraph) -> CUresult;
+    pub fn cuGraphInstantiateWithFlags(exec: *mut CUgraphExec, graph: CUgraph, flags: u64) -> CUresult;
+    pub fn cuGraphExecUpdate_v2(exec: CUgraphExec, graph: CUgraph, info: *mut CUgraphExecUpdateResultInfo) -> CUresult;
+    pub fn cuGraphLaunch(exec: CUgraphExec, stream: CUstream) -> CUresult;
+    pub fn cuGraphDestroy(graph: CUgraph) -> CUresult;
+    pub fn cuGraphExecDestroy(exec: CUgraphExec) -> CUresult;
     pub fn cuProfilerStop() -> CUresult;
+}
+
+pub type CUgraph = *mut c_void;
+pub type CUgraphExec = *mut c_void;
+/// CUstreamCaptureMode: relaxed (allocation calls allowed while capturing)
+pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
+#[repr(C)]
+pub struct CUgraphExecUpdateResultInfo {
+    pub result: c_int,
+    pub error_node: *mut c_void,
+    pub error_from_node: *mut c_void,
 }
 
 /// cuStreamCreate flag: no implicit sync with the legacy default stream.
