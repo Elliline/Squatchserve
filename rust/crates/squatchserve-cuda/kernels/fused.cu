@@ -1158,9 +1158,7 @@ __global__ void __launch_bounds__(256) moe_gateup_fp4(bf16* a, const bf16* x, in
     float g2 = gglob[e], u2 = uglob[e];
     const bf16* xr = x + (size_t)(r / k) * ldx;
     float ag = 0.0f, au = 0.0f;
-    // 32 values (16 bytes) per lane per step, two scale groups; unrolled so the
-    // steps' loads are in flight together (same sums in the same order)
-#pragma unroll 2
+    // 32 values (16 bytes) per lane per step, two scale groups
     for (int c = lane * 32; c < K; c += 1024) {
         uint4 gv = __ldg((const uint4*)(g + c / 2));
         uint4 uv = __ldg((const uint4*)(u + c / 2));
