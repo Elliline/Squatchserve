@@ -70,7 +70,18 @@ __device__ __forceinline__ void f8x8(uint2 v, float sc, float w[8]) {
     }
 }
 
-// ---------------------------------------------------------------- small-n GEMV (bf16, NVFP4 or FP8 weights)
+// 8 signed 8-bit integers (two's complement, one per byte, low byte first) times their group's
+// float32 scale: the weight is q * scale in float32, not rounded to bf16 (LinearWeight::Quant).
+__device__ __forceinline__ void i8x8(uint2 v, float sc, float w[8]) {
+    const uint32_t ws[2] = {v.x, v.y};
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) w[4 * q + e] = (float)(int8_t)((ws[q] >> (8 * e)) & 0xFF) * sc;
+    }
+}
+
+// ---------------------------------------------------------------- small-n GEMV (bf16, NVFP4, FP8 or int8 weights)
 
 #define GV_SEGS 6
 struct GvSeg {
@@ -83,7 +94,8 @@ struct GvSeg {
     const uint8_t* s;  // NVFP4: E4M3 scales [rows, K/16]; FP8: float32 block scales; null for bf16
     float g;        // NVFP4: the matrix's global scale (weight_scale_2)
     int f8;         // 0, or FP8 E4M3 weights [rows, K]: 1 | sh0 << 8 | sh1 << 16, the block's
-                    // log2 rows / columns (a block covers the whole matrix when its shift >= 24)
+                    // log2 rows / columns (a block covers the whole matrix when its shift >= 24);
+                    // with bit 1 set (F8_INT8) the bytes are int8 and the weight q * scale
 };
 struct GvArgs {
     GvSeg seg[GV_SEGS];
@@ -193,10 +205,13 @@ __device__ __forceinline__ void gv_dot4(float acc[N], const uint8_t* __restrict_
 // ascending); a step reads 8 weight bytes and the float32 scale of the lane's block (a block
 // is at least 8 columns wide, so the lane's 8 columns share it). `sr` is the scale row of this
 // weight row's block row, `sh1` the block's log2 width.
-template <int N>
+template <int N, bool I8>
 __device__ __forceinline__ void gv_step8(float acc[N], uint2 wv, float sc, const bf16* __restrict__ x, int ldx, int k, int n) {
     float wf[8];
-    f8x8(wv, sc, wf);
+    if (I8)
+        i8x8(wv, sc, wf);
+    else
+        f8x8(wv, sc, wf);
 #pragma unroll
     for (int t = 0; t < N; t++) {
         if (t < n) {
@@ -209,7 +224,7 @@ __device__ __forceinline__ void gv_step8(float acc[N], uint2 wv, float sc, const
     }
 }
 
-template <int N, int U>
+template <int N, int U, bool I8>
 __device__ __forceinline__ void gv_group8(float acc[N], const uint8_t* __restrict__ w, const float* __restrict__ sr, int sh1, const bf16* __restrict__ x, int ldx, int k, int n) {
     uint2 wv[U];
     float sv[U];
@@ -219,17 +234,18 @@ __device__ __forceinline__ void gv_group8(float acc[N], const uint8_t* __restric
         sv[u] = __ldg(sr + ((k + u * 256) >> sh1));
     }
 #pragma unroll
-    for (int u = 0; u < U; u++) gv_step8<N>(acc, wv[u], sv[u], x, ldx, k + u * 256, n);
+    for (int u = 0; u < U; u++) gv_step8<N, I8>(acc, wv[u], sv[u], x, ldx, k + u * 256, n);
 }
 
-template <int N>
+// I8: the bytes are int8 (bit F8_INT8 of GvSeg::f8), each weight q * scale in float32
+template <int N, bool I8>
 __device__ __forceinline__ void gv_dot8(float acc[N], const uint8_t* __restrict__ w, const float* __restrict__ sr, int sh1, const bf16* __restrict__ x, int ldx,
                                         int k0, int k1, int lane, int n) {
     int k = k0 + lane * 8;
-    for (; k + 15 * 256 < k1; k += 16 * 256) gv_group8<N, 16>(acc, w, sr, sh1, x, ldx, k, n);
-    if (k + 7 * 256 < k1) { gv_group8<N, 8>(acc, w, sr, sh1, x, ldx, k, n); k += 8 * 256; }
-    if (k + 3 * 256 < k1) { gv_group8<N, 4>(acc, w, sr, sh1, x, ldx, k, n); k += 4 * 256; }
-    for (; k < k1; k += 256) gv_group8<N, 1>(acc, w, sr, sh1, x, ldx, k, n);
+    for (; k + 15 * 256 < k1; k += 16 * 256) gv_group8<N, 16, I8>(acc, w, sr, sh1, x, ldx, k, n);
+    if (k + 7 * 256 < k1) { gv_group8<N, 8, I8>(acc, w, sr, sh1, x, ldx, k, n); k += 8 * 256; }
+    if (k + 3 * 256 < k1) { gv_group8<N, 4, I8>(acc, w, sr, sh1, x, ldx, k, n); k += 4 * 256; }
+    for (; k < k1; k += 256) gv_group8<N, 1, I8>(acc, w, sr, sh1, x, ldx, k, n);
 }
 
 // The scale row of FP8 row r, and the block's log2 width (f8 = GvSeg::f8, K the row length).
@@ -264,7 +280,10 @@ __device__ void gemv_impl(const GvArgs& a) {
         if (s.f8) {
             int sh1;
             const float* sr = f8_scale_row(s.s, s.f8, r, a.K, &sh1);
-            gv_dot8<N>(acc, (const uint8_t*)s.w + (size_t)r * a.K, sr, sh1, a.x, a.ldx, part * kc, (part + 1) * kc, lane, a.n);
+            if (s.f8 & 2)
+                gv_dot8<N, true>(acc, (const uint8_t*)s.w + (size_t)r * a.K, sr, sh1, a.x, a.ldx, part * kc, (part + 1) * kc, lane, a.n);
+            else
+                gv_dot8<N, false>(acc, (const uint8_t*)s.w + (size_t)r * a.K, sr, sh1, a.x, a.ldx, part * kc, (part + 1) * kc, lane, a.n);
         } else if (s.s)
             gv_dot4<N>(acc, (const uint8_t*)s.w + (size_t)r * (a.K / 2), s.s + (size_t)r * (a.K / 16), s.g, a.x, a.ldx, part * kc, (part + 1) * kc, lane, a.n);
         else
@@ -403,7 +422,8 @@ __global__ void moe_topk(int* expert, float* weight, const bf16* logits, int ldl
     }
 }
 
-// hc_up_mix with FP8 `up` ([S*D, R] E4M3, float32 block scales, f8 as GvSeg::f8): same sums.
+// hc_up_mix with FP8 `up` ([S*D, R] E4M3, float32 block scales, f8 as GvSeg::f8; or int8 with
+// F8_INT8 set): same sums.
 __global__ void hc_up_mix_fp8(bf16* out, const bf16* m, const uint8_t* upw, const uint8_t* ups, int f8, const bf16* xn, int n, int D, int S, int R) {
     size_t wid = (blockIdx.x * (size_t)blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -414,7 +434,10 @@ __global__ void hc_up_mix_fp8(bf16* out, const bf16* m, const uint8_t* upw, cons
         float d[1] = {0.0f};
         int row = s * D + i, sh1;
         const float* sr = f8_scale_row(ups, f8, row, R, &sh1);
-        gv_dot8<1>(d, upw + (size_t)row * R, sr, sh1, m + (size_t)t * R, R, 0, R, lane, 1);
+        if (f8 & 2)
+            gv_dot8<1, true>(d, upw + (size_t)row * R, sr, sh1, m + (size_t)t * R, R, 0, R, lane, 1);
+        else
+            gv_dot8<1, false>(d, upw + (size_t)row * R, sr, sh1, m + (size_t)t * R, R, 0, R, lane, 1);
         float u = rb(sigmoid_f(rb(warp_sum(d[0]))));
         acc += rb(u * b2f(xn[(size_t)t * S * D + (size_t)s * D + i]));
     }
@@ -1365,6 +1388,70 @@ __global__ void __launch_bounds__(128) gemm_fp4(bf16* y, const bf16* x, const ui
     for (int i = tid; i < GG_BM * GG_BN; i += blockDim.x) {
         int r = i / GG_BN, c = i % GG_BN;
         if (m0 + r < n && n0 + c < M) y[(size_t)(m0 + r) * M + n0 + c] = f2b(Cs[i]);
+    }
+}
+
+// y[n, M] = x[n, K] W^T for int8 W [M, K] (two's complement) with one float32 scale per g columns
+// of a row (g a multiple of GG_BK = 32, K a multiple of g): LinearWeight::Quant's sums, the
+// prompt-sized form of the gemv's. The bytes are exact in bf16, so the tensor cores sum
+// x * q exactly in float32 over each 32 columns; that partial sum times its scale is added in
+// float32 (the scale applied once per group's partial sum; never a bf16-rounded weight).
+__global__ void __launch_bounds__(128) gemm_i8(bf16* y, const bf16* x, const int8_t* W, const float* WS, int n, int M, int K, int g) {
+    using namespace nvcuda;
+    int m0 = blockIdx.y * GG_BM, n0 = blockIdx.x * GG_BN;
+    __shared__ __align__(32) bf16 As[GG_BM * GG_LD];
+    __shared__ __align__(32) bf16 Bs[GG_BN * GG_LD];
+    __shared__ __align__(32) float Cs[GG_BM * GG_BN];
+    int tid = threadIdx.x, warp = tid >> 5;
+    int wr = (warp >> 1) * 16, wc = (warp & 1) * 32;
+    const int OWN = GG_BM * GG_BN / 128;
+    float acc[OWN];
+#pragma unroll
+    for (int e = 0; e < OWN; e++) acc[e] = 0.0f;
+    int ar = tid >> 2, ac = (tid & 3) * 8;
+    int br = tid >> 1, bc = (tid & 1) * 16;
+    int ng = K / g;
+    for (int k0 = 0; k0 < K; k0 += GG_BK) {
+        uint4 av = m0 + ar < n ? *(const uint4*)(x + (size_t)(m0 + ar) * K + k0 + ac) : make_uint4(0, 0, 0, 0);
+        *(uint4*)(As + ar * GG_LD + ac) = av;
+        int row = n0 + br;
+        if (row < M) {
+            uint4 wv = __ldg((const uint4*)(W + (size_t)row * K + k0 + bc));
+            const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+            for (int q = 0; q < 4; q++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) Bs[br * GG_LD + bc + 4 * q + e] = __float2bfloat16((float)(int8_t)((ws[q] >> (8 * e)) & 0xFF));
+        } else {
+            *(uint4*)(Bs + br * GG_LD + bc) = make_uint4(0, 0, 0, 0);
+            *(uint4*)(Bs + br * GG_LD + bc + 8) = make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> part[2];
+        for (int j = 0; j < 2; j++) wmma::fill_fragment(part[j], 0.0f);
+        for (int kk = 0; kk < GG_BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, As + wr * GG_LD + kk, GG_LD);
+            for (int j = 0; j < 2; j++) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, Bs + (wc + 16 * j) * GG_LD + kk, GG_LD);
+                wmma::mma_sync(part[j], fa, fb, part[j]);
+            }
+        }
+        for (int j = 0; j < 2; j++) wmma::store_matrix_sync(Cs + wr * GG_BN + wc + 16 * j, part[j], GG_BN, wmma::mem_row_major);
+        __syncthreads();
+        int grp = k0 / g;
+#pragma unroll
+        for (int e = 0; e < OWN; e++) {
+            int i = tid + e * 128, c = i % GG_BN;
+            if (n0 + c < M) acc[e] = fmaf(Cs[i], WS[(size_t)(n0 + c) * ng + grp], acc[e]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int e = 0; e < OWN; e++) {
+        int i = tid + e * 128, r = i / GG_BN, c = i % GG_BN;
+        if (m0 + r < n && n0 + c < M) y[(size_t)(m0 + r) * M + n0 + c] = f2b(acc[e]);
     }
 }
 

@@ -688,6 +688,8 @@ impl Loader<'_> {
         }
         match v.dtype {
             StDtype::BF16 => Ok(LinearWeight::Bf16(self.tensor(&wname, &[out, inp], DType::BF16)?)),
+            // int8 with one float32 scale per `group` weights of a row (SAIT's nvfp4-mixed-halo-q8)
+            StDtype::I8 => self.int8(prefix, out, inp),
             StDtype::F8E4M3 if !self.ck.contains(&sname) && self.ck.contains(&format!("{}.weight_scale", self.name(prefix))) => self.mxfp8(prefix, out, inp),
             StDtype::F8E4M3 => {
                 let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{wname} is FP8 but config.json has no FP8 block size")))?;
@@ -704,6 +706,30 @@ impl Loader<'_> {
             }
             other => Err(Error::model(format!("{wname} has unsupported dtype {other:?}"))),
         }
+    }
+
+    /// A stored int8 linear weight (SAIT's `nvfp4-mixed-halo-q8`, Q8_0's arithmetic):
+    /// two's-complement `weight [out, in]` (I8) and float32 `weight_scale [out, in/group]`,
+    /// the group a power of two from 32 up that divides `in`; the weight is
+    /// `q * scale` (`LinearWeight::Quant`, bits 8).
+    fn int8(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        let wname = format!("{prefix}.weight");
+        let sname = format!("{prefix}.weight_scale");
+        let mut w = self.ck.get_checked(&self.name(&wname), StDtype::I8, &[out, inp])?;
+        let sv = self.ck.get(&self.name(&sname))?;
+        let ncols = match sv.shape.as_slice() {
+            [r, c] if *r == out && *c > 0 => *c,
+            s => return Err(Error::model(format!("{sname} has shape {s:?}, expected [{out}, in / group]"))),
+        };
+        let group = inp / ncols;
+        if sv.dtype != StDtype::F32 || group * ncols != inp || group < 32 || !group.is_power_of_two() {
+            return Err(Error::model(format!("{sname} is {:?} {:?}: int8 weights need F32 scales, one per 32, 64, ... columns of {wname} [{out}, {inp}]", sv.dtype, sv.shape)));
+        }
+        let scale = self.tensor(&sname, &[out, ncols], DType::F32)?;
+        // the bytes as they are (the backends read them as two's complement)
+        w.dtype = StDtype::U8;
+        let w = self.be.load_weight(&MappedWeight { view: w }, DType::U8)?;
+        Ok(LinearWeight::Quant { w, scale, bits: 8, group, cols: inp })
     }
 
     /// An MXFP8 linear weight (ModelOpt's mixed-precision builds): E4M3

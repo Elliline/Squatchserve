@@ -327,6 +327,10 @@ pub(crate) fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usi
         LinearWeight::Nvfp4 { w, scale, global } if w.rows() == vocab && scale.rows() == vocab => {
             LinearWeight::Nvfp4 { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n, vocab - tail, tail)?, global: *global }
         }
+        // int8 with one scale per `group` columns of a row: rows cut with their scale rows
+        LinearWeight::Quant { w, scale, bits, group, cols } if w.rows() == vocab && scale.rows() == vocab => {
+            LinearWeight::Quant { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n, vocab - tail, tail)?, bits: *bits, group: *group, cols: *cols }
+        }
         // GGUF rows are independent byte rows: cut like any other rows
         LinearWeight::Gguf { w, ty, out, inp } if *out == vocab && w.rows() == vocab => {
             LinearWeight::Gguf { w: cut(w, n, vocab - tail, tail)?, ty: *ty, out: n + tail, inp: *inp }

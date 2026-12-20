@@ -414,12 +414,21 @@ struct Seg {
 /// directly: bf16, NVFP4 straight from its 4-bit data, or FP8 straight from
 /// its 8-bit data (`LinearWeight::Fp8Block` whose block is a power of two at
 /// least 8 columns wide, or covers the whole matrix; `f8` as `GvSeg::f8`).
+/// `Fp8` with `F8_INT8` in `f8` is an int8 `LinearWeight::Quant` (bits 8,
+/// a power-of-two group of at least 8): the same byte layout and scale grid
+/// (blocks of 1 row x `group` columns), each weight `q * scale` in float32.
 #[derive(Clone, Copy)]
 enum GvW<'a> {
     Bf16(&'a Tensor),
     Fp4 { w: &'a Tensor, s: &'a Tensor, g: f32 },
     Fp8 { w: &'a Tensor, s: &'a Tensor, f8: i32 },
 }
+
+/// `GvSeg::f8` bit: the weight bytes are int8 (two's complement) and each
+/// weight is `q * scale` in float32 (not rounded to bf16), as
+/// `LinearWeight::Quant` defines it; without it they are E4M3 and each weight
+/// is `rb(e4m3 * scale)`.
+const F8_INT8: i32 = 2;
 
 /// The block shift the FP8 gemv uses for a block side `b` of a matrix side
 /// `len`: log2(b) for a power of two (columns: at least 8, so a lane's 8
@@ -462,6 +471,20 @@ fn gv_weight(w: &LinearWeight) -> Option<GvW<'_>> {
             // the kernel reads scale[(r >> s0) * ncb + (c >> s1)]: the scales must be exactly that grid
             let grid = |sh: i32, len: usize| if sh >= 24 { 1 } else { len.div_ceil(1 << sh) };
             (scale.dtype == DType::F32 && scale.shape == [grid(s0, m), grid(s1, k)]).then_some(GvW::Fp8 { w, s: scale, f8: 1 | (s0 << 8) | (s1 << 16) })
+        }
+        // int8, one scale per `group` columns of a row: the FP8 gemv's scale grid with blocks of
+        // 1 x group, the bytes read as int8 (F8_INT8)
+        LinearWeight::Quant { w, scale, bits: 8, group, cols } => {
+            let m = w.shape[0];
+            let ok = w.dtype == DType::U8
+                && w.shape == [m, *cols]
+                && *group >= 8
+                && group.is_power_of_two()
+                && *group < (1 << 24)
+                && cols % group == 0
+                && scale.dtype == DType::F32
+                && scale.shape == [m, cols / group];
+            ok.then_some(GvW::Fp8 { w, s: scale, f8: 1 | F8_INT8 | ((group.trailing_zeros() as i32) << 16) })
         }
         _ => None,
     }
@@ -513,13 +536,13 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 55] = [
+const FUNCS: [&str; 56] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
     "attn_split", "attn_merge", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
-    "concat_part", "block_conv2", "hc_up_mix_fp4", "gemm_fp4", "hc_up_mix_fp8",
+    "concat_part", "block_conv2", "hc_up_mix_fp4", "gemm_fp4", "hc_up_mix_fp8", "gemm_i8",
 ];
 
 /// The kernel code a backend loaded, as the driver reports it.
@@ -1030,7 +1053,29 @@ impl CudaBackend {
                     &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::F(*global), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)],
                 )
             }
-            LinearWeight::Quant { .. } => Err(Error::backend("integer weights (--weights q8 / q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
+            // int8 with one scale per `group` columns (checkpoints that store it, e.g. SAIT's
+            // nvfp4-mixed-halo-q8), straight from the bytes (kernels/fused.cu gemm_i8: the
+            // scale applied to each 32 columns' partial sum, as the small-batch gemv applies it
+            // per weight; both q * scale in float32, never rounded to bf16)
+            LinearWeight::Quant { w, scale, bits: 8, group, cols } => {
+                let ok = w.dtype == DType::U8
+                    && w.shape == [m, *cols]
+                    && *group > 0
+                    && group % 32 == 0
+                    && cols % group == 0
+                    && scale.dtype == DType::F32
+                    && scale.shape == [m, cols / group];
+                if !ok || m > i32::MAX as usize || k > i32::MAX as usize || n > i32::MAX as usize {
+                    return Err(Error::backend("int8 linear: the weight, its scales and the group (a multiple of 32) don't fit together"));
+                }
+                self.launch(
+                    "gemm_i8",
+                    (m.div_ceil(64) as u32, n.div_ceil(32) as u32),
+                    128,
+                    &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32)],
+                )
+            }
+            LinearWeight::Quant { .. } => Err(Error::backend("4-bit integer weights (--weights q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
             LinearWeight::Gguf { .. } => Err(Error::backend("GGUF weights are supported by the Vulkan, ROCm and CPU backends, not CUDA")),
             LinearWeight::Affine { .. } => Err(Error::backend("the CUDA backend doesn't read MLX-quantized weights (use the FP8 checkpoint)")),
         }

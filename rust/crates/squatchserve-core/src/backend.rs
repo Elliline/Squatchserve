@@ -129,8 +129,9 @@ pub enum LinearWeight {
     /// columns of a row: `y[r, o] = rb(Σ_i x[r, i] · q[o, i] · scale[o, i / group])`
     /// in float32, with the sums in any order and the scale applied per
     /// weight or once per group's partial sum (both are float32-close). A lossy format chosen at load
-    /// (`model::WeightFormat::Q8` / `Q4`), never in the checkpoint, so the
-    /// weight `q · scale` is not rounded to bf16. `w` is U8 `[out, cols·bits/8]`:
+    /// (`model::WeightFormat::Q8` / `Q4`), or int8 stored in the checkpoint
+    /// (`weight` I8 + F32 `weight_scale`, e.g. SAIT's `nvfp4-mixed-halo-q8`,
+    /// Q8_0's arithmetic); either way the weight `q · scale` is not rounded to bf16. `w` is U8 `[out, cols·bits/8]`:
     /// int8 two's complement, or int4 two's complement two per byte (low
     /// nibble first); `scale` is F32 `[out, cols/group]`. `cols % group == 0`,
     /// `group % 32 == 0`.

@@ -84,6 +84,24 @@ impl Ctx<'_> {
         Ok((mk(self.a)?, mk(self.b)?))
     }
 
+    /// A random int8 weight `[m, k]` with one scale per `group` columns of a
+    /// row (as SAIT's nvfp4-mixed-halo-q8 stores dense matrices): bf16 values
+    /// of spread `std`, rounded as Q8_0 does (amax / 127 per group).
+    fn int8_std(&mut self, m: usize, k: usize, std: f32, group: usize) -> Result<(LinearWeight, LinearWeight)> {
+        let v: Vec<f32> = randn(&mut self.rng, m * k, std).iter().map(|&x| round_bf16(x)).collect();
+        let mut q = Vec::with_capacity(m * k);
+        let mut sc = Vec::with_capacity(m * k / group);
+        for g in v.chunks_exact(group) {
+            let s = g.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0;
+            sc.push(s);
+            q.extend(g.iter().map(|&x| if s > 0.0 { ((x / s).round().clamp(-127.0, 127.0) as i8) as u8 } else { 0 }));
+        }
+        let mk = |be: &dyn Backend| -> Result<LinearWeight> {
+            Ok(LinearWeight::Quant { w: be.upload(HostData::U8(&q), &[m, k])?, scale: be.upload(HostData::F32(&sc), &[m, k / group])?, bits: 8, group, cols: k })
+        };
+        Ok((mk(self.a)?, mk(self.b)?))
+    }
+
     /// A random NVFP4 weight `[m, k]` for both backends.
     fn fp4(&mut self, m: usize, k: usize) -> Result<(LinearWeight, LinearWeight)> {
         let bytes: Vec<u8> = (0..m * k / 2).map(|_| self.rng.next_u64() as u8).collect();
@@ -586,6 +604,9 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
             c.compare(&format!("moe nvfp4 + fp8 down {rows} rows vs ref"), c.a.moe(&xa, &m48[0].params()), c.b.moe(&xb, &m48[1].params()), true);
         }
         c.lenient = false;
+        // int8 dense matrices, one scale per 32 columns (nvfp4-mixed-halo-q8):
+        // linear for decode and prompt sizes, then the fused ops; added last
+        nvfp4_dense(&mut c, candidate.as_ref(), Dense::Int8)?;
     }
 
     Ok(c.out)
@@ -605,24 +626,28 @@ fn dense_fp4_refused(e: &crate::error::Error) -> bool {
 /// blocks and with one scale for the whole matrix) and the mixed set.
 fn nvfp4_dense(c: &mut Ctx, candidate: &dyn Backend, mode: Dense) -> Result<()> {
     let mixed = mode == Dense::Mixed;
-    let tag = if mixed { "fp8 mixed dense" } else { "nvfp4 dense" };
+    let int8 = mode == Dense::Int8;
+    let tag = if int8 { "int8 dense" } else if mixed { "fp8 mixed dense" } else { "nvfp4 dense" };
     let mut refused = None;
     for (rows, k, m) in [(1usize, 512usize, 384usize), (3, 1024, 200), (8, 256, 256), (40, 512, 200), (130, 256, 96)] {
         let (xa, xb) = c.bf(&[rows, k], 1.0)?;
         let whole = mixed && rows == 3;
         let (fa, fb) = match (mixed, whole) {
+            _ if int8 => c.int8_std(m, k, 0.05, if rows == 3 { 64 } else { 32 })?,
             (false, _) => c.fp4(m, k)?,
             (true, false) => c.fp8_std(m, k, 0.05, [128, 128])?,
             (true, true) => c.fp8_std(m, k, 0.05, [m, k])?,
         };
         let kind = match (mixed, whole) {
+            _ if int8 && rows == 3 => "int8 g64",
+            _ if int8 => "int8 g32",
             (false, _) => "nvfp4",
             (true, false) => "fp8 128x128",
             (true, true) => "fp8 one scale",
         };
         let name = format!("linear {kind} {rows}x{k}->{m}");
         match c.a.linear(&xa, &fa) {
-            Err(e) if dense_fp4_refused(&e) => {
+            Err(e) if dense_fp4_refused(&e) || (int8 && e.message.contains("not supported")) => {
                 refused = Some(e.message.clone());
                 c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
             }
@@ -634,11 +659,11 @@ fn nvfp4_dense(c: &mut Ctx, candidate: &dyn Backend, mode: Dense) -> Result<()> 
         }
     }
     if let Some(msg) = refused {
-        c.out.push(OpResult { op: if mixed { "fused ops with fp8 mixed dense weights".into() } else { "fused ops with NVFP4 dense weights".into() }, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(msg) });
+        c.out.push(OpResult { op: format!("fused ops with {tag} weights"), elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(msg) });
         return Ok(());
     }
     let composed = Composed(candidate);
-    let seed = if mixed { 0x4d49_5838 } else { 0x4e56_4634 };
+    let seed = if int8 { 0x4938_4733 } else if mixed { 0x4d49_5838 } else { 0x4e56_4634 };
     let mut strict = Ctx { a: candidate, b: &composed, rng: Rng::new(seed), quants: 0, out: Vec::new(), lenient: false };
     let fx = FusedSet::build(&mut strict, mode)?;
     for rows in [1usize, 3, 12] {
@@ -933,6 +958,9 @@ enum Dense {
     /// DeltaNet qkv/z/out and attention q/k/v in FP8 (128 x 128 blocks), the
     /// experts and the shared expert in NVFP4, the rest bf16
     Mixed,
+    /// SAIT's `nvfp4-mixed-halo-q8`: the matrices `Mixed` puts in FP8 in
+    /// int8 instead, one scale per 32 columns of a row
+    Int8,
 }
 
 impl FusedSet {
@@ -958,6 +986,7 @@ impl FusedSet {
             match mode {
                 Dense::Fp4 => c.fp4_std(m, k, sc),
                 Dense::Mixed => c.fp8_std(m, k, sc, [128, 128]),
+                Dense::Int8 => c.int8_std(m, k, sc, 32),
                 Dense::Bf16 => lin(c, m, k, sc),
             }
         };
