@@ -439,7 +439,7 @@ fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, draft: Option<&LinearWei
         }
         return Ok(None);
     };
-    if lim == 0 || lim + tail >= vocab {
+    if lim == 0 || lim.saturating_add(tail) >= vocab {
         return Ok(None);
     }
     let rows = lim + tail;

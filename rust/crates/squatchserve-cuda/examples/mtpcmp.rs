@@ -50,8 +50,8 @@ struct Total {
     tokens: usize,
     seconds: f64,
     steps: usize,
-    checked: [usize; 8],
-    kept: [usize; 8],
+    checked: [usize; squatchserve_core::spec::MAX_DRAFTS],
+    kept: [usize; squatchserve_core::spec::MAX_DRAFTS],
     draft_s: f64,
     verify_s: f64,
     same: usize,
@@ -131,7 +131,7 @@ fn main() {
             ];
             if let Some(s) = &r.spec {
                 t.steps += s.steps;
-                for j in 0..8 {
+                for j in 0..s.checked_at.len().min(t.checked.len()) {
                     t.checked[j] += s.checked_at[j];
                     t.kept[j] += s.kept_at[j];
                 }

@@ -259,9 +259,10 @@ pub struct GenResult {
     pub accepted: usize,
     /// Drafting steps run (0 without drafting).
     pub draft_steps: usize,
-    /// MTP while the request ran alone: the decoder's own counts (each draft
-    /// position checked and kept, seconds drafting and verifying); None
-    /// otherwise.
+    /// Drafting (MTP or DFlash2) while the request ran alone, start to end:
+    /// the decoder's own counts (each draft position checked and kept,
+    /// seconds drafting and verifying); None otherwise (also when it was
+    /// switched to plain decoding when other requests joined).
     pub spec: Option<crate::spec::SpecStats>,
 }
 
@@ -1192,6 +1193,8 @@ fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize, max_b
             if let Run::Mtp(d) = run {
                 let mut st = d.into_state();
                 st.set_limit(l.a.s.ids.len() + l.a.s.max_tokens + 8);
+                // the decoder's stats cover only part of this request now
+                l.a.s.spec = None;
                 l.a.run = Run::Plain(st);
             }
             if l.a.logits.is_none() && l.a.input.is_none() {
