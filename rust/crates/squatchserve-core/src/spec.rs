@@ -284,6 +284,12 @@ pub struct MtpDecoder<'a> {
     /// at the step, once the sampler has seen the tokens before it).
     q1: Vec<f32>,
     mh_last: Option<Tensor>,
+    /// Confidence-gated drafting (SQUATCHSERVE_MTP_CONF=τ, greedy only): a
+    /// draft after the first is made only when the head gave the one
+    /// before it probability ≥ τ (0: off, always `k` drafts). `p1`: the
+    /// head's probability of `d1`.
+    conf: f32,
+    p1: f32,
     pub stats: SpecStats,
     /// Adaptive drafting: estimated chance that draft j is kept when the
     /// ones before it were, and each step size's relative cost.
@@ -301,6 +307,13 @@ pub struct MtpDecoder<'a> {
     probe_gap: usize,
 }
 
+/// SQUATCHSERVE_MTP_CONF=τ (0 < τ < 1): confidence-gated greedy drafting
+/// (see `MtpDecoder::conf`); unset or anything else: off. Read once.
+fn conf_threshold() -> f32 {
+    static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("SQUATCHSERVE_MTP_CONF").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|&t| t > 0.0 && t < 1.0).unwrap_or(0.0))
+}
+
 /// Most plain steps between draft head catch-ups (the stretch buffer's rows).
 const PLAIN_CAP: usize = PROBE_GAP_MAX;
 
@@ -315,6 +328,7 @@ impl<'a> MtpDecoder<'a> {
         let mut keep = [0.5f32; MAX_DRAFTS];
         keep[0] = 0.75;
         let k = if opts.adaptive { best_drafts(&keep, &costs, opts.max_drafts).max(1) } else { opts.max_drafts };
+        let conf = if opts.sampled { 0.0 } else { conf_threshold() };
         Ok(MtpDecoder {
             model,
             st: model.new_state(capacity)?,
@@ -329,6 +343,8 @@ impl<'a> MtpDecoder<'a> {
             d1: 0,
             q1: Vec::new(),
             mh_last: None,
+            conf,
+            p1: 1.0,
             stats: SpecStats::default(),
             keep,
             seen: [0; MAX_DRAFTS],
@@ -376,6 +392,10 @@ impl<'a> MtpDecoder<'a> {
             } else if self.opts.sampled {
                 let (lg, mh) = self.model.mtp_step_logits(&mut self.ms, &hs, &ids, p0)?;
                 self.q1 = lg;
+                mh
+            } else if self.conf > 0.0 {
+                let (d1, p1, mh) = self.model.mtp_step_last_conf(&mut self.ms, &hs, &ids, p0)?;
+                (self.d1, self.p1) = (d1, p1);
                 mh
             } else {
                 let (d1, mh) = self.model.mtp_step_last(&mut self.ms, &hs, &ids, p0)?;
@@ -434,11 +454,24 @@ impl<'a> MtpDecoder<'a> {
         let mut mh_last = self.mh_last.take().ok_or_else(|| Error::invalid("MtpDecoder::step before start"))?;
         let t = Instant::now();
         let mut d = vec![self.d1];
+        let mut p = self.p1;
         for j in 1..k {
-            let (dj, h2) = model.mtp_step_last(&mut self.ms, &mh_last, &[d[j - 1]], self.m + j - 1)?;
+            // gated: draft j+1 only if the head was sure enough of draft j
+            if self.conf > 0.0 && p < self.conf {
+                break;
+            }
+            let (dj, h2) = if self.conf > 0.0 {
+                let (dj, pj, h2) = model.mtp_step_last_conf(&mut self.ms, &mh_last, &[d[j - 1]], self.m + j - 1)?;
+                p = pj;
+                (dj, h2)
+            } else {
+                model.mtp_step_last(&mut self.ms, &mh_last, &[d[j - 1]], self.m + j - 1)?
+            };
             d.push(dj);
             mh_last = h2;
         }
+        // the drafts this step offers (fewer than k when the gate stopped it)
+        let k = d.len();
         self.stats.draft_s += t.elapsed().as_secs_f64();
         let t = Instant::now();
         let mut batch = vec![self.x];
@@ -456,7 +489,13 @@ impl<'a> MtpDecoder<'a> {
         // the draft head catches up on the kept positions
         let t = Instant::now();
         let hk = rows(model, &hs, 0, a + 1)?;
-        let (d1, mh) = model.mtp_step_last(&mut self.ms, &hk, &out, self.m)?;
+        let (d1, mh) = if self.conf > 0.0 {
+            let (d1, p1, mh) = model.mtp_step_last_conf(&mut self.ms, &hk, &out, self.m)?;
+            self.p1 = p1;
+            (d1, mh)
+        } else {
+            model.mtp_step_last(&mut self.ms, &hk, &out, self.m)?
+        };
         self.d1 = d1;
         self.mh_last = Some(rows(model, &mh, a, 1)?);
         self.stats.draft_s += t.elapsed().as_secs_f64();
@@ -546,6 +585,10 @@ impl<'a> MtpDecoder<'a> {
         let mh = if self.opts.sampled {
             let (lg, mh) = model.mtp_step_logits(&mut self.ms, &hs, &tids, p0)?;
             self.q1 = lg;
+            mh
+        } else if self.conf > 0.0 {
+            let (d1, p1, mh) = model.mtp_step_last_conf(&mut self.ms, &hs, &tids, p0)?;
+            (self.d1, self.p1) = (d1, p1);
             mh
         } else {
             let (d1, mh) = model.mtp_step_last(&mut self.ms, &hs, &tids, p0)?;

@@ -73,6 +73,10 @@ pub struct Shared {
     pub coopmat: bool,
     /// f16 subnormals are kept (shaderDenormPreserveFloat16)
     pub f16_denorms: bool,
+    /// Packed 4 x int8 dot products (shaderIntegerDotProduct) are enabled and
+    /// done in hardware: the int8-activation GGUF kernels (`*x_*`, `quant_x8`)
+    /// exist only then. SQUATCHSERVE_VK_INT_DOT=0 turns them off.
+    pub int_dot: bool,
     /// (memory, buffer) pairs whose last user is gone; freed at the next full
     /// wait, when the GPU is known to be done with them.
     graveyard: Mutex<Vec<(vk::DeviceMemory, vk::Buffer)>>,
@@ -354,6 +358,11 @@ impl Gpu {
                     })
             };
 
+            // Packed int8 dot products in hardware (RDNA3: v_dot4_i32_iu8).
+            let int_dot = f13.shader_integer_dot_product != 0
+                && sp13.integer_dot_product4x8_bit_packed_signed_accelerated != 0
+                && std::env::var("SQUATCHSERVE_VK_INT_DOT").map_or(true, |v| v != "0");
+
             // A compute queue.
             let qprops = instance.get_physical_device_queue_family_properties(pdev);
             let Some(qfam) = qprops.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)) else {
@@ -371,7 +380,7 @@ impl Gpu {
                 .shader_int8(true)
                 .shader_float16(f12.shader_float16 != 0)
                 .host_query_reset(f12.host_query_reset != 0);
-            let mut e13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
+            let mut e13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true).shader_integer_dot_product(int_dot);
             let mut ecm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             let exts = [ash::khr::cooperative_matrix::NAME.as_ptr()];
             let dci = vk::DeviceCreateInfo::default()
@@ -444,6 +453,7 @@ impl Gpu {
                 max_groups: props.limits.max_compute_work_group_count,
                 coopmat,
                 f16_denorms: sp12.shader_denorm_preserve_float16 != 0,
+                int_dot,
                 graveyard: Mutex::new(Vec::new()),
             });
             let d = &sh.dev;
@@ -462,7 +472,7 @@ impl Gpu {
             };
             let mut pipes = HashMap::new();
             for &(pname, spv) in shaders {
-                if pname.starts_with("gemm_cm") && !coopmat {
+                if (pname.starts_with("gemm_cm") && !coopmat) || (crate::is_int8_kernel(pname) && !int_dot) {
                     continue;
                 }
                 pipes.insert(pname, make_pipeline(d, pname, spv)?);

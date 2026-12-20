@@ -18,6 +18,8 @@ pub const KERNELS: &[&str] = &[
     "gemm_t64d", "moe_count", "moe_plan", "moe_scatter", "flash_attn",
     "gemm_cm", "gemm_cmq", "gemm_cmg", "gemm_cmd", "row_scale", "block_scale",
     "ggq80_n1", "ggq80_n2", "ggq80_n4", "ggq80_n8", "ggq4k_n1", "ggq4k_n2", "ggq4k_n4", "ggq4k_n8", "ggq5k_n1", "ggq5k_n2", "ggq5k_n4", "ggq5k_n8", "ggq6k_n1", "ggq6k_n2", "ggq6k_n4", "ggq6k_n8", "ggiq4xs_n1", "ggiq4xs_n2", "ggiq4xs_n4", "ggiq4xs_n8", "ggq80_route", "ggq4k_route", "ggq5k_route", "ggq6k_route", "ggiq4xs_route",
+    "moe_groups", "ggq80_routeg", "ggq4k_routeg", "ggq5k_routeg", "ggq6k_routeg", "ggiq4xs_routeg",
+    "quant_x8", "ggq80x_n1", "ggq80x_n2", "ggq80x_n4", "ggq80x_n8", "ggq80x_route", "ggq80x_routeg", "ggq4kx_n1", "ggq4kx_n2", "ggq4kx_n4", "ggq4kx_n8", "ggq4kx_route", "ggq4kx_routeg", "ggq5kx_n1", "ggq5kx_n2", "ggq5kx_n4", "ggq5kx_n8", "ggq5kx_route", "ggq5kx_routeg", "ggq6kx_n1", "ggq6kx_n2", "ggq6kx_n4", "ggq6kx_n8", "ggq6kx_route", "ggq6kx_routeg", "ggiq4xsx_n1", "ggiq4xsx_n2", "ggiq4xsx_n4", "ggiq4xsx_n8", "ggiq4xsx_route", "ggiq4xsx_routeg",
 ];
 
 fn main() {

@@ -33,6 +33,8 @@ include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 const GEMV_MAX_ROWS: usize = 8;
 /// Routes up to which `moe_experts` reads the experts one route at a time.
 const ROUTE_GEMV_MAX: usize = 64;
+// moe_groups and the `_routeg` kernels hold a whole verify call's routes in 64 slots
+const _: () = assert!(ROUTE_GEMV_MAX <= 64);
 
 pub struct VulkanBackend {
     gpu: Gpu,
@@ -53,6 +55,9 @@ struct Indep {
     /// The last matrix-vector dispatch recorded in the run: its input
     /// (address, rows) and `Gpu::recordings` just after it.
     last: Option<((u64, usize), u64)>,
+    /// int8 forms of the run's inputs (`quant_x`), kept to the run's end
+    /// (handing one back mid-run would change `gives`).
+    xq: Vec<((u64, usize, usize), Tensor)>,
 }
 
 /// How a bf16 weight is held exactly in f16 for the matrix units.
@@ -136,6 +141,56 @@ fn gguf_threads_per_row(k: usize) -> usize {
     static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let d = *D.get_or_init(|| std::env::var("SQUATCHSERVE_GGUF_TPR_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
     (k / 32 / d).next_power_of_two().clamp(1, 256)
+}
+
+/// The verify step's DeltaNet states recorded in the pass (`deltanet_ckpt`)
+/// instead of a replay at rollback; off with SQUATCHSERVE_VK_NATIVE_CKPT=0.
+fn native_ckpt() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("SQUATCHSERVE_VK_NATIVE_CKPT").map_or(true, |v| v != "0"))
+}
+
+/// Grouped expert kernels for short verify calls (`_routeg`); off with
+/// SQUATCHSERVE_GROUPED_EXPERTS=0 (for comparisons).
+fn grouped_experts() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("SQUATCHSERVE_GROUPED_EXPERTS").map_or(true, |v| v != "0"))
+}
+
+/// Where the GGUF matrix products take x as int8 (8-bit levels, one scale
+/// per 32 values, `quant_x8`) and multiply in int8 (packed dot products):
+/// SQUATCHSERVE_VK_INT8 = a comma list of `q80` (dense Q8_0 linears),
+/// `kdense` (dense K-quant and IQ4_XS linears), `experts` (routed experts),
+/// or `all` / `off`. The stored weights are the same either way.
+#[derive(Clone, Copy, Debug, Default)]
+struct Int8Parts {
+    q80: bool,
+    kdense: bool,
+    experts: bool,
+}
+
+fn int8_parts() -> Int8Parts {
+    static P: std::sync::OnceLock<Int8Parts> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let v = std::env::var("SQUATCHSERVE_VK_INT8").unwrap_or_default();
+        let mut p = Int8Parts::default();
+        for w in v.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            match w {
+                "all" => p = Int8Parts { q80: true, kdense: true, experts: true },
+                "off" | "none" => p = Int8Parts::default(),
+                "q80" => p.q80 = true,
+                "kdense" => p.kdense = true,
+                "experts" => p.experts = true,
+                other => eprintln!("squatchserve: SQUATCHSERVE_VK_INT8: unknown part {other:?} (q80, kdense, experts, all, off): ignored"),
+            }
+        }
+        p
+    })
+}
+
+/// The int8-activation kernels (need shaderIntegerDotProduct).
+pub(crate) fn is_int8_kernel(name: &str) -> bool {
+    name == "quant_x8" || ["ggq80x_", "ggq4kx_", "ggq5kx_", "ggq6kx_", "ggiq4xsx_"].iter().any(|p| name.starts_with(p))
 }
 
 /// The kernel-name stem of a GGUF block type with GPU kernels.
@@ -257,6 +312,31 @@ impl VulkanBackend {
         let numel: usize = shape.iter().product();
         let b = self.gpu.alloc(numel * dsize(dtype), pooled)?;
         Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
+    }
+
+    /// `delta_rule`, optionally recording the state after each token but
+    /// the last into `ck` (f32 `[n-1, hv·dk·dv]`).
+    #[allow(clippy::too_many_arguments)]
+    fn delta_rule_ck(&self, qkv: &Tensor, g: &Tensor, beta: &Tensor, state: &Tensor, hk: usize, hv: usize, dk: usize, dv: usize, ck: Option<&Tensor>) -> Result<Tensor> {
+        let (n, c) = shape2(qkv);
+        if dk != 128 || dv > 128 || dv == 0 {
+            return Err(Error::backend(format!("the Vulkan delta-rule kernel supports key head size 128 and value heads up to 128 (got {dk}, {dv})")));
+        }
+        if hk == 0 || !hv.is_multiple_of(hk) || c != 2 * hk * dk + hv * dv || state.numel() != hv * dk * dv {
+            return Err(Error::backend("delta_rule: shapes don't fit"));
+        }
+        if let Some(t) = ck {
+            if n == 0 || t.dtype != DType::F32 || t.numel() != (n - 1) * state.numel() {
+                return Err(Error::backend("delta_rule: checkpoint shape doesn't fit"));
+            }
+        }
+        let out = self.act(&[n, hv * dv])?;
+        self.launch(
+            "delta_rule_128",
+            (hv as u32, 1, 1),
+            &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(qkv)?), Arg::P(self.ptr(g)?), Arg::P(self.ptr(beta)?), Arg::P(self.ptr(state)?), Arg::U(n as u32), Arg::U(hk as u32), Arg::U(hv as u32), Arg::U(dv as u32), match ck { Some(t) => Arg::P(self.ptr(t)?), None => Arg::U(0) }],
+        )?;
+        Ok(out)
     }
 
     fn act(&self, shape: &[usize]) -> Result<Tensor> {
@@ -392,10 +472,51 @@ impl VulkanBackend {
         )
     }
 
+    /// x (bf16 [n, cols], cols % 32 == 0) as int8 pieces for the `*x_*`
+    /// kernels: (address, the buffer, which the caller keeps alive to the
+    /// dispatch, whether it was just written (the next reader needs a
+    /// barrier)). In an `independent_linears` run on this thread, while the
+    /// last dispatch was a matrix product reading x (`gemv_skip`), an earlier
+    /// form of the same x is reused: nothing wrote x since, and its writer is
+    /// ordered by that dispatch's barrier.
+    fn quant_x(&self, x: u64, n: usize, cols: usize) -> Result<(u64, Option<Tensor>, bool)> {
+        if n == 0 {
+            return Err(Error::backend("quant_x: no rows"));
+        }
+        if !cols.is_multiple_of(32) {
+            return Err(Error::backend("quant_x: rows must be a multiple of 32 wide"));
+        }
+        if (n * cols / 32).checked_mul(40).is_none_or(|b| b > u32::MAX as usize) {
+            return Err(Error::backend("quant_x: input too large for the kernel's 32-bit offsets"));
+        }
+        let key = (x, n, cols);
+        let skip = self.gemv_skip(x, n);
+        if skip && let Ok(g) = self.indep.lock() && let Some(r) = g.as_ref() && let Some((_, t)) = r.xq.iter().find(|(k, _)| *k == key) {
+            return Ok((self.ptr(t)?, Some(t.clone()), false));
+        }
+        let pieces = n * cols / 32;
+        let t = self.new_tensor(DType::F32, &[pieces * 10], true)?;
+        let tp = self.ptr(&t)?;
+        self.gpu.dispatch_ordered("quant_x8", grid2(pieces.div_ceil(64)), &[Arg::P(tp), Arg::P(x), Arg::U(n as u32), Arg::U(cols as u32)], !skip)?;
+        let mut g = self.indep.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = g.as_mut().filter(|r| r.thread == std::thread::current().id()) {
+            r.xq.push((key, t.clone()));
+        }
+        Ok((tp, Some(t), true))
+    }
+
+    /// Whether these GGUF experts take int8 input (SQUATCHSERVE_VK_INT8 has
+    /// `experts`): the same on every path (decode, verify, prompt), so a row
+    /// gets the same result alone or in a batch.
+    fn experts_int8(&self, pe: &PackedExperts) -> bool {
+        int8_parts().experts && self.gpu.sh.int_dot && pe.gguf.iter().all(|t| t.is_some()) && pe.hidden.is_multiple_of(32) && pe.inter.is_multiple_of(32)
+    }
+
     /// One matrix-vector product per route with packed experts (FP8 or int4):
     /// `which` 0 gate, 1 up, 2 down.
     #[allow(clippy::too_many_arguments)]
-    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, ordered: bool) -> Result<()> {
+    /// With `int8`, `x` is `quant_x`'s form of the input (x_cols wide).
+    fn expert_gemv(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, routes: usize, ordered: bool, plan: Option<u64>, int8: bool) -> Result<()> {
         if routes == 0 {
             return Ok(());
         }
@@ -406,12 +527,27 @@ impl VulkanBackend {
         };
         if let Some(ty) = pe.gguf[which] {
             let stem = gguf_kernel(ty).expect("packed GGUF experts have kernels");
+            if int8 && (!x_cols.is_multiple_of(32) || k > x_cols) {
+                return Err(Error::backend("expert_gemv: int8 input rows must be a multiple of 32 wide and hold k values"));
+            }
+            let stem = if int8 { format!("{stem}x") } else { stem.to_string() };
             let rb = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv: GGUF rows of this size have no kernel"))?;
             if !x_cols.is_multiple_of(8) {
                 return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
             }
             let tpr = gguf_threads_per_row(k);
             let r = 256 / tpr;
+            // A short verify call (routes of 2..8 tokens): one workgroup per
+            // expert in use, reading its weights once for every row routed
+            // to it (the `_routeg` kernels; same sums as one per route).
+            if let Some(plan) = plan.filter(|_| routes <= ROUTE_GEMV_MAX) {
+                return self.gpu.dispatch_ordered(
+                    &format!("{stem}_routeg"),
+                    (m.div_ceil(r) as u32, routes as u32, 1),
+                    &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(tpr as u32), Arg::P(plan)],
+                    ordered,
+                );
+            }
             // at most 65535 routes a dispatch (the grid's y limit); later
             // chunks write other rows of `out`: no barrier between them
             let mut s = 0;
@@ -426,6 +562,9 @@ impl VulkanBackend {
                 s += c;
             }
             return Ok(());
+        }
+        if int8 {
+            return Err(Error::backend("expert_gemv: int8 input is for GGUF experts only"));
         }
         let q = pe.quant_of(which);
         if q.0 == 0 {
@@ -767,6 +906,11 @@ impl VulkanBackend {
                 if !wp.is_multiple_of(16) {
                     return Err(Error::backend("linear: GGUF weight not 16-byte aligned"));
                 }
+                // int8 activations (SQUATCHSERVE_VK_INT8): x as quant_x8 pieces
+                let parts = int8_parts();
+                let int8 = self.gpu.sh.int_dot && n > 0 && k.is_multiple_of(32) && if *ty == GgmlType::Q8_0 { parts.q80 } else { parts.kdense };
+                let xq = if int8 { Some(self.quant_x(x, n, k)?) } else { None };
+                let stem = if int8 { format!("{stem}x") } else { stem.to_string() };
                 // up to 8 rows per dispatch (the prompt: chunks of 8)
                 let (e, fused) = Self::epi_or_none(epi);
                 let mut t = 0;
@@ -778,10 +922,23 @@ impl VulkanBackend {
                         3 | 4 => "n4",
                         _ => "n8",
                     };
-                    let (xc, yc) = (x + (t * k * 2) as u64, y + (t * m * 2) as u64);
+                    let xc = match &xq {
+                        Some(q) => q.0 + (t * k / 32 * 40) as u64,
+                        None => x + (t * k * 2) as u64,
+                    };
+                    let yc = y + (t * m * 2) as u64;
                     let mut args = vec![Arg::P(yc), Arg::P(xc), Arg::P(wp), Arg::U(c as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(tpr as u32)];
                     args.extend(e);
-                    if n <= GEMV_MAX_ROWS {
+                    if xq.as_ref().is_some_and(|q| q.2) {
+                        // x's int8 form was just written: a barrier first,
+                        // then (one dispatch, or the first of the prompt's
+                        // chunks) recorded as a product reading x, so later
+                        // products on x in the run may skip theirs
+                        self.gpu.dispatch_ordered(&format!("{stem}_{name}"), grid2(m.div_ceil(r)), &args, t == 0)?;
+                        if n <= GEMV_MAX_ROWS {
+                            self.gemv_recorded(x, n);
+                        }
+                    } else if n <= GEMV_MAX_ROWS {
                         self.dispatch_gemv(&format!("{stem}_{name}"), grid2(m.div_ceil(r)), &args, x, n)?;
                     } else {
                         // chunks after the first touch other rows: no barrier
@@ -856,7 +1013,7 @@ impl Backend for VulkanBackend {
     /// be skipped (see `gemv_skip`). Closing always forgets the run.
     fn independent_linears(&self, on: bool) {
         let mut g = self.indep.lock().unwrap_or_else(|e| e.into_inner());
-        *g = on.then(|| Indep { thread: std::thread::current().id(), gives: self.gpu.pool_gives(), last: None });
+        *g = on.then(|| Indep { thread: std::thread::current().id(), gives: self.gpu.pool_gives(), last: None, xq: Vec::new() });
     }
 
     /// GPU time inside kernels since the last call (and since the last
@@ -941,6 +1098,15 @@ impl Backend for VulkanBackend {
         let b = self.gpu.alloc(bytes.len(), false)?;
         self.gpu.write(&b, &bytes)?;
         Ok(Tensor::new(dtype, v.shape.clone(), Arc::new(b)))
+    }
+
+    /// Uninitialized (the trait's contract, as on CUDA): every caller writes
+    /// all of it before reading. Pooled like `zeros`' small buffers.
+    fn empty(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
+        let numel: usize = shape.iter().product();
+        let bytes = numel * dsize(dtype);
+        let b = self.gpu.alloc(bytes, bytes < (64 << 20))?;
+        Ok(Tensor::new(dtype, shape.to_vec(), Arc::new(b)))
     }
 
     fn zeros(&self, dtype: DType, shape: &[usize]) -> Result<Tensor> {
@@ -1296,20 +1462,60 @@ impl Backend for VulkanBackend {
     }
 
     fn delta_rule(&self, qkv: &Tensor, g: &Tensor, beta: &Tensor, state: &Tensor, hk: usize, hv: usize, dk: usize, dv: usize) -> Result<Tensor> {
-        let (n, c) = shape2(qkv);
-        if dk != 128 || dv > 128 || dv == 0 {
-            return Err(Error::backend(format!("the Vulkan delta-rule kernel supports key head size 128 and value heads up to 128 (got {dk}, {dv})")));
+        self.delta_rule_ck(qkv, g, beta, state, hk, hv, dk, dv, None)
+    }
+
+    /// A DeltaNet verify step that records each token's states in the same
+    /// pass (the delta-rule kernel writes them; the conv states are copies
+    /// of the old state and the inputs), so a rollback is two copies a
+    /// layer instead of a replay. The same ops as `fused::deltanet`.
+    fn deltanet_ckpt(&self, x: &Tensor, p: &squatchserve_core::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor, conv_ck: &Tensor, rec_ck: &Tensor) -> Result<Tensor> {
+        let n = x.rows();
+        let (hist, c) = (conv_state.rows(), conv_state.cols());
+        if n == 0 || rec_ck.rows() + 1 != n || rec_ck.numel() != (n - 1) * rec_state.numel() || conv_ck.rows() != (n - 1) * hist || conv_ck.cols() != c || rec_ck.dtype != DType::F32 || conv_ck.dtype != conv_state.dtype {
+            return Err(Error::backend("deltanet_ckpt: checkpoint shapes don't fit"));
         }
-        if hk == 0 || !hv.is_multiple_of(hk) || c != 2 * hk * dk + hv * dv || state.numel() != hv * dk * dv {
-            return Err(Error::backend("delta_rule: shapes don't fit"));
+        if conv_state.dtype != DType::BF16 || rec_state.dtype != DType::F32 || p.dk != 128 || p.dv == 0 || p.dv > 128 {
+            // the Vulkan conv and delta-rule kernels have no other shapes (the generic
+            // one-token-at-a-time version would run the same kernels)
+            return Err(Error::backend("deltanet_ckpt: the Vulkan kernels need a bf16 conv state, an f32 state and key heads of 128"));
         }
-        let out = self.act(&[n, hv * dv])?;
-        self.launch(
-            "delta_rule_128",
-            (hv as u32, 1, 1),
-            &[Arg::P(self.ptr(&out)?), Arg::P(self.ptr(qkv)?), Arg::P(self.ptr(g)?), Arg::P(self.ptr(beta)?), Arg::P(self.ptr(state)?), Arg::U(n as u32), Arg::U(hk as u32), Arg::U(hv as u32), Arg::U(dv as u32)],
-        )?;
-        Ok(out)
+        // the four projections as `fused::deltanet` issues them (ordering
+        // between them relaxed; switched back however they end)
+        struct Close<'a>(&'a VulkanBackend);
+        impl Drop for Close<'_> {
+            fn drop(&mut self) {
+                self.0.independent_linears(false);
+            }
+        }
+        self.independent_linears(true);
+        let close = Close(self);
+        let proj = (|| -> Result<(Tensor, Tensor, Tensor, Tensor)> { Ok((self.linear(x, p.in_qkv)?, self.linear(x, p.in_z)?, self.linear(x, p.in_b)?, self.linear(x, p.in_a)?)) })();
+        drop(close);
+        let (qkv_in, z, b, a) = proj?;
+        let (g, beta) = self.deltanet_gates(&a, &b, p.a_log, p.dt_bias)?;
+        if qkv_in.cols() != c {
+            return Err(Error::backend("deltanet_ckpt: conv state doesn't match the projection"));
+        }
+        // the conv state after token t (t < n-1), from the state before the step
+        if hist > 0 {
+            let ccp = self.ptr(conv_ck)?;
+            for t in 0..n - 1 {
+                self.launch(
+                    "conv_state_next",
+                    grid_for(hist * c),
+                    &[Arg::P(ccp + (t * hist * c * 2) as u64), Arg::P(self.ptr(&qkv_in)?), Arg::P(self.ptr(conv_state)?), Arg::U((t + 1) as u32), Arg::U(c as u32), Arg::U(hist as u32)],
+                )?;
+            }
+        }
+        let qkv = self.conv1d_causal(&qkv_in, p.conv, conv_state, 1, true)?;
+        let o = self.delta_rule_ck(&qkv, &g, &beta, rec_state, p.hk, p.hv, p.dk, p.dv, Some(rec_ck))?;
+        let o = self.gated_rms_norm(&o, &z, p.norm, p.dv, p.eps)?;
+        self.linear(&o, p.out)
+    }
+
+    fn native_deltanet_ckpt(&self) -> bool {
+        native_ckpt()
     }
 
     fn rope(&self, x: &Tensor, positions: &[u32], head_dim: usize, rot_dim: usize, inv_freq: &[f32]) -> Result<Tensor> {
@@ -1485,10 +1691,15 @@ impl Backend for VulkanBackend {
             let expb = self.stage(&bytes_u32(&exps))?;
             let ident: Vec<u32> = (0..r as u32).collect();
             let identb = self.stage(&bytes_u32(&ident))?;
-            self.expert_gemv(pe, 0, g.addr(), self.ptr(x)?, d, rowb, expb, r, true)?;
-            self.expert_gemv(pe, 1, u.addr(), self.ptr(x)?, d, rowb, expb, r, true)?;
+            let int8 = self.experts_int8(pe);
+            let xq = if int8 { Some(self.quant_x(self.ptr(x)?, x.rows(), d)?) } else { None };
+            let xp = xq.as_ref().map_or(self.ptr(x)?, |q| q.0);
+            self.expert_gemv(pe, 0, g.addr(), xp, d, rowb, expb, r, true, None, int8)?;
+            self.expert_gemv(pe, 1, u.addr(), xp, d, rowb, expb, r, true, None, int8)?;
             self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-            self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, expb, r, true)?;
+            let aq = if int8 { Some(self.quant_x(a.addr(), r, inter)?) } else { None };
+            self.expert_gemv(pe, 2, y.addr(), aq.as_ref().map_or(a.addr(), |q| q.0), inter, identb, expb, r, true, None, int8)?;
+            drop((xq, aq));
         } else {
             // Prompt reading, grouped: sort the routes by expert; one tiled
             // GEMM dispatch per projection covers every used expert.
@@ -1582,7 +1793,22 @@ impl Backend for VulkanBackend {
         let ident: Vec<u32> = (0..r as u32).collect();
         let identb = self.stage(&bytes_u32(&ident))?;
         let xp = self.ptr(x)?;
-        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r, true)?;
+        // A short verify call (2..8 tokens) with GGUF experts: group the
+        // routes by expert once (moe_groups), for all three products.
+        let plan = if grouped_experts() && r > top_k && r <= ROUTE_GEMV_MAX && pe.gguf.iter().all(|t| t.is_some()) {
+            let pl = self.gpu.alloc(r * 9 * 4, true)?;
+            self.launch("moe_groups", (1, 1, 1), &[Arg::P(pl.addr()), Arg::P(experts_p), Arg::U(r as u32)])?;
+            Some(pl)
+        } else {
+            None
+        };
+        let plan_p = plan.as_ref().map(|p| p.addr());
+        // int8 activations: x and the swiglu output as quant_x8 pieces (each
+        // written behind a barrier, read by gate / down behind theirs)
+        let int8 = self.experts_int8(pe);
+        let xq = if int8 { Some(self.quant_x(xp, n, d)?) } else { None };
+        let xp = xq.as_ref().map_or(xp, |q| q.0);
+        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r, true, plan_p, int8)?;
         // No barrier before up: it reads what gate reads (x and the route
         // table, both written before gate's barrier; the weights) and writes
         // only u, allocated before gate's barrier; gate writes only g. Its
@@ -1591,9 +1817,11 @@ impl Backend for VulkanBackend {
         // fix-up here, and gate and up on the same kernel path).
         // (Another thread's work recorded in between is ordered by its own
         // barrier and touches none of these.)
-        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, false)?;
+        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, false, plan_p, int8)?;
         self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r, true)?;
+        let aq = if int8 { Some(self.quant_x(a.addr(), r, inter)?) } else { None };
+        self.expert_gemv(pe, 2, y.addr(), aq.as_ref().map_or(a.addr(), |q| q.0), inter, identb, experts_p, r, true, plan_p, int8)?;
+        drop((xq, aq));
         let out = self.act(&[n, d])?;
         self.launch(
             "moe_combine_fixed",
