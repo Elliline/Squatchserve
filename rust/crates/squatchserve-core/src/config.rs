@@ -183,8 +183,8 @@ impl Qwen4Config {
                         return Err(Error::model("bad weight_block_size"));
                     }
                     Some([
-                        b[0].as_i64().filter(|v| *v > 0).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
-                        b[1].as_i64().filter(|v| *v > 0).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
+                        b[0].as_i64().filter(|v| *v > 0 && *v <= 1 << 20).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
+                        b[1].as_i64().filter(|v| *v > 0 && *v <= 1 << 20).ok_or_else(|| Error::model("bad weight_block_size"))? as usize,
                     ])
                 }
             }

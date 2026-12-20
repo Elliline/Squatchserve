@@ -405,6 +405,12 @@ fn f8_scales_fit(s: &Tensor, f8: i32, rows: usize, cols: usize) -> bool {
     f8 & 1 == 1 && s.dtype == DType::F32 && s.shape == [grid(s0, rows), grid(s1, cols)]
 }
 
+/// A block size the packed expert kernels can take: each side from 1 to 2^20
+/// (they get it as an i32 and divide by it).
+fn block_ok(b: [usize; 2]) -> bool {
+    (1..=1 << 20).contains(&b[0]) && (1..=1 << 20).contains(&b[1])
+}
+
 /// The FP8 block if every expert's gate and up are NVFP4 and every down
 /// projection is FP8 with that one block and scales that fit it.
 fn fp4_with_fp8_down(experts: &[Expert]) -> Option<[usize; 2]> {
@@ -415,7 +421,7 @@ fn fp4_with_fp8_down(experts: &[Expert]) -> Option<[usize; 2]> {
         }
         let LinearWeight::Fp8Block { w, scale, block: b } = &e.down else { return None };
         let (m, k) = (w.shape[0], w.shape[1]);
-        if b[0] == 0 || b[1] == 0 || scale.numel() < m.div_ceil(b[0]) * k.div_ceil(b[1]) || block.is_some_and(|x| x != *b) {
+        if !block_ok(*b) || scale.dtype != DType::F32 || scale.numel() < m.div_ceil(b[0]) * k.div_ceil(b[1]) || block.is_some_and(|x| x != *b) {
             return None;
         }
         block = Some(*b);
@@ -1311,7 +1317,7 @@ impl Backend for CudaBackend {
                         // next to 128x128) runs unpacked, each weight with
                         // its own block
                         let (m, k) = (w.shape[0], w.shape[1]);
-                        let fits = |b: [usize; 2]| b[0] > 0 && b[1] > 0 && scale.numel() >= m.div_ceil(b[0]) * k.div_ceil(b[1]);
+                        let fits = |b: [usize; 2]| block_ok(b) && scale.numel() >= m.div_ceil(b[0]) * k.div_ceil(b[1]);
                         if meta.is_some_and(|(_, _, b)| b != *block) || !fits(*block) {
                             all_fp8 = false;
                         }
