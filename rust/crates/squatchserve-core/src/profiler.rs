@@ -203,6 +203,9 @@ impl Backend for ProfiledBackend {
     fn hc_read(&self, hs: &Tensor, p: &crate::fused::HcParams) -> Result<(Tensor, Option<Tensor>)> {
         self.timed(|| format!("hc_read {}", rows(hs)), || self.inner.hc_read(hs, p))
     }
+    fn hc_inject_read(&self, hyper: &Tensor, h: &Tensor, iw: &Tensor, p: &crate::fused::HcParams) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        self.timed(|| format!("hc_inject_read {}", rows(h)), || self.inner.hc_inject_read(hyper, h, iw, p))
+    }
     fn deltanet(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor) -> Result<Tensor> {
         self.timed(|| format!("deltanet {}", rows(x)), || self.inner.deltanet(x, p, conv_state, rec_state))
     }

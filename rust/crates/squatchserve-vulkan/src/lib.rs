@@ -76,6 +76,25 @@ fn cm_weight_span(f16_denorms: bool) -> u32 {
     if f16_denorms { 31 } else { 28 }
 }
 
+/// What `moe_routed_parts` leaves: a finished result, or the expert
+/// outputs still to be summed.
+enum Routed {
+    Done(Tensor),
+    Experts(RoutedExperts),
+}
+
+/// The decoding path's expert outputs `y [n·top_k, d]` (slot order) and
+/// their f32 weights at `weights`, which lie in the route table `_rt`
+/// (kept alive until the sum is recorded).
+struct RoutedExperts {
+    y: VkBuf,
+    weights: u64,
+    _rt: VkBuf,
+    n: usize,
+    d: usize,
+    top_k: usize,
+}
+
 /// Packed expert pointers for one MoE layer.
 struct PackedExperts {
     /// device addresses: gate, up, down weights and their scales, one u64 per expert each
@@ -145,6 +164,13 @@ fn gguf_threads_per_row(k: usize) -> usize {
 fn native_ckpt() -> bool {
     static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *G.get_or_init(|| std::env::var("SQUATCHSERVE_VK_NATIVE_CKPT").map_or(true, |v| v != "0"))
+}
+
+/// Fused small kernels (fewer launches, the same results): on unless
+/// SQUATCHSERVE_VK_FUSE is 0, false, off or no.
+fn fuse_on() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("SQUATCHSERVE_VK_FUSE").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
 }
 
 /// Grouped expert kernels for short verify calls (`_routeg`); off with
@@ -283,7 +309,7 @@ impl VulkanBackend {
         if dk != 128 || dv > 128 || dv == 0 {
             return Err(Error::backend(format!("the Vulkan delta-rule kernel supports key head size 128 and value heads up to 128 (got {dk}, {dv})")));
         }
-        if hk == 0 || !hv.is_multiple_of(hk) || c != 2 * hk * dk + hv * dv || state.numel() != hv * dk * dv {
+        if hk == 0 || hv == 0 || !hv.is_multiple_of(hk) || c != 2 * hk * dk + hv * dv || state.numel() != hv * dk * dv {
             return Err(Error::backend("delta_rule: shapes don't fit"));
         }
         if let Some(t) = ck {
@@ -627,6 +653,164 @@ impl VulkanBackend {
     /// routes by expert on the GPU (moe_count / moe_plan / moe_scatter),
     /// gate+up+swiglu in one grouped dispatch (`gemm_t64d`), then down, and
     /// add each token's routes in slot order.
+    /// `moe_routed` up to the weighted sum of the expert outputs: on the
+    /// decoding path (routes on the GPU, one route at a time) the expert
+    /// outputs and their weights, for `moe_combine_fixed` or `moe_tail`;
+    /// any other path's finished result.
+    fn moe_routed_parts(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Routed> {
+        let (n, d) = shape2(x);
+        let ne = logits.cols();
+        let packed = experts.packed.as_ref().and_then(|p| p.downcast_ref::<PackedExperts>());
+        let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
+        let Some(pe) = packed.filter(|_| gpu_ok) else {
+            // anything unusual: the host routing of the default
+            let l = self.to_host_f32(logits)?;
+            let routes = squatchserve_core::model::route(&l, n, ne, top_k, normalize);
+            return Ok(Routed::Done(self.moe_experts(x, &routes, experts)?));
+        };
+        if pe.hidden != d {
+            return Err(Error::backend("moe: hidden size doesn't match the experts"));
+        }
+        // Route on the GPU: experts | weights | rows, one entry per (token, slot).
+        let r = n * top_k;
+        let rt = self.gpu.alloc(r * 12, true)?;
+        self.launch(
+            "moe_route",
+            (n as u32, 1, 1),
+            &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
+        )?;
+        let fast = pe.gguf[0].is_none() && d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && pe.tiled_ok(pe.quant) && pe.tiled_ok(pe.down_quant);
+        if r > ROUTE_GEMV_MAX && fast && ne <= 1024 {
+            // Prompt reading: group the routes by expert on the GPU too.
+            return Ok(Routed::Done(self.moe_prompt_gpu(x, &rt, n, ne, top_k, pe)?));
+        }
+        if r > ROUTE_GEMV_MAX {
+            // Prompt reading: bring the compact routes back (8 bytes each) and
+            // group them by expert on the host.
+            let raw = self.gpu.read(&rt, r * 8)?;
+            let word = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
+            let routes: Vec<Route> = (0..r)
+                .map(|i| Route { token: (i / top_k) as u32, slot: (i % top_k) as u32, expert: word(i), weight: f32::from_bits(word(r + i)) })
+                .collect();
+            return Ok(Routed::Done(self.moe_experts(x, &routes, experts)?));
+        }
+        // Decoding: everything stays on the GPU, no read-back.
+        let inter = pe.inter;
+        let (experts_p, weights_p, rows_p) = (rt.addr(), rt.addr() + (r * 4) as u64, rt.addr() + (r * 8) as u64);
+        let a = self.gpu.alloc(r * inter * 2, true)?;
+        let y = self.gpu.alloc(r * d * 2, true)?;
+        let ident: Vec<u32> = (0..r as u32).collect();
+        let identb = self.stage(&bytes_u32(&ident))?;
+        let xp = self.ptr(x)?;
+        // A short verify call (2..8 tokens) with GGUF experts: group the
+        // routes by expert once (moe_groups), for all three products.
+        let plan = if grouped_experts() && r > top_k && r <= ROUTE_GEMV_MAX && pe.gguf.iter().all(|t| t.is_some()) {
+            let pl = self.gpu.alloc(r * 9 * 4, true)?;
+            self.launch("moe_groups", (1, 1, 1), &[Arg::P(pl.addr()), Arg::P(experts_p), Arg::U(r as u32)])?;
+            Some(pl)
+        } else {
+            None
+        };
+        let plan_p = plan.as_ref().map(|p| p.addr());
+        if let Some(stem) = self.swiglu_route_stem(pe, plan_p.is_some(), r) {
+            // gate, up and swiglu in one dispatch (the same sums and rounding)
+            let k = pe.hidden;
+            let ty = pe.gguf[0].expect("GGUF experts");
+            let rbytes = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv: GGUF rows of this size have no kernel"))?;
+            if !d.is_multiple_of(8) {
+                return Err(Error::backend("expert_gemv: input rows must be a multiple of 8 wide"));
+            }
+            let tpr = gguf_threads_per_row(k);
+            self.launch(
+                &format!("{stem}_routesw"),
+                (inter.div_ceil(256 / tpr) as u32, r as u32, 1),
+                &[
+                    Arg::P(a.addr()),
+                    Arg::P(xp),
+                    Arg::P(rows_p),
+                    Arg::P(experts_p),
+                    Arg::P(pe.gate_w.addr()),
+                    Arg::U(inter as u32),
+                    Arg::U(k as u32),
+                    Arg::U(rbytes as u32),
+                    Arg::U(d as u32),
+                    Arg::U(tpr as u32),
+                    Arg::P(pe.up_w.addr()),
+                ],
+            )?;
+            self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r, true, plan_p)?;
+            return Ok(Routed::Experts(RoutedExperts { y, weights: weights_p, _rt: rt, n, d, top_k }));
+        }
+        let g = self.gpu.alloc(r * inter * 2, true)?;
+        let u = self.gpu.alloc(r * inter * 2, true)?;
+        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r, true, plan_p)?;
+        // No barrier before up: it reads what gate reads (x and the route
+        // table, both written before gate's barrier; the weights) and writes
+        // only u, allocated before gate's barrier; gate writes only g. Its
+        // safety rests on gate's barrier and on nothing between these two
+        // lines writing u, x or rt (keep it so: no fill of u, no route
+        // fix-up here, and gate and up on the same kernel path).
+        // (Another thread's work recorded in between is ordered by its own
+        // barrier and touches none of these.)
+        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, false, plan_p)?;
+        self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
+        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r, true, plan_p)?;
+        Ok(Routed::Experts(RoutedExperts { y, weights: weights_p, _rt: rt, n, d, top_k }))
+    }
+
+
+    /// The kernel stem for `_routesw` (gate, up and swiglu in one
+    /// dispatch): GGUF gate and up of one block type, one route at a time
+    /// (no grouping plan), routes within one dispatch.
+    fn swiglu_route_stem(&self, pe: &PackedExperts, planned: bool, routes: usize) -> Option<&'static str> {
+        if !fuse_on() || planned || routes == 0 || routes > 65535 || pe.gguf[0] != pe.gguf[1] {
+            return None;
+        }
+        gguf_kernel(pe.gguf[0]?)
+    }
+
+    /// `swiglu(linear(x, gate), linear(x, up))` for one row of x in one
+    /// dispatch (`{stem}_n1sw`), when both are GGUF weights of one block type
+    /// and shape: the same sums and rounding. None: not this case.
+    fn linear_swiglu_n1(&self, x: &Tensor, gate: &LinearWeight, up: &LinearWeight) -> Result<Option<Tensor>> {
+        let (LinearWeight::Gguf { w: gw, ty: gt, inp: gi, .. }, LinearWeight::Gguf { w: uw, ty: ut, inp: ui, .. }) = (gate, up) else { return Ok(None) };
+        let (m, k) = (gate.out_features(), gate.in_features());
+        if !fuse_on() || x.rows() != 1 || x.cols() != k || gt != ut || gi != ui || up.out_features() != m || up.in_features() != k || *gi != k || !k.is_multiple_of(8) || x.dtype != DType::BF16 {
+            return Ok(None);
+        }
+        let Some(stem) = gguf_kernel(*gt) else { return Ok(None) };
+        let Some(rb) = gguf_row_bytes(*gt, k) else { return Ok(None) };
+        let (gp, up_p) = (self.ptr(gw)?, self.ptr(uw)?);
+        if !gp.is_multiple_of(16) || !up_p.is_multiple_of(16) {
+            return Ok(None);
+        }
+        let tpr = gguf_threads_per_row(k);
+        let out = self.act(&[1, m])?;
+        let xp = self.ptr(x)?;
+        let (e, _) = Self::epi_or_none(&[]);
+        let mut args = vec![Arg::P(self.ptr(&out)?), Arg::P(xp), Arg::P(gp), Arg::U(1), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(tpr as u32)];
+        args.extend(e);
+        args.push(Arg::P(up_p));
+        self.dispatch_gemv(&format!("{stem}_n1sw"), grid2(m.div_ceil(256 / tpr)), &args, xp, 1)?;
+        Ok(Some(out))
+    }
+
+    /// Runs `f`, a run of linears on one input, inside an
+    /// `independent_linears` run (closed again however `f` ends), as
+    /// `fused`'s helper does.
+    fn indep<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        /// Closes the run however `f` ends (also on a panic).
+        struct Close<'a>(&'a VulkanBackend);
+        impl Drop for Close<'_> {
+            fn drop(&mut self) {
+                self.0.independent_linears(false);
+            }
+        }
+        self.independent_linears(true);
+        let _close = Close(self);
+        f()
+    }
+
     fn moe_prompt_gpu(&self, x: &Tensor, rt: &VkBuf, n: usize, ne: usize, top_k: usize, pe: &PackedExperts) -> Result<Tensor> {
         const TILE: usize = 64;
         let d = pe.hidden;
@@ -1314,6 +1498,39 @@ impl Backend for VulkanBackend {
         Ok(out)
     }
 
+    /// `hc_inject` and the first step of `hc_read` (its rms_norm) in one
+    /// kernel (`hc_inject_norm`), then the rest of `hc_read`.
+    fn hc_inject_read(&self, hyper: &Tensor, h: &Tensor, iw: &Tensor, p: &squatchserve_core::fused::HcParams) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let (n, c) = shape2(hyper);
+        let (d, s) = (h.cols(), iw.cols());
+        let fits = s > 0 && d > 0 && s * d == c && h.rows() == n && iw.rows() == n && s == p.streams && d == p.dim && n > 0 && p.norm.numel() > 0
+            && [hyper, h, iw, p.norm].iter().all(|t| t.dtype == DType::BF16);
+        if !fuse_on() || !fits {
+            return squatchserve_core::fused::hc_inject_read(self, hyper, h, iw, p);
+        }
+        let hs = self.act(&[n, c])?;
+        let normed = self.act(&[n, c])?;
+        self.launch(
+            "hc_inject_norm",
+            ((n * s) as u32, 1, 1),
+            &[
+                Arg::P(self.ptr(&hs)?),
+                Arg::P(self.ptr(&normed)?),
+                Arg::P(self.ptr(hyper)?),
+                Arg::P(self.ptr(h)?),
+                Arg::P(self.ptr(iw)?),
+                Arg::P(self.ptr(p.norm)?),
+                Arg::U(n as u32),
+                Arg::U(s as u32),
+                Arg::U(d as u32),
+                Arg::U(p.norm.numel() as u32),
+                Arg::F(p.eps),
+            ],
+        )?;
+        let (x, iw) = squatchserve_core::fused::hc_read_normed(self, &normed, p)?;
+        Ok((hs, x, iw))
+    }
+
     fn conv1d_causal(&self, x: &Tensor, w: &Tensor, state: &Tensor, dilation: usize, silu: bool) -> Result<Tensor> {
         let (n, c) = shape2(x);
         let (wc, k) = shape2(w);
@@ -1341,6 +1558,88 @@ impl Backend for VulkanBackend {
             self.gpu.copy((next.chunk.buf, next.off), (sb.chunk.buf, sb.off), (hist * c * 2) as u64)?;
         }
         Ok(out)
+    }
+
+    /// `fused::deltanet` with fewer launches for short steps (up to
+    /// GEMV_MAX_ROWS tokens): the convolution, its state update and the
+    /// gates in one kernel (`dn_prep`), the delta rule and the gated norm in
+    /// another (`delta_rule_norm_128`). The same arithmetic as the separate
+    /// kernels.
+    fn deltanet(&self, x: &Tensor, p: &squatchserve_core::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor) -> Result<Tensor> {
+        let n = x.rows();
+        let (wc, k) = shape2(p.conv);
+        let hist = k.saturating_sub(1);
+        // dn_prep holds up to 8 history rows per channel; other shapes, and
+        // anything unusual, take the separate kernels
+        let fits = k >= 1 && hist <= 8 && p.conv.dtype == DType::BF16 && conv_state.dtype == DType::BF16 && conv_state.rows() == hist && conv_state.cols() == wc
+            && p.hv > 0 && p.a_log.numel() == p.hv && p.dt_bias.numel() == p.hv;
+        if !fuse_on() || n == 0 || n > GEMV_MAX_ROWS || !fits {
+            return squatchserve_core::fused::deltanet(self, x, p, conv_state, rec_state);
+        }
+        let (qkv, z, b, a) = self.indep(|| Ok((self.linear(x, p.in_qkv)?, self.linear(x, p.in_z)?, self.linear(x, p.in_b)?, self.linear(x, p.in_a)?)))?;
+        // the checks of conv1d_causal, deltanet_gates, delta_rule and gated_rms_norm
+        let (qn, c) = shape2(&qkv);
+        if qn != n || wc != c {
+            return Err(Error::backend("deltanet: convolution shapes don't fit"));
+        }
+        check_same_shape(&a, &b, "deltanet_gates")?;
+        let (an, h) = shape2(&a);
+        let (hk, hv, dk, dv) = (p.hk, p.hv, p.dk, p.dv);
+        if dk != 128 || dv > 128 || dv == 0 {
+            return Err(Error::backend(format!("the Vulkan delta-rule kernel supports key head size 128 and value heads up to 128 (got {dk}, {dv})")));
+        }
+        if an != n || h != hv || hk == 0 || hv == 0 || !hv.is_multiple_of(hk) || c != 2 * hk * dk + hv * dv || rec_state.numel() != hv * dk * dv || rec_state.dtype != DType::F32 {
+            return Err(Error::backend("deltanet: shapes don't fit"));
+        }
+        if z.rows() != n || z.cols() != hv * dv || p.norm.numel() == 0 {
+            return Err(Error::backend("deltanet: gate shapes don't fit"));
+        }
+        let conv = self.act(&[n, c])?;
+        let g = self.new_tensor(DType::F32, &[n, h], true)?;
+        let beta = self.act(&[n, h])?;
+        self.launch(
+            "dn_prep",
+            grid_for(c + n * h),
+            &[
+                Arg::P(self.ptr(&conv)?),
+                Arg::P(self.ptr(&qkv)?),
+                Arg::P(self.ptr(p.conv)?),
+                Arg::P(self.ptr(conv_state)?),
+                Arg::U(n as u32),
+                Arg::U(c as u32),
+                Arg::U(k as u32),
+                Arg::P(self.ptr(&g)?),
+                Arg::P(self.ptr(&beta)?),
+                Arg::P(self.ptr(&a)?),
+                Arg::P(self.ptr(&b)?),
+                Arg::P(self.ptr(p.a_log)?),
+                Arg::P(self.ptr(p.dt_bias)?),
+                Arg::U(h as u32),
+            ],
+        )?;
+        let o = self.act(&[n, hv * dv])?;
+        self.launch(
+            "delta_rule_norm_128",
+            (hv as u32, 1, 1),
+            &[
+                Arg::U(0),
+                Arg::P(self.ptr(&conv)?),
+                Arg::P(self.ptr(&g)?),
+                Arg::P(self.ptr(&beta)?),
+                Arg::P(self.ptr(rec_state)?),
+                Arg::U(n as u32),
+                Arg::U(hk as u32),
+                Arg::U(hv as u32),
+                Arg::U(dv as u32),
+                Arg::U(0),
+                Arg::P(self.ptr(&o)?),
+                Arg::P(self.ptr(&z)?),
+                Arg::P(self.ptr(p.norm)?),
+                Arg::U(p.norm.numel() as u32),
+                Arg::F(p.eps),
+            ],
+        )?;
+        self.linear(&o, p.out)
     }
 
     fn deltanet_gates(&self, a: &Tensor, b: &Tensor, a_log: &Tensor, dt_bias: &Tensor) -> Result<(Tensor, Tensor)> {
@@ -1636,82 +1935,72 @@ impl Backend for VulkanBackend {
         Ok(out)
     }
 
+    /// `fused::moe` with the routed sum, the shared expert's gate and the
+    /// final add in one kernel (`moe_tail`) on the decoding path: the same
+    /// ops in the same order, with the same rounding points.
+    fn moe(&self, x: &Tensor, p: &squatchserve_core::fused::MoeParams) -> Result<Tensor> {
+        if !fuse_on() {
+            return squatchserve_core::fused::moe(self, x, p);
+        }
+        let (sg, sh_gu, logits) = self.indep(|| {
+            let sg = self.linear_unary(x, p.sh_gate_w, &[Unary::Sigmoid])?;
+            let gu = match self.linear_swiglu_n1(x, p.sh_gate, p.sh_up)? {
+                Some(a) => Ok(a),
+                None => Err((self.linear(x, p.sh_gate)?, self.linear(x, p.sh_up)?)),
+            };
+            Ok((sg, gu, self.linear(x, p.router)?))
+        })?;
+        if logits.rows() != x.rows() {
+            return Err(Error::backend("router output has the wrong shape"));
+        }
+        let routed = self.moe_routed_parts(x, &logits, p.experts, p.top_k, p.normalize)?;
+        let act = match sh_gu {
+            Ok(a) => a,
+            Err((sh_g, sh_u)) => self.swiglu(&sh_g, &sh_u)?,
+        };
+        let sh = self.linear(&act, p.sh_down)?;
+        match routed {
+            Routed::Done(routed) => {
+                let sh = self.binary(&sh, &sg, Binary::Mul, Broadcast::RowScalar)?;
+                self.binary(&routed, &sh, Binary::Add, Broadcast::Same)
+            }
+            Routed::Experts(e) => {
+                if sh.rows() != e.n || sh.cols() != e.d || sg.numel() != e.n || sh.dtype != DType::BF16 || sg.dtype != DType::BF16 {
+                    return Err(Error::backend("moe: shared expert shapes don't match the routed ones"));
+                }
+                let out = self.act(&[e.n, e.d])?;
+                self.launch(
+                    "moe_tail",
+                    grid_for(e.n * e.d),
+                    &[
+                        Arg::P(self.ptr(&out)?),
+                        Arg::P(e.y.addr()),
+                        Arg::P(e.weights),
+                        Arg::P(self.ptr(&sh)?),
+                        Arg::P(self.ptr(&sg)?),
+                        Arg::U(e.n as u32),
+                        Arg::U(e.d as u32),
+                        Arg::U(e.top_k as u32),
+                    ],
+                )?;
+                Ok(out)
+            }
+        }
+    }
+
     fn moe_routed(&self, x: &Tensor, logits: &Tensor, experts: &ExpertSet, top_k: usize, normalize: bool) -> Result<Tensor> {
-        let (n, d) = shape2(x);
-        let ne = logits.cols();
-        let packed = experts.packed.as_ref().and_then(|p| p.downcast_ref::<PackedExperts>());
-        let gpu_ok = logits.rows() == n && ne == experts.experts.len() && (1..=1024).contains(&ne) && (1..=64.min(ne)).contains(&top_k) && n > 0;
-        let Some(pe) = packed.filter(|_| gpu_ok) else {
-            // anything unusual: the host routing of the default
-            let l = self.to_host_f32(logits)?;
-            let routes = squatchserve_core::model::route(&l, n, ne, top_k, normalize);
-            return self.moe_experts(x, &routes, experts);
-        };
-        if pe.hidden != d {
-            return Err(Error::backend("moe: hidden size doesn't match the experts"));
+        match self.moe_routed_parts(x, logits, experts, top_k, normalize)? {
+            Routed::Done(t) => Ok(t),
+            Routed::Experts(e) => {
+                let out = self.act(&[e.n, e.d])?;
+                self.launch(
+                    "moe_combine_fixed",
+                    grid_for(e.n * e.d),
+                    &[Arg::P(self.ptr(&out)?), Arg::P(e.y.addr()), Arg::P(e.weights), Arg::U(e.n as u32), Arg::U(e.d as u32), Arg::U(e.top_k as u32)],
+                )?;
+                Ok(out)
+            }
         }
-        // Route on the GPU: experts | weights | rows, one entry per (token, slot).
-        let r = n * top_k;
-        let rt = self.gpu.alloc(r * 12, true)?;
-        self.launch(
-            "moe_route",
-            (n as u32, 1, 1),
-            &[Arg::P(self.ptr(logits)?), Arg::P(rt.addr()), Arg::U(n as u32), Arg::U(ne as u32), Arg::U(top_k as u32), Arg::U(normalize as u32)],
-        )?;
-        let fast = pe.gguf[0].is_none() && d.is_multiple_of(16) && pe.inter.is_multiple_of(16) && pe.tiled_ok(pe.quant) && pe.tiled_ok(pe.down_quant);
-        if r > ROUTE_GEMV_MAX && fast && ne <= 1024 {
-            // Prompt reading: group the routes by expert on the GPU too.
-            return self.moe_prompt_gpu(x, &rt, n, ne, top_k, pe);
-        }
-        if r > ROUTE_GEMV_MAX {
-            // Prompt reading: bring the compact routes back (8 bytes each) and
-            // group them by expert on the host.
-            let raw = self.gpu.read(&rt, r * 8)?;
-            let word = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
-            let routes: Vec<Route> = (0..r)
-                .map(|i| Route { token: (i / top_k) as u32, slot: (i % top_k) as u32, expert: word(i), weight: f32::from_bits(word(r + i)) })
-                .collect();
-            return self.moe_experts(x, &routes, experts);
-        }
-        // Decoding: everything stays on the GPU, no read-back.
-        let inter = pe.inter;
-        let (experts_p, weights_p, rows_p) = (rt.addr(), rt.addr() + (r * 4) as u64, rt.addr() + (r * 8) as u64);
-        let g = self.gpu.alloc(r * inter * 2, true)?;
-        let u = self.gpu.alloc(r * inter * 2, true)?;
-        let a = self.gpu.alloc(r * inter * 2, true)?;
-        let y = self.gpu.alloc(r * d * 2, true)?;
-        let ident: Vec<u32> = (0..r as u32).collect();
-        let identb = self.stage(&bytes_u32(&ident))?;
-        let xp = self.ptr(x)?;
-        // A short verify call (2..8 tokens) with GGUF experts: group the
-        // routes by expert once (moe_groups), for all three products.
-        let plan = if grouped_experts() && r > top_k && r <= ROUTE_GEMV_MAX && pe.gguf.iter().all(|t| t.is_some()) {
-            let pl = self.gpu.alloc(r * 9 * 4, true)?;
-            self.launch("moe_groups", (1, 1, 1), &[Arg::P(pl.addr()), Arg::P(experts_p), Arg::U(r as u32)])?;
-            Some(pl)
-        } else {
-            None
-        };
-        let plan_p = plan.as_ref().map(|p| p.addr());
-        self.expert_gemv(pe, 0, g.addr(), xp, d, rows_p, experts_p, r, true, plan_p)?;
-        // No barrier before up: it reads what gate reads (x and the route
-        // table, both written before gate's barrier; the weights) and writes
-        // only u, allocated before gate's barrier; gate writes only g. Its
-        // safety rests on gate's barrier and on nothing between these two
-        // lines writing u, x or rt (keep it so: no fill of u, no route
-        // fix-up here, and gate and up on the same kernel path).
-        // (Another thread's work recorded in between is ordered by its own
-        // barrier and touches none of these.)
-        self.expert_gemv(pe, 1, u.addr(), xp, d, rows_p, experts_p, r, false, plan_p)?;
-        self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
-        self.expert_gemv(pe, 2, y.addr(), a.addr(), inter, identb, experts_p, r, true, plan_p)?;
-        let out = self.act(&[n, d])?;
-        self.launch(
-            "moe_combine_fixed",
-            grid_for(n * d),
-            &[Arg::P(self.ptr(&out)?), Arg::P(y.addr()), Arg::P(weights_p), Arg::U(n as u32), Arg::U(d as u32), Arg::U(top_k as u32)],
-        )?;
-        Ok(out)
     }
 
     fn ple_gate(&self, k: &Tensor, q: &Tensor, value: &Tensor, streams: usize) -> Result<Tensor> {

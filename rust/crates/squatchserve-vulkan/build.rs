@@ -19,6 +19,9 @@ pub const KERNELS: &[&str] = &[
     "gemm_cm", "gemm_cmq", "gemm_cmg", "gemm_cmd", "row_scale", "block_scale",
     "ggq80_n1", "ggq80_n2", "ggq80_n4", "ggq80_n8", "ggq4k_n1", "ggq4k_n2", "ggq4k_n4", "ggq4k_n8", "ggq5k_n1", "ggq5k_n2", "ggq5k_n4", "ggq5k_n8", "ggq6k_n1", "ggq6k_n2", "ggq6k_n4", "ggq6k_n8", "ggiq4xs_n1", "ggiq4xs_n2", "ggiq4xs_n4", "ggiq4xs_n8", "ggq80_route", "ggq4k_route", "ggq5k_route", "ggq6k_route", "ggiq4xs_route",
     "moe_groups", "ggq80_routeg", "ggq4k_routeg", "ggq5k_routeg", "ggq6k_routeg", "ggiq4xs_routeg",
+    "moe_tail", "hc_inject_norm", "dn_prep", "delta_rule_norm_128",
+    "ggq80_routesw", "ggq4k_routesw", "ggq5k_routesw", "ggq6k_routesw", "ggiq4xs_routesw",
+    "ggq80_n1sw", "ggq4k_n1sw", "ggq5k_n1sw", "ggq6k_n1sw", "ggiq4xs_n1sw",
 ];
 
 fn main() {
