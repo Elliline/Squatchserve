@@ -86,17 +86,36 @@ const TAIL: usize = 8;
 struct Speed {
     tok: f64,
     sec: f64,
+    steps: f64,
 }
 
 impl Speed {
     fn add(&mut self, tokens: usize, secs: f64) {
         self.tok = self.tok * DECAY + tokens as f64;
         self.sec = self.sec * DECAY + secs;
+        self.steps = self.steps * DECAY + 1.0;
     }
     fn rate(&self) -> Option<f64> {
         (self.sec > 0.0).then(|| self.tok / self.sec)
     }
+    fn per_step(&self) -> Option<(f64, f64)> {
+        (self.steps > 0.0).then(|| (self.tok / self.steps, self.sec / self.steps))
+    }
+    fn scale(&mut self, f: f64) {
+        self.tok *= f;
+        self.sec *= f;
+        self.steps *= f;
+    }
 }
+
+/// A DFlash2 step's time over an MTP step's, as last measured on this
+/// server (a try, any request), for guessing DFlash2's speed from its
+/// silent drafts before it has run in a request. Starts at a rough guess.
+static STEP_RATIO: std::sync::Mutex<f64> = std::sync::Mutex::new(1.35);
+/// Silent DFlash2 drafts while MTP drafts: one every this many steps.
+const SHADOW_EVERY: usize = 2;
+/// Silent drafts resolved before they may call for a try.
+const SHADOW_MIN: f64 = 3.0;
 
 pub struct PickDecoder<'a> {
     model: &'a Model,
@@ -137,6 +156,13 @@ pub struct PickDecoder<'a> {
     gap: usize,
     pub stats: SpecStats,
     log: PickLog,
+    /// every token returned so far; a silent DFlash2 draft made while MTP
+    /// drafts (index into `written` of its first token, its drafts) and how
+    /// many tokens a step such drafts would have given (recent counting
+    /// most; real DFlash2 steps count too)
+    written: Vec<u32>,
+    shadow: Option<(usize, Vec<u32>)>,
+    dfl_guess: Speed,
     /// tests: the drafter per step, cycling (true: DFlash2), instead of
     /// the measured pick
     force: Vec<bool>,
@@ -214,6 +240,9 @@ impl<'a> PickDecoder<'a> {
             gap: GAP_MIN,
             stats: SpecStats::default(),
             log: PickLog::default(),
+            written: Vec::new(),
+            shadow: None,
+            dfl_guess: Speed::default(),
             force: Vec::new(),
             steps: 0,
         })
@@ -290,6 +319,17 @@ impl<'a> PickDecoder<'a> {
     fn step_mtp(&mut self) -> Result<Vec<u32>> {
         if !self.mtp_ready {
             self.mtp_take_over()?;
+        }
+        if self.shadow.is_none() && self.steps % SHADOW_EVERY == 0 {
+            // what DFlash2 would draft here (its context is up to date);
+            // checked against the tokens as they come
+            let t = Instant::now();
+            let scores = self.dr.draft_block(self.model, &mut self.ds, self.x, self.k_dfl + 1)?;
+            let (mut d, conf) = self.dr.greedy_path(&scores, self.x);
+            let k = if self.dr.cutoff > 0.0 { drafts_to_check(&conf, self.dr.cutoff) } else { self.k_dfl };
+            d.truncate(k);
+            self.shadow = Some((self.written.len(), d));
+            self.stats.draft_s += t.elapsed().as_secs_f64();
         }
         let model = self.model;
         let t = Instant::now();
@@ -379,24 +419,65 @@ impl<'a> PickDecoder<'a> {
         if self.trying > 0 {
             return !self.dfl;
         }
+        if self.until_try == 0 && !self.dfl && !self.dfl_promising() {
+            // DFlash2's silent drafts say it would be slower: no try yet
+            return false;
+        }
         if self.until_try == 0 {
             self.trying = TRY_STEPS;
             // the try's own steps decide: older ones count for little
-            let other = &mut self.speed[usize::from(!self.dfl)];
-            other.tok *= 0.25;
-            other.sec *= 0.25;
+            self.speed[usize::from(!self.dfl)].scale(0.25);
             return !self.dfl;
         }
         self.dfl
     }
 
+    /// While MTP drafts: would DFlash2 be faster, from its silent drafts
+    /// and its step time (measured in this request, else the server's last
+    /// measured ratio to MTP's)?
+    fn dfl_promising(&self) -> bool {
+        let Some((m_tok, m_sec)) = self.speed[0].per_step() else { return true };
+        if self.dfl_guess.steps < SHADOW_MIN {
+            return false;
+        }
+        let d_tok = self.dfl_guess.tok / self.dfl_guess.steps;
+        let d_sec = match self.speed[1].per_step() {
+            Some((_, s)) if self.speed[1].steps >= 1.0 => s,
+            _ => m_sec * *STEP_RATIO.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        d_tok / d_sec > (m_tok / m_sec) * (1.0 + MARGIN)
+    }
+
+    /// The step's tokens: settle a silent draft they decide.
+    fn check_shadow(&mut self, out: &[u32]) {
+        self.written.extend_from_slice(out);
+        if let Some((base, d)) = &self.shadow {
+            let mut j = 0;
+            while j < d.len() && base + j < self.written.len() && d[j] == self.written[base + j] {
+                j += 1;
+            }
+            if j == d.len() || base + j < self.written.len() {
+                self.dfl_guess.add(1 + j, 0.0);
+                self.shadow = None;
+            }
+        }
+    }
+
     /// After a step by `dfl` giving `n` tokens in `secs`.
     fn learn(&mut self, dfl: bool, n: usize, secs: f64) {
+        if dfl {
+            self.dfl_guess.add(n, 0.0);
+        }
         self.speed[usize::from(dfl)].add(n, secs);
         self.log.tokens[usize::from(dfl)] += n;
         if dfl != self.dfl {
             self.trying -= 1;
             if self.trying == 0 {
+                if let (Some((_, m)), Some((_, d))) = (self.speed[0].per_step(), self.speed[1].per_step()) {
+                    if m > 0.0 {
+                        *STEP_RATIO.lock().unwrap_or_else(|e| e.into_inner()) = d / m;
+                    }
+                }
                 let (cur, other) = (self.speed[usize::from(self.dfl)].rate(), self.speed[usize::from(!self.dfl)].rate());
                 if let (Some(c), Some(o)) = (cur, other) {
                     if o > c * (1.0 + MARGIN) {
@@ -453,6 +534,13 @@ impl Drafting for PickDecoder<'_> {
         let dfl = self.next_dfl();
         let t = Instant::now();
         let out = if dfl { self.step_dfl()? } else { self.step_mtp()? };
+        if dfl {
+            // a real DFlash2 step: any silent draft is moot
+            self.shadow = None;
+            self.written.extend_from_slice(&out);
+        } else {
+            self.check_shadow(&out);
+        }
         if pick_log_level() > 1 {
             eprintln!("squatchserve: pick step {} {} {} tokens {:.2} ms", self.steps, if dfl { "D" } else { "M" }, out.len(), t.elapsed().as_secs_f64() * 1e3);
         }
