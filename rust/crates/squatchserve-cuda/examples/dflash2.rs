@@ -85,6 +85,8 @@ struct Cell {
     steps: usize,
     same: bool,
     tokens: usize,
+    /// every run's output ids (for `--dump`)
+    ids: Vec<Vec<u32>>,
 }
 
 fn cell(engine: &mut Engine, mode: &str, msg: &str, tokens: usize, runs: usize, cool: u64, plain: &mut Option<Vec<u32>>) -> Option<Cell> {
@@ -101,7 +103,7 @@ fn cell(engine: &mut Engine, mode: &str, msg: &str, tokens: usize, runs: usize, 
         return None;
     }
     let cancel = AtomicBool::new(false);
-    let mut c = Cell { speed: 0.0, temps: Vec::new(), kept: 0, drafted: 0, steps: 0, same: true, tokens: 0 };
+    let mut c = Cell { speed: 0.0, temps: Vec::new(), kept: 0, drafted: 0, steps: 0, same: true, tokens: 0, ids: Vec::new() };
     let mut speeds = Vec::new();
     for _ in 0..runs {
         std::thread::sleep(std::time::Duration::from_secs(cool));
@@ -112,6 +114,7 @@ fn cell(engine: &mut Engine, mode: &str, msg: &str, tokens: usize, runs: usize, 
         c.drafted += out.drafted;
         c.steps += out.draft_steps;
         c.tokens = out.output_ids.len();
+        c.ids.push(out.output_ids.clone());
         match plain {
             None if mode == "plain" => *plain = Some(out.output_ids.clone()),
             Some(pt) if *pt != out.output_ids => c.same = false,
@@ -262,6 +265,8 @@ fn main() {
     let taps = list(&flag("--taps").unwrap_or("mix".into()));
     // drafter settings to compare: "vVOCAB:cCUTOFF" each (v0 = whole head, c0 = no cutoff)
     let configs = list(&flag("--configs").unwrap_or("v0:c0".into()));
+    // --dump FILE: every cell's output ids, one JSON line each (to compare builds word for word)
+    let mut dump = flag("--dump").map(|f| std::fs::OpenOptions::new().create_new(true).write(true).open(&f).unwrap_or_else(|e| panic!("--dump {f}: {e}")));
     let n_users: usize = flag("--users").and_then(|s| s.parse().ok()).unwrap_or(0);
     let users_modes = list(&flag("--users-modes").unwrap_or("plain".into()));
     let one_by_one = args.iter().any(|a| a == "--users-read-one-by-one");
@@ -340,6 +345,11 @@ fn main() {
             let kept = if c.drafted > 0 { format!("{}/{} ({:.0}%)", c.kept, c.drafted, 100.0 * c.kept as f64 / c.drafted as f64) } else { "-".into() };
             let same = if mode == "plain" || plain.is_none() { "-" } else if c.same { "yes" } else { "NO" };
             println!("| {kind} | {mode} | {conf} | {:.1} | {per} | {kept} | {} | {same} |  ({} tokens)", c.speed, c.temps.join(", "), c.tokens);
+            if let Some(f) = dump.as_mut() {
+                use std::io::Write;
+                let runs: Vec<String> = c.ids.iter().map(|r| format!("[{}]", r.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","))).collect();
+                writeln!(f, "{{\"kind\":\"{kind}\",\"mode\":\"{mode}\",\"setting\":\"{conf}\",\"runs\":[{}]}}", runs.join(",")).expect("--dump write");
+            }
         }
     }
 
