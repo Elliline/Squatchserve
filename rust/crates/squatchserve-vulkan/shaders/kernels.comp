@@ -680,9 +680,10 @@ void main() {
 // the unfinished tail cg*G ..= pos). Queries with cg <= budget get 0 ..= pos.
 // keys (u32 out), scores (f32 [n, ncols]), qinfo (u32 [n, 3]: pos, cg, offset of its keys),
 // ncols, budget, G
-layout(local_size_x = 256) in;
+#define IS_WG 1024u
+layout(local_size_x = 1024) in;
 shared uint hist[256];
-shared uint wsum[8];
+shared uint wsum[32];
 shared uint chosen[2];  // the budget-th largest key, how many equal to it to take
 // Float -> uint in the order of f32::total_cmp.
 uint total_key(float f) {
@@ -714,31 +715,30 @@ void main() {
     U32 qinfo = U32(A(2));
     uint pos = qinfo.v[3u * qi], cg = qinfo.v[3u * qi + 1u], o = qinfo.v[3u * qi + 2u];
     if (cg <= budget) {
-        for (uint p = tid; p <= pos; p += 256u) keys.v[o + p] = p;
+        for (uint p = tid; p <= pos; p += IS_WG) keys.v[o + p] = p;
         return;
     }
     uint row = qi * ncols;
     uint prefix = 0u, mask = 0u, need = budget;
     for (uint pass = 0u; pass < 4u; pass++) {
         uint shift = 24u - 8u * pass;
-        hist[tid] = 0u;
+        if (tid < 256u) hist[tid] = 0u;
         barrier();
-        for (uint g = tid; g < cg; g += 256u) {
+        for (uint g = tid; g < cg; g += IS_WG) {
             uint u = total_key(sc.v[row + g]);
             if ((u & mask) == prefix) atomicAdd(hist[(u >> shift) & 255u], 1u);
         }
         barrier();
-        if (tid == 0u) {
-            uint cum = 0u;
-            for (int bin = 255; bin >= 0; bin--) {
-                uint h = hist[bin];
-                if (cum + h >= need) {
-                    chosen[0] = prefix | (uint(bin) << shift);
-                    chosen[1] = need - cum;
-                    break;
-                }
-                cum += h;
-            }
+        // the bin holding the need-th largest key, scanning from the top
+        // bin down: thread t takes bin 255 - t; cum = the count in the bins
+        // above it. Exactly one bin has cum < need <= cum + h.
+        uint bin = 255u - min(tid, 255u);
+        uint h = tid < 256u ? hist[bin] : 0u;
+        uint unused;
+        uint cum = wg_prefix(h, unused);
+        if (tid < 256u && cum < need && need <= cum + h) {
+            chosen[0] = prefix | (bin << shift);
+            chosen[1] = need - cum;
         }
         barrier();
         prefix = chosen[0];
@@ -748,7 +748,7 @@ void main() {
     // prefix = the budget-th largest key: take every larger one and the first `need` equal
     // ones in group order, written in group order
     uint base_eq = 0u, base_sel = 0u;
-    for (uint c0 = 0u; c0 < cg; c0 += 256u) {
+    for (uint c0 = 0u; c0 < cg; c0 += IS_WG) {
         uint g = c0 + tid;
         uint u = g < cg ? total_key(sc.v[row + g]) : 0u;
         uint eq = (g < cg && u == prefix) ? 1u : 0u;
@@ -761,7 +761,7 @@ void main() {
         base_eq += teq;
         base_sel += tsel;
     }
-    for (uint p = cg * G + tid; p <= pos; p += 256u) keys.v[o + budget * G + (p - cg * G)] = p;
+    for (uint p = cg * G + tid; p <= pos; p += IS_WG) keys.v[o + budget * G + (p - cg * G)] = p;
 }
 #endif
 
