@@ -1166,13 +1166,11 @@ impl VulkanBackend {
                 // two output rows a thread (ggq80_p8: each piece of x read
                 // once for both; the same sums as _n8, so the same results)
                 let (e, fused) = Self::epi_or_none(epi);
-                let pairs = n > GEMV_MAX_ROWS && *ty == GgmlType::Q8_0 && prompt_pairs();
+                // (one dispatch for all rows: workgroup z does rows 8z .. 8z + 7;
+                // past the grid's z limit or a 31-bit output index, 8 rows at a time)
+                let z = n.div_ceil(GEMV_MAX_ROWS);
+                let pairs = n > GEMV_MAX_ROWS && *ty == GgmlType::Q8_0 && prompt_pairs() && z <= 65535 && n * m < i32::MAX as usize;
                 if pairs {
-                    // one dispatch for all rows: workgroup z does rows 8z .. 8z + 7
-                    let z = n.div_ceil(GEMV_MAX_ROWS);
-                    if z > 65535 || n * m >= u32::MAX as usize {
-                        return Err(Error::backend("linear: prompt too long for one dispatch"));
-                    }
                     let (gx, gy, _) = grid2(m.div_ceil(2 * r));
                     let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(wp), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(tpr as u32)];
                     args.extend(e);
@@ -2057,7 +2055,8 @@ impl Backend for VulkanBackend {
         let g = self.gpu.alloc(r * inter * 2, true)?;
         let u = self.gpu.alloc(r * inter * 2, true)?;
         let a = self.gpu.alloc(r * inter * 2, true)?;
-        if r > ROUTE_GEMV_MAX && prompt_experts() && pe.gguf.iter().all(|t| t.is_some()) {
+        // (grouped: at most 65535 groups, and a 31-bit output index)
+        if r > ROUTE_GEMV_MAX && r <= 65535 && r * inter.max(d) < i32::MAX as usize && prompt_experts() && pe.gguf.iter().all(|t| t.is_some()) {
             // Prompt reading with GGUF experts: the routes grouped by expert
             // (up to ROUTES_PER_GROUP a workgroup), each weight block read
             // once for its group; each route's sum as one product per route.

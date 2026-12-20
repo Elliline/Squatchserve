@@ -565,8 +565,11 @@ fn q8_0_prompt_batches_match_rows_alone() {
 /// A prompt's GGUF experts grouped by expert (the `_routep` kernels, past
 /// 64 routes) give every token bit for bit what the token alone gives (one
 /// product per route): every block type, the model's shapes (gate/up of
-/// 2,048: shared-memory sums; down of 512: butterfly sums), experts with
-/// more routes than one group holds (32) and experts with few.
+/// 2,048: shared-memory sums; down of 512: butterfly sums), rows of 2,240,
+/// 4,096 and 8,192 (128 and 256 threads a row), output counts that leave a
+/// workgroup's second rows partly or wholly past the end (2,240 and 2,112
+/// outputs), experts with more routes than one group holds (32), experts
+/// with fewer, and an expert with a single route.
 #[test]
 #[ignore = "needs a Vulkan 1.3 GPU"]
 fn gguf_prompt_experts_match_tokens_alone() {
@@ -584,6 +587,14 @@ fn gguf_prompt_experts_match_tokens_alone() {
         (GgmlType::Q5K, GgmlType::Q8_0, 2048, 512),
         (GgmlType::Q6K, GgmlType::Iq4Xs, 512, 256),
         (GgmlType::Q8_0, GgmlType::Q4K, 512, 256),
+        // gate of 2,240 (70 blocks: 128 threads a row); down of 64 (2 threads,
+        // 256 rows a workgroup) to 2,240 outputs: the last workgroup's first
+        // rows partly valid (rowa) and second rows partly too (rowb)
+        (GgmlType::Q8_0, GgmlType::Q8_0, 2240, 64),
+        // gate of 2,112: rowa partly valid, rowb wholly past the end
+        (GgmlType::Q8_0, GgmlType::Q8_0, 2112, 64),
+        (GgmlType::Q5K, GgmlType::Q8_0, 4096, 128),
+        (GgmlType::Iq4Xs, GgmlType::Q8_0, 8192, 64),
     ] {
         let ne = 16usize;
         let experts: Vec<Expert> = (0..ne)
@@ -602,7 +613,8 @@ fn gguf_prompt_experts_match_tokens_alone() {
             .flat_map(|t| {
                 let mut es: Vec<u32> = vec![];
                 while es.len() < top_k {
-                    let e = if es.len() < 2 && t % 5 != 0 { es.len() as u32 } else { next() % ne as u32 };
+                    // expert ne - 1: token 3's last route only
+                    let e = if es.len() == top_k - 1 && t == 3 { ne as u32 - 1 } else if es.len() < 2 && t % 5 != 0 { es.len() as u32 } else { next() % (ne as u32 - 1) };
                     if !es.contains(&e) {
                         es.push(e);
                     }
