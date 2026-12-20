@@ -1589,7 +1589,7 @@ impl Model {
         let hs = self.run_layers(st, ids, None, &mut tm, timed)?;
         let clock = |t: &mut f64, start: Instant| {
             if timed {
-                be.synchronize().ok();
+                be.synchronize().ok(); // timed runs only
                 *t += start.elapsed().as_secs_f64();
             }
         };
@@ -1643,12 +1643,12 @@ impl Model {
         }
         let gpu_clock = tm.gpu_clock;
         if timed {
-            be.synchronize().ok();
+            be.synchronize()?;
             let _ = be.take_gpu_time();
         }
         let clock = |t: &mut f64, start: Instant| {
             if timed {
-                be.synchronize().ok();
+                be.synchronize().ok(); // timed runs only
                 let wall = start.elapsed().as_secs_f64();
                 let gpu = be.take_gpu_time();
                 *t += if gpu_clock { gpu.unwrap_or(wall) } else { wall };

@@ -682,7 +682,12 @@ impl CudaBackend {
         }
         let mut ptr = 0;
         // SAFETY: valid out-pointer; context is current (callers hold `enter`).
-        let r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
+        let mut r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
+        if r != CUDA_SUCCESS && self.pool.later.lock().is_ok_and(|l| l.as_ref().is_some_and(|v| !v.is_empty())) {
+            // graphs on: frees waiting for the next wait may make room
+            self.sync_stream()?;
+            r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
+        }
         if r != CUDA_SUCCESS {
             return Err(Error::backend(format!(
                 "out of GPU memory allocating {:.1} MB (CUDA error {r}); free memory or use a shorter context",
@@ -832,7 +837,15 @@ impl CudaBackend {
             return Ok(());
         }
         if g.broken {
-            return Err(Error::backend("CUDA graph recording was broken; the next wait reports it"));
+            // the call that lost the recording returned its error (and nothing
+            // swallows a wait's error); start clean: drain, free what waited
+            // SAFETY: this backend's stream, context current (callers hold `enter`).
+            check(unsafe { cuStreamSynchronize(self.h.stream) }, "stream synchronize")?;
+            self.pool.free_kept();
+            g.broken = false;
+            g.armed = false;
+            g.paused = true; // eager until the next wait
+            return Ok(());
         }
         if g.capturing && g.in_chunk >= (8usize << g.chunk.min(20)).min(g.max) {
             self.graph_cut(&mut g)?;

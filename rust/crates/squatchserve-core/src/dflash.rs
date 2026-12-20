@@ -70,7 +70,7 @@ fn profiling() -> bool {
 
 fn prof(be: &dyn Backend, part: usize, t: &mut Instant) {
     if profiling() {
-        be.synchronize().ok();
+        be.synchronize().ok(); // profiling only (SQUATCHSERVE_DFLASH2_PROFILE)
         PROFILE[part].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         *t = Instant::now();
     }
@@ -555,7 +555,7 @@ impl DFlash2 {
         let c = &self.cfg;
         let p0 = ds.ctx;
         if profiling() {
-            be.synchronize().ok();
+            be.synchronize()?;
         }
         let mut t = Instant::now();
         ds.ensure(be, p0 + rows)?;
@@ -598,7 +598,7 @@ impl DFlash2 {
         let positions: Vec<u32> = (p0..p0 + slots).map(|p| p as u32).collect();
         let g = c.groups();
         if profiling() {
-            be.synchronize().ok();
+            be.synchronize()?;
             PROFILE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let mut t = Instant::now();
