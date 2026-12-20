@@ -14,7 +14,7 @@ use crate::spec::{self, Drafting, MtpDecoder, MtpOptions};
 use crate::chat::{self, ChatOptions, ParsedResponse, ReasoningEffort};
 use crate::error::{Error, ErrorKind, Result};
 use crate::json::Value;
-use crate::model::{LoadOptions, Model, Timings};
+use crate::model::{LoadOptions, Model, SeqState, Timings};
 use crate::sampling::{Sampler, SamplingParams};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use std::path::{Path, PathBuf};
@@ -503,7 +503,7 @@ impl Engine {
                 break;
             }
             match &mut a.run {
-                Run::Plain(st) => a.logits = Some(self.model.forward(st, &[id], None)?),
+                Run::Plain(st) => plain_next(&self.model, st, &[id], &a.s.sampler, &mut a.logits, &mut a.pick)?,
                 Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
                 Run::Mtp(d) => {
                     if a.logits.take().is_some() {
@@ -581,13 +581,16 @@ impl Engine {
                 Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
             };
         }
-        let mut a = Active { s, run, logits: Some(logits), queue: std::collections::VecDeque::new(), input: None };
+        let mut a = Active { s, run, logits: Some(logits), pick: None, queue: std::collections::VecDeque::new(), input: None };
         a.s.decoding();
         Ok(a)
     }
 
     /// The next token of a request that has its logits or is drafting.
     fn next_token(&self, a: &mut Active) -> Result<u32> {
+        if let Some(id) = a.pick.take() {
+            return Ok(id);
+        }
         if let Some(lg) = a.logits.as_mut() {
             return Ok(a.s.sampler.sample(lg));
         }
@@ -758,6 +761,8 @@ struct Active<'a> {
     s: Session,
     run: Run<'a>,
     logits: Option<Vec<f32>>,
+    /// Plain greedy decoding: the next token, picked on the device (see `plain_next`)
+    pick: Option<u32>,
     queue: std::collections::VecDeque<u32>,
     input: Option<u32>,
 }
@@ -1114,6 +1119,27 @@ fn worker_loop(engine: &Engine, rx: &Receiver<Job>, waiting: &AtomicUsize, closi
 /// once (on a batch-invariant backend each gets exactly what it would
 /// alone). With `max_batch` 1 (backends that aren't batch-invariant) a
 /// waiting request can't join anyway, so the running one keeps drafting.
+/// One plain decoding step of one sequence. Greedy without penalties (what
+/// `Sampler::sample` then does is take the largest logit, lowest id on ties):
+/// the token is picked on the device into `pick` (SQUATCHSERVE_DEVICE_ARGMAX=1,
+/// off by default); otherwise the logits are read back into `logits`.
+fn plain_next(model: &Model, st: &mut SeqState, ids: &[u32], sampler: &Sampler, logits: &mut Option<Vec<f32>>, pick: &mut Option<u32>) -> Result<()> {
+    if device_argmax() && sampler.params.temperature == 0.0 && !sampler.penalized() {
+        *logits = None;
+        *pick = Some(model.forward_argmax(st, ids)?);
+    } else {
+        *pick = None;
+        *logits = Some(model.forward(st, ids, None)?);
+    }
+    Ok(())
+}
+
+/// SQUATCHSERVE_DEVICE_ARGMAX=1: greedy plain decoding picks its tokens on the device.
+fn device_argmax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SQUATCHSERVE_DEVICE_ARGMAX").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize, max_batch: usize) -> Result<()> {
     for l in live.iter_mut() {
         if l.job.cancel.load(Ordering::Relaxed) && l.a.s.wants_more() {
@@ -1184,6 +1210,7 @@ fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize, max_b
             }
         };
         l.a.logits = None;
+        l.a.pick = None;
         // grow this request's caches now: if that fails, only it ends
         if let Run::Plain(st) = &mut l.a.run {
             let need = st.pos() + 1;
@@ -1202,7 +1229,7 @@ fn decode_round(engine: &Engine, live: &mut [Live], waiting: &AtomicUsize, max_b
     if ids.len() == 1 {
         let l = &mut live[idx[0]];
         if let Run::Plain(st) = &mut l.a.run {
-            l.a.logits = Some(engine.model.forward(st, &ids, None)?);
+            plain_next(&engine.model, st, &ids, &l.a.s.sampler, &mut l.a.logits, &mut l.a.pick)?;
         }
         return Ok(());
     }

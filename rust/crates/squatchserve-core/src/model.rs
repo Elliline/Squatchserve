@@ -1546,6 +1546,32 @@ impl Model {
         Ok(logits.chunks_exact(v).map(<[f32]>::to_vec).collect())
     }
 
+    /// `forward` for greedy decoding: the id of the last token's largest
+    /// logit (lowest id on ties, as `sampling::argmax`), picked on the device
+    /// (`Backend::argmax_rows`), so only the id is read back, not the logits.
+    pub fn forward_argmax(&self, st: &mut SeqState, ids: &[u32]) -> Result<u32> {
+        if ids.is_empty() {
+            return Err(Error::invalid("forward needs at least one token"));
+        }
+        if let Some(&bad) = ids.iter().find(|&&t| t as usize >= self.cfg.vocab_size) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
+        }
+        let mut tm = Timings::default();
+        let be = self.backend.as_ref();
+        let n = ids.len();
+        let hs = self.run_layers(st, ids, None, &mut tm, false)?;
+        let last = if n == 1 {
+            hs
+        } else {
+            let row = be.empty(DType::BF16, &[1, self.cfg.hc_hidden()])?;
+            be.copy_rows(&row, 0, &hs, n - 1, 1)?;
+            row
+        };
+        let (x, _) = self.hc_read(&self.final_hc, &last)?;
+        let logits = be.linear(&x, &self.lm_head)?;
+        be.argmax_rows(&logits)?.first().copied().ok_or_else(|| Error::backend("argmax_rows returned no row"))
+    }
+
     /// `forward`, also returning the pre-mixer streams `[n, S·D]` of the
     /// new tokens (the MTP head's input).
     pub fn forward_hidden(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<(Vec<f32>, Tensor)> {
