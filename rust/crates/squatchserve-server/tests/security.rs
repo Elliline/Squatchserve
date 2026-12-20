@@ -135,6 +135,7 @@ impl LoadedModel for FakeModel {
             drafted: 0,
             draft_steps: 0,
             accepted: 0,
+            spec: None,
         }));
         Ok(Submission { events: rx, cancel: Arc::new(AtomicBool::new(false)) })
     }

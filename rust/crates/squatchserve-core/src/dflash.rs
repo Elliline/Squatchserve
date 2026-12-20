@@ -70,7 +70,7 @@ fn profiling() -> bool {
 
 fn prof(be: &dyn Backend, part: usize, t: &mut Instant) {
     if profiling() {
-        be.synchronize().ok();
+        be.synchronize().ok(); // profiling only (SQUATCHSERVE_DFLASH2_PROFILE)
         PROFILE[part].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         *t = Instant::now();
     }
@@ -323,6 +323,14 @@ pub(crate) fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usi
             let b0 = block[0];
             LinearWeight::Fp8Block { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n / b0, (vocab - tail) / b0, tail / b0)?, block: *block }
         }
+        // NVFP4: one packed row and one row of E4M3 scales per output, one global scale
+        LinearWeight::Nvfp4 { w, scale, global } if w.rows() == vocab && scale.rows() == vocab => {
+            LinearWeight::Nvfp4 { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n, vocab - tail, tail)?, global: *global }
+        }
+        // int8 with one scale per `group` columns of a row: rows cut with their scale rows
+        LinearWeight::Quant { w, scale, bits, group, cols } if w.rows() == vocab && scale.rows() == vocab => {
+            LinearWeight::Quant { w: cut(w, n, vocab - tail, tail)?, scale: cut(scale, n, vocab - tail, tail)?, bits: *bits, group: *group, cols: *cols }
+        }
         // GGUF rows are independent byte rows: cut like any other rows
         LinearWeight::Gguf { w, ty, out, inp } if *out == vocab && w.rows() == vocab => {
             LinearWeight::Gguf { w: cut(w, n, vocab - tail, tail)?, ty: *ty, out: n + tail, inp: *inp }
@@ -427,7 +435,7 @@ impl DFlash2 {
         let inv_freq = (0..hd / 2).map(|i| 1.0f32 / theta.powf((2 * i) as f32 / hd as f32)).collect();
         let head = match head_n {
             0 => None,
-            n => match sub_head(be, model.output_head(), cfg.vocab, n) {
+            n => match sub_head(be, model.draft_output_head(), cfg.vocab, n) {
                 Ok(Some(h)) => Some(h),
                 Ok(None) => {
                     if n.saturating_add(384) < cfg.vocab {
@@ -449,7 +457,7 @@ impl DFlash2 {
     pub fn set_head_vocab(&mut self, model: &Model, n: usize) -> Result<()> {
         self.head = match n {
             0 => None,
-            n => sub_head(model.backend.as_ref(), model.output_head(), self.cfg.vocab, n)?,
+            n => sub_head(model.backend.as_ref(), model.draft_output_head(), self.cfg.vocab, n)?,
         };
         Ok(())
     }
@@ -551,7 +559,7 @@ impl DFlash2 {
         let c = &self.cfg;
         let p0 = ds.ctx;
         if profiling() {
-            be.synchronize().ok();
+            be.synchronize()?;
         }
         let mut t = Instant::now();
         ds.ensure(be, p0 + rows)?;
@@ -594,7 +602,7 @@ impl DFlash2 {
         let positions: Vec<u32> = (p0..p0 + slots).map(|p| p as u32).collect();
         let g = c.groups();
         if profiling() {
-            be.synchronize().ok();
+            be.synchronize()?;
             PROFILE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let mut t = Instant::now();
@@ -629,7 +637,7 @@ impl DFlash2 {
         be.copy_rows(&drafts, 0, &out, 1, n)?;
         let ud = match &self.head {
             Some((w, _)) => be.linear(&drafts, w)?,
-            None => be.linear(&drafts, model.output_head())?,
+            None => be.linear(&drafts, model.draft_output_head())?,
         };
         let hd = be.linear(&drafts, &self.hidden_proj)?;
         prof(be, 2, &mut t);

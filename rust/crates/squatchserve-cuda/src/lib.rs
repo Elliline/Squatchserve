@@ -94,6 +94,11 @@ struct Pool {
     free: Mutex<HashMap<usize, Vec<CUdeviceptr>>>,
     cached: Mutex<usize>,
     ctx: usize,
+    /// With CUDA graphs on (see `GraphState`): frees of this backend's
+    /// buffers wait here for its next stream wait (a free can't wait for the
+    /// GPU while a graph is recorded, nor while recorded work hasn't run).
+    /// None: graphs off, frees wait for the GPU and happen at once.
+    later: Mutex<Option<Vec<CUdeviceptr>>>,
 }
 
 const POOL_LIMIT: usize = 8 << 30;
@@ -114,13 +119,7 @@ impl Pool {
         };
         if *c + bytes > POOL_LIMIT {
             drop(c);
-            // SAFETY: ptr came from cuMemAlloc in this context; make it current
-            // first, and let queued work that may still use it finish.
-            unsafe {
-                cuCtxSetCurrent(self.ctx as CUcontext);
-                cuCtxSynchronize();
-                cuMemFree_v2(ptr);
-            }
+            self.free_device(ptr);
             return;
         }
         *c += bytes;
@@ -130,8 +129,50 @@ impl Pool {
     }
 }
 
+impl Pool {
+    /// Free one of this backend's allocations once queued work that may read
+    /// it is done: at the backend's next stream wait (graphs on), or now,
+    /// waiting for the GPU first (graphs off).
+    fn free_device(&self, ptr: CUdeviceptr) {
+        let mut later = match self.later.lock() {
+            Ok(l) => l,
+            Err(_) => return, // poisoned: leak rather than free in use
+        };
+        if let Some(v) = later.as_mut() {
+            v.push(ptr);
+            return;
+        }
+        // SAFETY: ptr came from cuMemAlloc in this context; make it current first,
+        // and let queued work that may still use it finish.
+        unsafe {
+            cuCtxSetCurrent(self.ctx as CUcontext);
+            cuCtxSynchronize();
+            cuMemFree_v2(ptr);
+        }
+    }
+
+    /// The frees kept for the next wait: call after this backend's stream is
+    /// drained (nothing recorded or queued still reads them).
+    fn free_kept(&self) {
+        let kept = match self.later.lock() {
+            Ok(mut l) => l.as_mut().map(std::mem::take).unwrap_or_default(),
+            Err(_) => return,
+        };
+        if kept.is_empty() {
+            return;
+        }
+        // SAFETY: allocations of this context; the work that read them has finished.
+        unsafe { cuCtxSetCurrent(self.ctx as CUcontext) };
+        for ptr in kept {
+            unsafe { cuMemFree_v2(ptr) };
+        }
+    }
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
+        // the backend drained its stream before it went (CudaBackend::drop)
+        self.free_kept();
         if let Ok(f) = self.free.lock() {
             // SAFETY: all pointers came from cuMemAlloc in this context.
             unsafe { cuCtxSetCurrent(self.ctx as CUcontext) };
@@ -148,21 +189,17 @@ impl Drop for Pool {
 pub struct CudaBuf {
     pub ptr: CUdeviceptr,
     pub bytes: usize,
-    pool: Option<Arc<Pool>>,
-    ctx: usize,
+    /// the owning backend's pool (also for unpooled buffers: their frees go through it)
+    pool: Arc<Pool>,
+    pooled: bool,
 }
 
 impl Drop for CudaBuf {
     fn drop(&mut self) {
-        match &self.pool {
-            Some(p) => p.give(self.ptr, self.bytes),
-            None => unsafe {
-                // SAFETY: owned allocation from this context; queued work that
-                // may still read it finishes first.
-                cuCtxSetCurrent(self.ctx as CUcontext);
-                cuCtxSynchronize();
-                cuMemFree_v2(self.ptr);
-            },
+        if self.pooled {
+            self.pool.give(self.ptr, self.bytes)
+        } else {
+            self.pool.free_device(self.ptr)
         }
     }
 }
@@ -182,6 +219,13 @@ struct PackedExperts {
 
 /// NVFP4 experts: pointer tables like PackedExperts (scales are E4M3
 /// bytes, one per 16 columns) plus each matrix's global scale.
+///
+/// With `down8` set, the down projections are FP8 instead (one block size
+/// for the layer, as in PackedExperts): `down_w` / `down_s` then point at
+/// FP8 weights and their float32 block scales, and `down_g` is empty. The
+/// gate/up and down kernels pass the same bf16 activations, so the FP4
+/// gate/up kernel pairs with the FP8 down kernel unchanged (Halo's recipe
+/// keeps the down projections at more bits than gate and up).
 struct PackedFp4 {
     gate_w: CudaBuf,
     gate_s: CudaBuf,
@@ -194,6 +238,7 @@ struct PackedFp4 {
     down_g: CudaBuf,
     inter: usize,
     hidden: usize,
+    down8: Option<[usize; 2]>,
 }
 
 /// Packed experts in either format.
@@ -227,7 +272,7 @@ impl<'a> Packed<'a> {
     fn small_ok(&self) -> bool {
         match self {
             Packed::Fp8(q) => q.inter % 512 == 0 && q.block[1] % 16 == 0,
-            Packed::Fp4(q) => q.inter % 16 == 0 && q.hidden % 32 == 0,
+            Packed::Fp4(q) => q.inter % 16 == 0 && q.hidden % 32 == 0 && q.down8.map_or(true, |b| q.inter % 512 == 0 && b[1] % 16 == 0),
         }
     }
     /// The grouped kernels' shape needs.
@@ -235,10 +280,40 @@ impl<'a> Packed<'a> {
         let base = self.inter() % 64 == 0 && self.hidden() % 64 == 0;
         match self {
             Packed::Fp8(q) => base && q.block[1] % 16 == 0,
-            Packed::Fp4(_) => base,
+            Packed::Fp4(q) => base && q.down8.map_or(true, |b| b[1] % 16 == 0),
         }
     }
 }
+
+/// CUDA graphs (off by default; `SQUATCHSERVE_CUDA_GRAPHS=<n>` turns them
+/// on with chunks of up to n launches). After each wait the stream records;
+/// every chunk of recorded work is cut off and run as one graph while the
+/// next chunk is recorded, and the next wait runs the rest. The graph of a
+/// chunk is updated in place from the same chunk of the last segment when
+/// its shape is the same (otherwise built anew). The same kernels run with
+/// the same arguments in the same order, so results are bit for bit the
+/// same; only the gaps between kernels shrink. A call that can't be
+/// recorded (a blocking copy or free) breaks the recording, and the next
+/// cut or wait reports an error rather than lose work silently.
+struct GraphState {
+    max: usize,
+    /// a recording was lost: every call fails until the next wait reports it
+    broken: bool,
+    /// work was lost since the last wait: that wait fails, whoever calls it
+    /// (the call that lost it may not be the one whose results it held)
+    lost: bool,
+    armed: bool,
+    /// a cuBLAS call since the last wait: nothing more is recorded until the next one
+    paused: bool,
+    capturing: bool,
+    chunk: usize,
+    in_chunk: usize,
+    execs: Vec<CUgraphExec>,
+    graphs: u64,
+    updated: u64,
+}
+// SAFETY: the exec handles are only used under the backend's graph mutex.
+unsafe impl Send for GraphState {}
 
 /// Pinned host memory for uploads: each upload is copied here and sent with
 /// an async copy on the stream. When the ring wraps, the stream is drained
@@ -258,6 +333,8 @@ pub struct CudaBackend {
     pool: Arc<Pool>,
     lock: Mutex<()>,
     ring: Mutex<Ring>,
+    /// CUDA graphs (`SQUATCHSERVE_CUDA_GRAPHS`, off by default): see `GraphState`.
+    graph: Mutex<GraphState>,
     /// Small constant tables uploaded once (rotary frequencies), by content.
     consts: Mutex<HashMap<Vec<u32>, Arc<CudaBuf>>>,
     device_name: String,
@@ -287,7 +364,13 @@ struct GvSeg {
     ldy: i32,
     epi: i32,
     c: f32,
+    /// NVFP4 scales (0 for bf16 weights) and global scale; FP8: float32 block scales
+    s: u64,
+    g: f32,
+    /// 0, or FP8 weights: 1 | log2(block rows) << 8 | log2(block cols) << 16 (kernels/fused.cu)
+    f8: i32,
 }
+const _: () = assert!(std::mem::size_of::<GvSeg>() == 48);
 const GV_SEGS: usize = 6;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -301,7 +384,7 @@ struct GvArgs {
     n: i32,
     ksplit: i32,
 }
-const _: () = assert!(std::mem::size_of::<GvArgs>() == 248);
+const _: () = assert!(std::mem::size_of::<GvArgs>() == 344);
 
 /// gemv epilogues (kernels/fused.cu `gv_epilogue`).
 const EPI_NONE: i32 = 0;
@@ -309,15 +392,133 @@ const EPI_HC_DOWN: i32 = 1;
 const EPI_HC_INJECT: i32 = 2;
 const EPI_SIGMOID: i32 = 3;
 
-/// One output block of a small-batch gemv: weight `[rows, K]` bf16 pointer,
-/// output pointer and its row stride, epilogue.
+/// One output block of a small-batch gemv: weight `[rows, K]` (bf16, NVFP4
+/// packed `[rows, K/2]` with E4M3 scales `s` and global `g`, or FP8 E4M3 with
+/// float32 block scales `s` described by `f8`), output pointer and its row
+/// stride, epilogue.
 struct Seg {
     w: u64,
+    s: u64,
+    g: f32,
+    f8: i32,
+    /// the weight's input columns (gemv checks them against its K)
+    cols: usize,
     rows: usize,
     y: u64,
     ldy: usize,
     epi: i32,
     c: f32,
+}
+
+/// A weight the small-batch gemv (and the fused ops built on it) reads
+/// directly: bf16, NVFP4 straight from its 4-bit data, or FP8 straight from
+/// its 8-bit data (`LinearWeight::Fp8Block` whose block is a power of two at
+/// least 8 columns wide, or covers the whole matrix; `f8` as `GvSeg::f8`).
+/// `Fp8` with `F8_INT8` in `f8` is an int8 `LinearWeight::Quant` (bits 8,
+/// a power-of-two group, a multiple of 32): the same byte layout and scale grid
+/// (blocks of 1 row x `group` columns), each weight `q * scale` in float32.
+#[derive(Clone, Copy)]
+enum GvW<'a> {
+    Bf16(&'a Tensor),
+    Fp4 { w: &'a Tensor, s: &'a Tensor, g: f32 },
+    Fp8 { w: &'a Tensor, s: &'a Tensor, f8: i32 },
+}
+
+/// `GvSeg::f8` bit: the weight bytes are int8 (two's complement) and each
+/// weight is `q * scale` in float32 (not rounded to bf16), as
+/// `LinearWeight::Quant` defines it; without it they are E4M3 and each weight
+/// is `rb(e4m3 * scale)`.
+const F8_INT8: i32 = 2;
+
+/// The block shift the FP8 gemv uses for a block side `b` of a matrix side
+/// `len`: log2(b) for a power of two (columns: at least 8, so a lane's 8
+/// columns share a scale), 24 for a block that covers the whole side.
+fn f8_shift(b: usize, len: usize, min: usize) -> Option<i32> {
+    if b >= len && len < (1 << 24) {
+        Some(24)
+    } else if b.is_power_of_two() && b >= min && b < (1 << 24) {
+        Some(b.trailing_zeros() as i32)
+    } else {
+        None
+    }
+}
+
+impl GvW<'_> {
+    /// output rows and input columns
+    fn rows(&self) -> usize {
+        match self {
+            GvW::Bf16(t) => t.shape[0],
+            GvW::Fp4 { w, .. } => w.shape[0],
+            GvW::Fp8 { w, .. } => w.shape[0],
+        }
+    }
+    fn cols(&self) -> usize {
+        match self {
+            GvW::Bf16(t) => t.shape[1],
+            GvW::Fp4 { w, .. } => 2 * w.shape[1],
+            GvW::Fp8 { w, .. } => w.shape[1],
+        }
+    }
+}
+
+fn gv_weight(w: &LinearWeight) -> Option<GvW<'_>> {
+    match w {
+        LinearWeight::Bf16(t) => Some(GvW::Bf16(t)),
+        LinearWeight::Nvfp4 { w, scale, global } => Some(GvW::Fp4 { w, s: scale, g: *global }),
+        LinearWeight::Fp8Block { w, scale, block } => {
+            let (m, k) = (w.shape[0], w.shape[1]);
+            let (s0, s1) = (f8_shift(block[0], m, 1)?, f8_shift(block[1], k, 8)?);
+            // the kernel reads scale[(r >> s0) * ncb + (c >> s1)]: the scales must be exactly that grid
+            let grid = |sh: i32, len: usize| if sh >= 24 { 1 } else { len.div_ceil(1 << sh) };
+            (scale.dtype == DType::F32 && scale.shape == [grid(s0, m), grid(s1, k)]).then_some(GvW::Fp8 { w, s: scale, f8: 1 | (s0 << 8) | (s1 << 16) })
+        }
+        // int8, one scale per `group` columns of a row: the FP8 gemv's scale grid with blocks of
+        // 1 x group, the bytes read as int8 (F8_INT8)
+        LinearWeight::Quant { w, scale, bits: 8, group, cols } => {
+            let m = w.shape[0];
+            let ok = w.dtype == DType::U8
+                && w.shape == [m, *cols]
+                && *group >= 32
+                && group.is_power_of_two()
+                && *group < (1 << 24)
+                && cols % group == 0
+                && scale.dtype == DType::F32
+                && scale.shape == [m, cols / group];
+            ok.then_some(GvW::Fp8 { w, s: scale, f8: 1 | F8_INT8 | ((group.trailing_zeros() as i32) << 16) })
+        }
+        _ => None,
+    }
+}
+
+/// Do FP8 scales `s` match a `[rows, cols]` weight with block shifts `f8`?
+fn f8_scales_fit(s: &Tensor, f8: i32, rows: usize, cols: usize) -> bool {
+    let grid = |sh: i32, len: usize| if sh >= 24 { 1 } else { len.div_ceil(1 << sh) };
+    let (s0, s1) = ((f8 >> 8) & 0xFF, (f8 >> 16) & 0xFF);
+    f8 & 1 == 1 && s.dtype == DType::F32 && s.shape == [grid(s0, rows), grid(s1, cols)]
+}
+
+/// A block size the packed expert kernels can take: each side from 1 to 2^20
+/// (they get it as an i32 and divide by it).
+fn block_ok(b: [usize; 2]) -> bool {
+    (1..=1 << 20).contains(&b[0]) && (1..=1 << 20).contains(&b[1])
+}
+
+/// The FP8 block if every expert's gate and up are NVFP4 and every down
+/// projection is FP8 with that one block and scales that fit it.
+fn fp4_with_fp8_down(experts: &[Expert]) -> Option<[usize; 2]> {
+    let mut block = None;
+    for e in experts {
+        if !matches!(e.gate, LinearWeight::Nvfp4 { .. }) || !matches!(e.up, LinearWeight::Nvfp4 { .. }) {
+            return None;
+        }
+        let LinearWeight::Fp8Block { w, scale, block: b } = &e.down else { return None };
+        let (m, k) = (w.shape[0], w.shape[1]);
+        if !block_ok(*b) || scale.dtype != DType::F32 || scale.numel() < m.div_ceil(b[0]) * k.div_ceil(b[1]) || block.is_some_and(|x| x != *b) {
+            return None;
+        }
+        block = Some(*b);
+    }
+    block
 }
 
 fn bf16_ptr(w: &LinearWeight) -> Option<&Tensor> {
@@ -335,13 +536,13 @@ fn dsize(d: DType) -> usize {
     }
 }
 
-const FUNCS: [&str; 52] = [
+const FUNCS: [&str; 56] = [
     "embedding", "strided_cols", "tile_cols", "bf16_to_f32", "gather_rows", "scatter_rows", "rms_norm", "gated_rms_norm", "unary",
     "binary", "swiglu", "hc_mix", "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope",
     "mean_rows", "attention", "index_scores", "fp8_route_gemv", "fp8_dequant", "moe_combine", "ple_gate", "gemv_n1", "gemv_n2",
     "gemv_n4", "gemv_n8", "hc_up_mix", "moe_topk", "moe_gateup_fp8", "moe_down_fp8", "conv_step", "dn_fused_128", "attn_prep",
     "attn_split", "attn_merge", "f32_to_bf16", "moe_sort", "moe_gg_gateup", "moe_gg_down", "moe_combine_k", "argmax_part", "argmax_final", "moe_gateup_fp4", "moe_down_fp4", "moe_gg_gateup_fp4", "moe_gg_down_fp4", "idx_select",
-    "concat_part", "block_conv2",
+    "concat_part", "block_conv2", "hc_up_mix_fp4", "gemm_fp4", "hc_up_mix_fp8", "gemm_i8",
 ];
 
 /// The kernel code a backend loaded, as the driver reports it.
@@ -446,12 +647,31 @@ impl CudaBackend {
             check_blas(cublasSetStream_v2(blas, stream), "set stream")?;
             let mut host = std::ptr::null_mut();
             check(cuMemHostAlloc(&mut host, RING_BYTES, 0), "pinned upload buffer")?;
-            let pool = Arc::new(Pool { free: Mutex::new(HashMap::new()), cached: Mutex::new(0), ctx: ctx as usize });
+            let graphs_max: usize = std::env::var("SQUATCHSERVE_CUDA_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            let pool = Arc::new(Pool {
+                free: Mutex::new(HashMap::new()),
+                cached: Mutex::new(0),
+                ctx: ctx as usize,
+                later: Mutex::new((graphs_max > 0).then(Vec::new)),
+            });
             Ok(CudaBackend {
                 h: Handles { ctx, dev, module, blas, stream, funcs },
                 pool,
                 lock: Mutex::new(()),
                 ring: Mutex::new(Ring { host: host as *mut u8, size: RING_BYTES, pos: 0 }),
+                graph: Mutex::new(GraphState {
+                    max: graphs_max,
+                    broken: false,
+                    lost: false,
+                    armed: false,
+                    paused: false,
+                    capturing: false,
+                    chunk: 0,
+                    in_chunk: 0,
+                    execs: Vec::new(),
+                    graphs: 0,
+                    updated: 0,
+                }),
                 consts: Mutex::new(HashMap::new()),
                 device_name,
                 kernels,
@@ -484,19 +704,24 @@ impl CudaBackend {
         let bytes = bytes.max(1).next_multiple_of(256);
         if pooled {
             if let Some(ptr) = self.pool.take(bytes) {
-                return Ok(CudaBuf { ptr, bytes, pool: Some(self.pool.clone()), ctx: self.h.ctx as usize });
+                return Ok(CudaBuf { ptr, bytes, pool: self.pool.clone(), pooled: true });
             }
         }
         let mut ptr = 0;
         // SAFETY: valid out-pointer; context is current (callers hold `enter`).
-        let r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
+        let mut r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
+        if r != CUDA_SUCCESS && self.pool.later.lock().is_ok_and(|l| l.as_ref().is_some_and(|v| !v.is_empty())) {
+            // graphs on: frees waiting for the next wait may make room
+            self.drain(false)?;
+            r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
+        }
         if r != CUDA_SUCCESS {
             return Err(Error::backend(format!(
                 "out of GPU memory allocating {:.1} MB (CUDA error {r}); free memory or use a shorter context",
                 bytes as f64 / 1e6
             )));
         }
-        Ok(CudaBuf { ptr, bytes, pool: if pooled { Some(self.pool.clone()) } else { None }, ctx: self.h.ctx as usize })
+        Ok(CudaBuf { ptr, bytes, pool: self.pool.clone(), pooled })
     }
 
     fn new_tensor(&self, dtype: DType, shape: &[usize], pooled: bool) -> Result<Tensor> {
@@ -538,6 +763,7 @@ impl CudaBackend {
             self.sync_stream()?;
             off = 0;
         }
+        self.graph_arm()?;
         // SAFETY: off + len <= size; the region's previous copy has finished
         // (regions are used once between wraps, and a wrap drains the stream).
         unsafe {
@@ -549,8 +775,137 @@ impl CudaBackend {
     }
 
     fn sync_stream(&self) -> Result<()> {
+        self.drain(true)
+    }
+
+    /// Run what is recorded, wait for the stream, free what waited, start a
+    /// new segment; `report`: return lost work's error (a wait). Without it
+    /// (the out-of-memory retry in `alloc_raw`) the loss stays for the next
+    /// wait, the read-back of the step that it belongs to.
+    fn drain(&self, report: bool) -> Result<()> {
+        let mut g = self.graph.lock().map_err(|_| Error::backend("CUDA graph lock poisoned"))?;
+        if g.capturing {
+            // the rest queued since the last cut runs now, as the segment's last
+            // graph (a failure marks the work lost, reported below)
+            let _ = self.graph_cut(&mut g);
+        }
         // SAFETY: the stream lives as long as the backend.
-        check(unsafe { cuStreamSynchronize(self.h.stream) }, "synchronize")
+        check(unsafe { cuStreamSynchronize(self.h.stream) }, "synchronize")?;
+        self.pool.free_kept();
+        g.broken = false;
+        g.armed = g.max > 0;
+        g.paused = false;
+        g.chunk = 0;
+        g.in_chunk = 0;
+        if report && std::mem::take(&mut g.lost) {
+            // the work of a broken recording never ran: this wait's caller must not read its results
+            return Err(Error::backend("CUDA graph recording was lost (broken, or could not be built or run); work since the last wait did not run"));
+        }
+        Ok(())
+    }
+
+    /// Graphs: before a call that can't be recorded (cuBLAS), run what is
+    /// recorded so far and record nothing more until the next wait.
+    fn graph_pause(&self) -> Result<()> {
+        let mut g = self.graph.lock().map_err(|_| Error::backend("CUDA graph lock poisoned"))?;
+        if g.capturing {
+            self.graph_cut(&mut g)?;
+        }
+        g.armed = false;
+        g.paused = true;
+        Ok(())
+    }
+
+    /// Graphs: end the recording, run it as one graph (updating this chunk's
+    /// graph from the last segment when it has the same shape), stop recording.
+    fn graph_cut(&self, g: &mut GraphState) -> Result<()> {
+        g.capturing = false;
+        let mut graph: CUgraph = std::ptr::null_mut();
+        // SAFETY: the stream is recording (graph_arm); the graph is ours to destroy; an
+        // exec is replaced only after the last wait, so none of them is running.
+        unsafe {
+            let r = cuStreamEndCapture(self.h.stream, &mut graph);
+            if r != CUDA_SUCCESS {
+                // the next launch starts clean; the next wait reports the loss
+                g.broken = true;
+                g.lost = true;
+                return check(r, "graph capture (a call broke it: the recorded work is lost)");
+            }
+            if g.execs.len() <= g.chunk {
+                g.execs.push(std::ptr::null_mut());
+            }
+            let slot = g.chunk;
+            let mut info = CUgraphExecUpdateResultInfo { result: 0, error_node: std::ptr::null_mut(), error_from_node: std::ptr::null_mut() };
+            if !g.execs[slot].is_null() && cuGraphExecUpdate_v2(g.execs[slot], graph, &mut info) == 0 {
+                g.updated += 1;
+            } else {
+                if !g.execs[slot].is_null() {
+                    cuGraphExecDestroy(g.execs[slot]);
+                    g.execs[slot] = std::ptr::null_mut();
+                }
+                let mut exec: CUgraphExec = std::ptr::null_mut();
+                let r = cuGraphInstantiateWithFlags(&mut exec, graph, 0);
+                if r != 0 {
+                    cuGraphDestroy(graph);
+                    g.broken = true;
+                    g.lost = true;
+                    return check(r, "graph instantiate");
+                }
+                g.execs[slot] = exec;
+            }
+            g.graphs += 1;
+            let r = cuGraphLaunch(g.execs[slot], self.h.stream);
+            cuGraphDestroy(graph);
+            if r != 0 {
+                g.broken = true;
+                g.lost = true;
+            }
+            check(r, "graph launch")?;
+        }
+        g.chunk += 1;
+        g.in_chunk = 0;
+        Ok(())
+    }
+
+    /// Graphs: before work is queued, start recording after a wait, or cut
+    /// the recording when the chunk is full (the GPU runs it while the next
+    /// one is recorded). Chunks grow 8, 16, 32, ... up to the set size.
+    fn graph_arm(&self) -> Result<()> {
+        let mut g = self.graph.lock().map_err(|_| Error::backend("CUDA graph lock poisoned"))?;
+        if g.max == 0 {
+            return Ok(());
+        }
+        if g.broken {
+            // the call that lost the recording returned its error (and nothing
+            // swallows a wait's error); start clean: drain, free what waited
+            // SAFETY: this backend's stream, context current (callers hold `enter`).
+            check(unsafe { cuStreamSynchronize(self.h.stream) }, "stream synchronize")?;
+            self.pool.free_kept();
+            g.broken = false;
+            g.armed = false;
+            g.paused = true; // eager until the next wait
+            return Ok(());
+        }
+        if g.capturing && g.in_chunk >= (8usize << g.chunk.min(20)).min(g.max) {
+            self.graph_cut(&mut g)?;
+            g.armed = !g.paused;
+        }
+        if g.armed && !g.capturing {
+            // SAFETY: the stream belongs to this backend; work queued before (a running
+            // graph) stays ahead of what is recorded; relaxed mode lets the pool allocate.
+            check(unsafe { cuStreamBeginCapture_v2(self.h.stream, CU_STREAM_CAPTURE_MODE_RELAXED) }, "graph capture start")?;
+            g.capturing = true;
+        }
+        g.armed = false;
+        if g.capturing {
+            g.in_chunk += 1;
+        }
+        Ok(())
+    }
+
+    /// Graph counts: (graphs run, of them by updating an earlier one).
+    pub fn graph_counts(&self) -> (u64, u64) {
+        self.graph.lock().map(|g| (g.graphs, g.updated)).unwrap_or((0, 0))
     }
 
     fn upload_i32_raw(&self, v: &[i32]) -> Result<CudaBuf> {
@@ -586,6 +941,7 @@ impl CudaBackend {
     }
 
     fn launch3(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[Arg]) -> Result<()> {
+        self.graph_arm()?;
         let f = *self.h.funcs.get(name).ok_or_else(|| Error::backend(format!("no kernel {name}")))?;
         let mut vals: Vec<[u8; 8]> = args
             .iter()
@@ -634,6 +990,8 @@ impl CudaBackend {
 
     /// y[n, m] (float32) = x[n, k] · w[m, k]ᵀ, bf16 inputs.
     fn gemm_f32(&self, x: u64, n: usize, k: usize, w: u64, m: usize, y: u64) -> Result<()> {
+        // cuBLAS may allocate or wait inside: never while a graph is being recorded
+        self.graph_pause()?;
         let (alpha, beta) = (1.0f32, 0.0f32);
         // SAFETY: device pointers sized n*k, m*k and n*m bf16 by the callers.
         check_blas(
@@ -683,8 +1041,41 @@ impl CudaBackend {
                 self.dequant(w, scale, *block, tmp.ptr)?;
                 self.gemm(x, n, k, tmp.ptr, m, y)
             }
-            LinearWeight::Nvfp4 { .. } => Err(Error::backend("the CUDA backend runs NVFP4 only for MoE experts (dense NVFP4 layers aren't supported)")),
-            LinearWeight::Quant { .. } => Err(Error::backend("integer weights (--weights q8 / q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
+            LinearWeight::Nvfp4 { w, scale, global } => {
+                // straight from the 4-bit data (kernels/fused.cu gemm_fp4); k is a multiple of 32
+                if k % 32 != 0 {
+                    return Err(Error::backend("NVFP4 linear: the input size must be a multiple of 32"));
+                }
+                self.launch(
+                    "gemm_fp4",
+                    (m.div_ceil(64) as u32, n.div_ceil(32) as u32),
+                    128,
+                    &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::F(*global), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32)],
+                )
+            }
+            // int8 with one scale per `group` columns (checkpoints that store it, e.g. SAIT's
+            // nvfp4-mixed-halo-q8), straight from the bytes (kernels/fused.cu gemm_i8: the
+            // scale applied to each 32 columns' partial sum, as the small-batch gemv applies it
+            // per weight; both q * scale in float32, never rounded to bf16)
+            LinearWeight::Quant { w, scale, bits: 8, group, cols } => {
+                let ok = w.dtype == DType::U8
+                    && w.shape == [m, *cols]
+                    && *group > 0
+                    && group % 32 == 0
+                    && cols % group == 0
+                    && scale.dtype == DType::F32
+                    && scale.shape == [m, cols / group];
+                if !ok || m > i32::MAX as usize || k > i32::MAX as usize || n > i32::MAX as usize {
+                    return Err(Error::backend("int8 linear: the weight, its scales and the group (a multiple of 32) don't fit together"));
+                }
+                self.launch(
+                    "gemm_i8",
+                    (m.div_ceil(64) as u32, n.div_ceil(32) as u32),
+                    128,
+                    &[Arg::P(y), Arg::P(x), Arg::P(self.ptr(w)?), Arg::P(self.ptr(scale)?), Arg::I(n as i32), Arg::I(m as i32), Arg::I(k as i32), Arg::I(*group as i32)],
+                )
+            }
+            LinearWeight::Quant { .. } => Err(Error::backend("4-bit integer weights (--weights q4) are not supported by the CUDA backend yet; use --weights bf16 or fp8")),
             LinearWeight::Gguf { .. } => Err(Error::backend("GGUF weights are supported by the Vulkan, ROCm and CPU backends, not CUDA")),
             LinearWeight::Affine { .. } => Err(Error::backend("the CUDA backend doesn't read MLX-quantized weights (use the FP8 checkpoint)")),
         }
@@ -697,10 +1088,13 @@ impl CudaBackend {
         if n == 0 || n > SMALL_N || k % 256 != 0 || segs.is_empty() || segs.len() > GV_SEGS {
             return Err(Error::backend("gemv: unsupported shape"));
         }
+        if segs.iter().any(|sg| sg.cols != k) {
+            return Err(Error::backend("gemv: a weight's input size differs from K"));
+        }
         let mut a = GvArgs { x, ldx: ldx as i32, k: k as i32, n: n as i32, nseg: segs.len() as i32, ..Default::default() };
         let mut total = 0usize;
         for (i, sg) in segs.iter().enumerate() {
-            a.seg[i] = GvSeg { w: sg.w, y: sg.y, rows: sg.rows as i32, ldy: sg.ldy as i32, epi: sg.epi, c: sg.c };
+            a.seg[i] = GvSeg { w: sg.w, y: sg.y, rows: sg.rows as i32, ldy: sg.ldy as i32, epi: sg.epi, c: sg.c, s: sg.s, g: sg.g, f8: sg.f8 };
             a.row_start[i] = total as i32;
             total += sg.rows;
         }
@@ -725,6 +1119,30 @@ impl CudaBackend {
         // SAFETY: GvArgs is repr(C) plain data (pointers and numbers).
         let bytes = unsafe { std::slice::from_raw_parts(&a as *const GvArgs as *const u8, std::mem::size_of::<GvArgs>()) }.to_vec();
         self.launch(name, (blocks as u32, 1), 256, &[Arg::B(bytes)])
+    }
+
+    /// A gemv segment for a weight of either form gv_weight accepts.
+    fn wseg(&self, w: GvW, rows: usize, y: u64, ldy: usize, epi: i32, c: f32) -> Result<Seg> {
+        // the kernel reads `rows` rows of the weight (and of its scales)
+        if rows != w.rows() {
+            return Err(Error::backend(format!("gemv: {rows} rows asked of a weight with {}", w.rows())));
+        }
+        if let GvW::Fp4 { s, .. } = w {
+            if s.shape != [w.rows(), w.cols() / 16] {
+                return Err(Error::backend("gemv: NVFP4 scales don't match the weight"));
+            }
+        }
+        if let GvW::Fp8 { s, f8, .. } = w {
+            if !f8_scales_fit(s, f8, w.rows(), w.cols()) {
+                return Err(Error::backend("gemv: FP8 scales don't match the weight"));
+            }
+        }
+        let cols = w.cols();
+        Ok(match w {
+            GvW::Bf16(t) => Seg { w: self.ptr(t)?, s: 0, g: 0.0, f8: 0, cols, rows, y, ldy, epi, c },
+            GvW::Fp4 { w, s, g } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g, f8: 0, cols, rows, y, ldy, epi, c },
+            GvW::Fp8 { w, s, f8 } => Seg { w: self.ptr(w)?, s: self.ptr(s)?, g: 0.0, f8, cols, rows, y, ldy, epi, c },
+        })
     }
 
     /// conv_step kernel: causal depthwise conv over `n` rows of x (row stride
@@ -873,6 +1291,10 @@ impl CudaBackend {
         let dhead = [Arg::P(y.ptr), Arg::P(a.ptr), Arg::P(sorted.ptr), Arg::P(te.ptr), Arg::P(t0.ptr), Arg::P(tr.ptr), Arg::P(nt.ptr)];
         let (dname, dtail): (&'static str, Vec<Arg>) = match pe {
             Packed::Fp8(q) => ("moe_gg_down", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)]),
+            Packed::Fp4(q) if q.down8.is_some() => {
+                let b = q.down8.unwrap();
+                ("moe_gg_down", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(b[0] as i32), Arg::I(b[1] as i32)])
+            }
             Packed::Fp4(q) => ("moe_gg_down_fp4", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::P(q.down_g.ptr), Arg::I(d as i32), Arg::I(inter as i32)]),
         };
         let dargs: Vec<Arg> = dhead.into_iter().chain(dtail).collect();
@@ -887,7 +1309,7 @@ impl CudaBackend {
         let (n, d) = shape2(x);
         let cdim = 2 * p.hk * p.dk + p.hv * p.dv;
         let vd = p.hv * p.dv;
-        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(bf16_ptr);
+        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(gv_weight);
         let shapes_ok = p.dk == 128
             && p.dv == 128
             && p.hv % p.hk == 0
@@ -912,10 +1334,10 @@ impl CudaBackend {
         let a = self.act(&[n, p.hv])?;
         if n <= SMALL_N && d % 256 == 0 && ws.iter().all(Option::is_some) {
             let segs = [
-                Seg { w: self.ptr(ws[0].unwrap())?, rows: cdim, y: self.ptr(&qkv)?, ldy: cdim, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[1].unwrap())?, rows: vd, y: self.ptr(&z)?, ldy: vd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[2].unwrap())?, rows: p.hv, y: self.ptr(&b)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[3].unwrap())?, rows: p.hv, y: self.ptr(&a)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+                self.wseg(ws[0].unwrap(), cdim, self.ptr(&qkv)?, cdim, EPI_NONE, 0.0)?,
+                self.wseg(ws[1].unwrap(), vd, self.ptr(&z)?, vd, EPI_NONE, 0.0)?,
+                self.wseg(ws[2].unwrap(), p.hv, self.ptr(&b)?, p.hv, EPI_NONE, 0.0)?,
+                self.wseg(ws[3].unwrap(), p.hv, self.ptr(&a)?, p.hv, EPI_NONE, 0.0)?,
             ];
             self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         } else {
@@ -951,17 +1373,18 @@ impl CudaBackend {
             ],
         )?;
         let out = self.act(&[n, p.out.out_features()])?;
-        match bf16_ptr(p.out) {
+        match gv_weight(p.out) {
             Some(t) if n <= SMALL_N && vd % 256 == 0 => {
-                self.gemv(self.ptr(&o)?, vd, n, vd, &[Seg { w: self.ptr(t)?, rows: t.shape[0], y: self.ptr(&out)?, ldy: t.shape[0], epi: EPI_NONE, c: 0.0 }])?
+                self.gemv(self.ptr(&o)?, vd, n, vd, &[self.wseg(t, t.rows(), self.ptr(&out)?, t.rows(), EPI_NONE, 0.0)?])?
             }
             _ => self.linear_into(self.ptr(&o)?, n, p.out, self.ptr(&out)?)?,
         }
         Ok(out)
     }
 
-    /// Pointer tables for NVFP4 experts (see PackedFp4).
-    fn prepare_fp4(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+    /// Pointer tables for NVFP4 experts (see PackedFp4). `down8`: the down
+    /// projections are FP8 with this block (checked by the caller).
+    fn prepare_fp4(&self, experts: Vec<Expert>, down8: Option<[usize; 2]>) -> Result<ExpertSet> {
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut glob: [Vec<f32>; 3] = Default::default();
         let (inter, hidden) = (experts[0].gate.out_features(), experts[0].gate.in_features());
@@ -970,10 +1393,17 @@ impl CudaBackend {
                 return Err(Error::backend("NVFP4 experts of different shapes"));
             }
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
-                if let LinearWeight::Nvfp4 { w, scale, global } = lw {
-                    cols[2 * i].push(self.ptr(w)?);
-                    cols[2 * i + 1].push(self.ptr(scale)?);
-                    glob[i].push(*global);
+                match lw {
+                    LinearWeight::Nvfp4 { w, scale, global } if i < 2 || down8.is_none() => {
+                        cols[2 * i].push(self.ptr(w)?);
+                        cols[2 * i + 1].push(self.ptr(scale)?);
+                        glob[i].push(*global);
+                    }
+                    LinearWeight::Fp8Block { w, scale, block } if i == 2 && down8 == Some(*block) => {
+                        cols[4].push(self.ptr(w)?);
+                        cols[5].push(self.ptr(scale)?);
+                    }
+                    _ => return Err(Error::backend("NVFP4 experts: a projection in an unexpected format")),
                 }
             }
         }
@@ -991,15 +1421,16 @@ impl CudaBackend {
             down_g: upf(&glob[2])?,
             inter,
             hidden,
+            down8,
         };
         Ok(ExpertSet { experts: Arc::new(experts), packed: Some(Arc::new(packed) as Arc<dyn std::any::Any + Send + Sync>) })
     }
 
     /// Small-batch hyper-connection read (see fused::hc_read).
-    fn hc_read_small(&self, hs: &Tensor, p: &squatchserve_core::fused::HcParams, down: &Tensor, up: &Tensor, inject: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>)> {
+    fn hc_read_small(&self, hs: &Tensor, p: &squatchserve_core::fused::HcParams, down: GvW, up: GvW, inject: Option<GvW>) -> Result<(Tensor, Option<Tensor>)> {
         let (n, c) = shape2(hs);
         let (s, d) = (p.streams, p.dim);
-        let r = down.shape[0];
+        let r = down.rows();
         let normed = self.act(&[n, c])?;
         self.launch(
             "rms_norm",
@@ -1012,24 +1443,54 @@ impl CudaBackend {
             Some(_) => Some(self.act(&[n, s])?),
             None => None,
         };
-        let mut segs = vec![Seg { w: self.ptr(down)?, rows: r, y: self.ptr(&m)?, ldy: r, epi: EPI_HC_DOWN, c: 1.0 / s as f32 }];
+        let mut segs = vec![self.wseg(down, r, self.ptr(&m)?, r, EPI_HC_DOWN, 1.0 / s as f32)?];
         if let (Some(inj), Some(iw)) = (inject, iw.as_ref()) {
-            segs.push(Seg { w: self.ptr(inj)?, rows: s, y: self.ptr(iw)?, ldy: s, epi: EPI_HC_INJECT, c: 1.0 / s as f32 });
+            segs.push(self.wseg(inj, s, self.ptr(iw)?, s, EPI_HC_INJECT, 1.0 / s as f32)?);
         }
         self.gemv(self.ptr(&normed)?, c, n, c, &segs)?;
         let x = self.act(&[n, d])?;
-        self.launch(
-            "hc_up_mix",
-            ((n * d * 32).div_ceil(256) as u32, 1),
-            256,
-            &[Arg::P(self.ptr(&x)?), Arg::P(self.ptr(&m)?), Arg::P(self.ptr(up)?), Arg::P(self.ptr(&normed)?), Arg::I(n as i32), Arg::I(d as i32), Arg::I(s as i32), Arg::I(r as i32)],
-        )?;
+        let grid = ((n * d * 32).div_ceil(256) as u32, 1);
+        let (out, mp, xn) = (Arg::P(self.ptr(&x)?), Arg::P(self.ptr(&m)?), Arg::P(self.ptr(&normed)?));
+        let dims = [Arg::I(n as i32), Arg::I(d as i32), Arg::I(s as i32), Arg::I(r as i32)];
+        match up {
+            GvW::Bf16(t) => self.launch("hc_up_mix", grid, 256, &[[out, mp, Arg::P(self.ptr(t)?), xn].as_slice(), &dims].concat())?,
+            GvW::Fp4 { w, s: sc, g } => self.launch("hc_up_mix_fp4", grid, 256, &[[out, mp, Arg::P(self.ptr(w)?), Arg::P(self.ptr(sc)?), Arg::F(g), xn].as_slice(), &dims].concat())?,
+            GvW::Fp8 { w, s: sc, f8 } => {
+                if !f8_scales_fit(sc, f8, up.rows(), up.cols()) {
+                    return Err(Error::backend("hc_read: FP8 scales don't match the weight"));
+                }
+                self.launch("hc_up_mix_fp8", grid, 256, &[[out, mp, Arg::P(self.ptr(w)?), Arg::P(self.ptr(sc)?), Arg::I(f8), xn].as_slice(), &dims].concat())?
+            }
+        }
         Ok((x, iw))
     }
 }
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
+        // graphs: run or drop what is recorded, drain the stream, then free
+        // what waited for it and the cached graphs
+        {
+            let mut g = self.graph.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: handles created in `new`; nothing else uses this backend now.
+            unsafe {
+                cuCtxSetCurrent(self.h.ctx);
+                if g.capturing {
+                    let mut graph: CUgraph = std::ptr::null_mut();
+                    if cuStreamEndCapture(self.h.stream, &mut graph) == CUDA_SUCCESS && !graph.is_null() {
+                        cuGraphDestroy(graph);
+                    }
+                    g.capturing = false;
+                }
+                cuStreamSynchronize(self.h.stream);
+                for e in g.execs.drain(..) {
+                    if !e.is_null() {
+                        cuGraphExecDestroy(e);
+                    }
+                }
+            }
+        }
+        self.pool.free_kept();
         // SAFETY: handles created in `new`.
         unsafe {
             cuCtxSetCurrent(self.h.ctx);
@@ -1126,7 +1587,12 @@ impl Backend for CudaBackend {
         refuse_unsupported_nvfp4(self, &experts)?;
         let _g = self.enter()?;
         if !experts.is_empty() && experts.iter().all(|e| [&e.gate, &e.up, &e.down].iter().all(|w| matches!(w, LinearWeight::Nvfp4 { .. }))) {
-            return self.prepare_fp4(experts);
+            return self.prepare_fp4(experts, None);
+        }
+        // NVFP4 gate/up with FP8 down projections: one block for every down
+        // projection, its scales the size that block needs
+        if let Some(b) = fp4_with_fp8_down(&experts) {
+            return self.prepare_fp4(experts, Some(b));
         }
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
@@ -1145,7 +1611,7 @@ impl Backend for CudaBackend {
                         // next to 128x128) runs unpacked, each weight with
                         // its own block
                         let (m, k) = (w.shape[0], w.shape[1]);
-                        let fits = |b: [usize; 2]| b[0] > 0 && b[1] > 0 && scale.numel() >= m.div_ceil(b[0]) * k.div_ceil(b[1]);
+                        let fits = |b: [usize; 2]| block_ok(b) && scale.numel() >= m.div_ceil(b[0]) * k.div_ceil(b[1]);
                         if meta.is_some_and(|(_, _, b)| b != *block) || !fits(*block) {
                             all_fp8 = false;
                         }
@@ -1201,9 +1667,9 @@ impl Backend for CudaBackend {
             return Err(Error::backend(format!("linear: input has {k} columns, weight expects {}", w.in_features())));
         }
         let out = self.act(&[n, w.out_features()])?;
-        match bf16_ptr(w) {
+        match gv_weight(w) {
             Some(t) if n <= SMALL_N && k % 256 == 0 => {
-                self.gemv(self.ptr(x)?, k, n, k, &[Seg { w: self.ptr(t)?, rows: w.out_features(), y: self.ptr(&out)?, ldy: w.out_features(), epi: EPI_NONE, c: 0.0 }])?
+                self.gemv(self.ptr(x)?, k, n, k, &[self.wseg(t, w.out_features(), self.ptr(&out)?, w.out_features(), EPI_NONE, 0.0)?])?
             }
             _ => self.linear_into(self.ptr(x)?, n, w, self.ptr(&out)?)?,
         }
@@ -1625,14 +2091,14 @@ impl Backend for CudaBackend {
 
     fn hc_read(&self, hs: &Tensor, p: &fused::HcParams) -> Result<(Tensor, Option<Tensor>)> {
         let n = hs.rows();
-        let (down, up) = (bf16_ptr(p.down), bf16_ptr(p.up));
-        let inject = p.inject.map(bf16_ptr);
+        let (down, up) = (gv_weight(p.down), gv_weight(p.up));
+        let inject = p.inject.map(gv_weight);
         let c = p.streams * p.dim;
         let fits = n <= SMALL_N
             && hs.cols() == c
             && c % 256 == 0
-            && down.is_some_and(|t| t.shape[1] == c)
-            && up.is_some_and(|t| t.shape[1] % 256 == 0 && t.shape[0] == c)
+            && down.is_some_and(|t| t.cols() == c)
+            && up.is_some_and(|t| t.cols() % 256 == 0 && t.rows() == c && down.is_some_and(|d| d.rows() == t.cols()))
             && inject.is_none_or(|i| i.is_some());
         if !fits {
             return fused::hc_read(self, hs, p);
@@ -1653,13 +2119,13 @@ impl Backend for CudaBackend {
         let (n, d) = shape2(x);
         let cdim = 2 * p.hk * p.dk + p.hv * p.dv;
         let vd = p.hv * p.dv;
-        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(bf16_ptr);
+        let ws = [p.in_qkv, p.in_z, p.in_b, p.in_a].map(gv_weight);
         let ok = states.len() == n
             && n <= SMALL_N
             && d % 256 == 0
             && vd % 256 == 0
             && ws.iter().all(Option::is_some)
-            && bf16_ptr(p.out).is_some()
+            && gv_weight(p.out).is_some()
             && p.dk == 128
             && p.dv == 128
             && p.hv % p.hk == 0
@@ -1675,10 +2141,10 @@ impl Backend for CudaBackend {
         let b = self.act(&[n, p.hv])?;
         let a = self.act(&[n, p.hv])?;
         let segs = [
-            Seg { w: self.ptr(ws[0].unwrap())?, rows: cdim, y: self.ptr(&qkv)?, ldy: cdim, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[1].unwrap())?, rows: vd, y: self.ptr(&z)?, ldy: vd, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[2].unwrap())?, rows: p.hv, y: self.ptr(&b)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[3].unwrap())?, rows: p.hv, y: self.ptr(&a)?, ldy: p.hv, epi: EPI_NONE, c: 0.0 },
+            self.wseg(ws[0].unwrap(), cdim, self.ptr(&qkv)?, cdim, EPI_NONE, 0.0)?,
+            self.wseg(ws[1].unwrap(), vd, self.ptr(&z)?, vd, EPI_NONE, 0.0)?,
+            self.wseg(ws[2].unwrap(), p.hv, self.ptr(&b)?, p.hv, EPI_NONE, 0.0)?,
+            self.wseg(ws[3].unwrap(), p.hv, self.ptr(&a)?, p.hv, EPI_NONE, 0.0)?,
         ];
         self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         let qc = self.act(&[n, cdim])?;
@@ -1711,9 +2177,9 @@ impl Backend for CudaBackend {
                 ],
             )?;
         }
-        let t = bf16_ptr(p.out).unwrap();
-        let out = self.act(&[n, t.shape[0]])?;
-        self.gemv(self.ptr(&o)?, vd, n, vd, &[Seg { w: self.ptr(t)?, rows: t.shape[0], y: self.ptr(&out)?, ldy: t.shape[0], epi: EPI_NONE, c: 0.0 }])?;
+        let t = gv_weight(p.out).unwrap();
+        let out = self.act(&[n, t.rows()])?;
+        self.gemv(self.ptr(&o)?, vd, n, vd, &[self.wseg(t, t.rows(), self.ptr(&out)?, t.rows(), EPI_NONE, 0.0)?])?;
         Ok(out)
     }
 
@@ -1763,12 +2229,23 @@ impl Backend for CudaBackend {
         let pe = Packed::of(p.experts);
         let ne = p.router.out_features();
         let k = p.top_k;
-        let shared = [p.router, p.sh_gate, p.sh_up, p.sh_gate_w, p.sh_down].map(bf16_ptr);
+        let shared = [p.router, p.sh_gate, p.sh_up, p.sh_gate_w, p.sh_down].map(gv_weight);
+        // the shared down projection is read by the routed down kernel: bf16 always,
+        // NVFP4 only by moe_down_fp4
+        let sh_down_ok = match shared[4] {
+            Some(GvW::Bf16(_)) => true,
+            Some(GvW::Fp4 { .. }) => matches!(pe, Some(Packed::Fp4(q)) if q.down8.is_none()) && p.sh_down.in_features() % 256 == 0,
+            // the routed down kernels have no FP8 shared-expert read
+            Some(GvW::Fp8 { .. }) | None => false,
+        };
         let small_ok = n <= SMALL_N
             && d % 512 == 0
             && ne <= 1024
             && (1..=32).contains(&k)
             && shared.iter().all(Option::is_some)
+            && sh_down_ok
+            && p.sh_down.in_features() == p.sh_gate.out_features()
+            && p.sh_down.out_features() == d
             && pe.is_some_and(|pe| pe.hidden() == d && pe.small_ok() && pe.inter() == p.sh_gate.out_features())
             && p.experts.experts.len() == ne;
         if !small_ok {
@@ -1785,6 +2262,13 @@ impl Backend for CudaBackend {
                 };
                 return fused::moe_shared_add(self, x, p, &routed);
             }
+            // NVFP4 + FP8 down layers run only in the two packed paths above (the
+            // generic path below needs FP8 experts): say why, not "needs FP8 experts"
+            if matches!(pe, Some(Packed::Fp4(q)) if q.down8.is_some()) {
+                return Err(Error::backend(
+                    "moe: this layer's NVFP4 gate/up + FP8 down experts need a bf16 shared-expert down projection, a gemv-readable router and shared gate/up, and sizes that are multiples of 512 (decode) / 64 (prompt)",
+                ));
+            }
             return fused::moe(self, x, p);
         }
         let pe = pe.unwrap();
@@ -1795,10 +2279,10 @@ impl Backend for CudaBackend {
         let ush = self.act(&[n, si])?;
         let sg = self.act(&[n, 1])?;
         let segs = [
-            Seg { w: self.ptr(shared[0].unwrap())?, rows: ne, y: self.ptr(&logits)?, ldy: ne, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(shared[1].unwrap())?, rows: si, y: self.ptr(&gsh)?, ldy: si, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(shared[2].unwrap())?, rows: si, y: self.ptr(&ush)?, ldy: si, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(shared[3].unwrap())?, rows: 1, y: self.ptr(&sg)?, ldy: 1, epi: EPI_SIGMOID, c: 0.0 },
+            self.wseg(shared[0].unwrap(), ne, self.ptr(&logits)?, ne, EPI_NONE, 0.0)?,
+            self.wseg(shared[1].unwrap(), si, self.ptr(&gsh)?, si, EPI_NONE, 0.0)?,
+            self.wseg(shared[2].unwrap(), si, self.ptr(&ush)?, si, EPI_NONE, 0.0)?,
+            self.wseg(shared[3].unwrap(), 1, self.ptr(&sg)?, 1, EPI_SIGMOID, 0.0)?,
         ];
         self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         let eb = self.alloc_raw(n * k * 4, true)?;
@@ -1827,13 +2311,24 @@ impl Backend for CudaBackend {
         let y = self.act(&[n, d])?;
         let (dn_name, dn_w): (&'static str, Vec<Arg>) = match pe {
             Packed::Fp8(q) => ("moe_down_fp8", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)]),
+            Packed::Fp4(q) if q.down8.is_some() => {
+                let b = q.down8.unwrap();
+                ("moe_down_fp8", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(b[0] as i32), Arg::I(b[1] as i32)])
+            }
             Packed::Fp4(q) => ("moe_down_fp4", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::P(q.down_g.ptr), Arg::I(d as i32), Arg::I(inter as i32)]),
         };
+        let (sh_w, sh_tail) = match shared[4].unwrap() {
+            GvW::Bf16(t) => (self.ptr(t)?, vec![]),
+            GvW::Fp4 { w, s, g } => (self.ptr(w)?, vec![Arg::P(self.ptr(s)?), Arg::F(g)]),
+            GvW::Fp8 { .. } => return Err(Error::backend("moe: an FP8 shared-expert down projection is not read by the fused MoE op")),
+        };
+        // moe_down_fp4 always takes the two NVFP4 shared-expert arguments (null: bf16)
+        let sh_tail = if dn_name == "moe_down_fp4" && sh_tail.is_empty() { vec![Arg::P(0), Arg::F(0.0)] } else { sh_tail };
         let dn_args: Vec<Arg> = [Arg::P(self.ptr(&y)?), Arg::P(a.ptr), Arg::P(eb.ptr), Arg::P(wb.ptr), Arg::I(k as i32)]
             .into_iter()
             .chain(dn_w)
             .chain([
-                Arg::P(self.ptr(shared[4].unwrap())?),
+                Arg::P(sh_w),
                 Arg::P(self.ptr(&gsh)?),
                 Arg::P(self.ptr(&ush)?),
                 Arg::I(si as i32),
@@ -1841,6 +2336,7 @@ impl Backend for CudaBackend {
                 Arg::I(1),
                 Arg::I(n as i32),
             ])
+            .chain(sh_tail)
             .collect();
         self.launch(dn_name, ((n * d * 32).div_ceil(256) as u32, 1), 256, &dn_args)?;
         Ok(y)
@@ -1852,7 +2348,7 @@ impl Backend for CudaBackend {
     fn attn_project_rows(&self, x: &Tensor, p: &fused::AttnParams, positions: &[u32], caches: &[(&Tensor, &Tensor, &Tensor)]) -> Result<(Tensor, Tensor, Tensor)> {
         let (n, d) = shape2(x);
         let (h, hkv, hd, hi, di) = (p.heads, p.kv_heads, p.head_dim, p.idx_heads, p.idx_dim);
-        let ws = [p.q, p.k, p.v, p.idx_qk].map(bf16_ptr);
+        let ws = [p.q, p.k, p.v, p.idx_qk].map(gv_weight);
         let ok = positions.len() == n
             && caches.len() == n
             && n <= SMALL_N
@@ -1879,10 +2375,10 @@ impl Backend for CudaBackend {
         let vraw = self.act(&[n, kw])?;
         let qk = self.act(&[n, iw])?;
         let segs = [
-            Seg { w: self.ptr(ws[0].unwrap())?, rows: qw, y: self.ptr(&qg)?, ldy: qw, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[1].unwrap())?, rows: kw, y: self.ptr(&kraw)?, ldy: kw, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[2].unwrap())?, rows: kw, y: self.ptr(&vraw)?, ldy: kw, epi: EPI_NONE, c: 0.0 },
-            Seg { w: self.ptr(ws[3].unwrap())?, rows: iw, y: self.ptr(&qk)?, ldy: iw, epi: EPI_NONE, c: 0.0 },
+            self.wseg(ws[0].unwrap(), qw, self.ptr(&qg)?, qw, EPI_NONE, 0.0)?,
+            self.wseg(ws[1].unwrap(), kw, self.ptr(&kraw)?, kw, EPI_NONE, 0.0)?,
+            self.wseg(ws[2].unwrap(), kw, self.ptr(&vraw)?, kw, EPI_NONE, 0.0)?,
+            self.wseg(ws[3].unwrap(), iw, self.ptr(&qk)?, iw, EPI_NONE, 0.0)?,
         ];
         self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         let q = self.act(&[n, h * hd])?;
@@ -1953,13 +2449,13 @@ impl Backend for CudaBackend {
         let kraw = self.act(&[n, hkv * hd])?;
         let qk = self.act(&[n, (hi + 1) * di])?;
         let vdst = self.ptr(vc)? + (p0 * hkv * hd * 2) as u64;
-        let ws = [p.q, p.k, p.v, p.idx_qk].map(bf16_ptr);
+        let ws = [p.q, p.k, p.v, p.idx_qk].map(gv_weight);
         if n <= SMALL_N && d % 256 == 0 && ws.iter().all(Option::is_some) {
             let segs = [
-                Seg { w: self.ptr(ws[0].unwrap())?, rows: 2 * h * hd, y: self.ptr(&qg)?, ldy: 2 * h * hd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[1].unwrap())?, rows: hkv * hd, y: self.ptr(&kraw)?, ldy: hkv * hd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[2].unwrap())?, rows: hkv * hd, y: vdst, ldy: hkv * hd, epi: EPI_NONE, c: 0.0 },
-                Seg { w: self.ptr(ws[3].unwrap())?, rows: (hi + 1) * di, y: self.ptr(&qk)?, ldy: (hi + 1) * di, epi: EPI_NONE, c: 0.0 },
+                self.wseg(ws[0].unwrap(), 2 * h * hd, self.ptr(&qg)?, 2 * h * hd, EPI_NONE, 0.0)?,
+                self.wseg(ws[1].unwrap(), hkv * hd, self.ptr(&kraw)?, hkv * hd, EPI_NONE, 0.0)?,
+                self.wseg(ws[2].unwrap(), hkv * hd, vdst, hkv * hd, EPI_NONE, 0.0)?,
+                self.wseg(ws[3].unwrap(), (hi + 1) * di, self.ptr(&qk)?, (hi + 1) * di, EPI_NONE, 0.0)?,
             ];
             self.gemv(self.ptr(x)?, d, n, d, &segs)?;
         } else {

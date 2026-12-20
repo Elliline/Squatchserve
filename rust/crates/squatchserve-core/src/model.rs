@@ -348,6 +348,11 @@ pub struct Model {
     layers: Vec<Layer>,
     final_hc: HyperWeights,
     lm_head: LinearWeight,
+    /// A cheaper copy of the output layer stored in the checkpoint
+    /// (`draft_head.weight`, e.g. FP8), used only to make drafts (greedy MTP
+    /// drafts and DFlash2); every kept token is still checked with `lm_head`.
+    /// None: drafts use `lm_head` (or its cut, see `draft_head`).
+    draft_lm: Option<LinearWeight>,
     inv_freq: Vec<f32>,
     pub mtp: Option<MtpWeights>,
     pub load_seconds: f64,
@@ -417,17 +422,33 @@ fn mtp_vocab_env() -> Result<Option<usize>> {
 
 /// The MTP draft head's vocabulary, for greedy drafts only (sampled drafts
 /// and the verify step always use the whole lm_head, so the output is
-/// unchanged). By default the whole vocabulary, except for a GGUF head:
-/// `GGUF_MTP_VOCAB` (Halo 2026-12-18, Vulkan, greedy MTP with 1 draft:
-/// chat 63.0 -> 66.9, prose 58.1 -> 62.2, code 71.3 -> 76.6 tok/s, same
-/// text; 32,768 was no better). SQUATCHSERVE_MTP_VOCAB=N keeps only token
-/// ids below N (rounded up to 128) plus the last 384 (the special tokens),
-/// cut like the DFlash2 drafter's head (`dflash::sub_head`: bf16, FP8 block,
-/// GGUF and MLX affine heads); 0 keeps the whole head. On Sparky (CUDA,
-/// bf16/FP8 heads) 65,536 lost more accepted drafts than it saved time (see
-/// ~/reports/cuda-speed-night1.md), so other formats keep the whole head.
-/// The cut head is a second copy of its rows (~143 MB for the GGUF's Q8_0 head).
-fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, vocab: usize, env: Option<usize>) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+/// unchanged).
+///
+/// - With a draft head stored in the checkpoint (`draft`, see
+///   `Model::draft_lm`) the drafts use it, whole by default;
+///   SQUATCHSERVE_MTP_VOCAB=N cuts it as the DFlash2 drafter cuts a head
+///   (`dflash::sub_head`: the first N ids, rounded up to 128, plus the last 384).
+/// - Otherwise the lm_head, whole by default, except for a GGUF head:
+///   `GGUF_MTP_VOCAB` (Halo 2026-12-18, Vulkan, greedy MTP with 1 draft:
+///   chat 63.0 -> 66.9, prose 58.1 -> 62.2, code 71.3 -> 76.6 tok/s, same
+///   text; 32,768 was no better).
+/// - SQUATCHSERVE_MTP_VOCAB=N (0 keeps the whole head): a bf16 head keeps the
+///   ids below N plus the last 320; any other format (FP8 block, NVFP4, int8,
+///   GGUF, MLX affine) is cut by `dflash::sub_head` (N rounded up to 128, plus
+///   the last 384), and a head it can't cut is used whole. On Sparky with the
+///   whole bf16/FP8 head 65,536 lost more accepted drafts than it saved
+///   (~/reports/cuda-speed-night1.md); with the int8 head of the halo-q8 build
+///   it gains (2026-12-20: MTP2 76.4 -> 83.2 tok/s on 12 prompts, same text).
+///   The cut head is a second copy of its rows.
+fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, draft: Option<&LinearWeight>, vocab: usize, env: Option<usize>) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+    if let Some(dw) = draft {
+        if let Some(lim) = env.filter(|&n| n > 0)
+            && let Some(cut) = crate::dflash::sub_head(be, dw, vocab, lim)?
+        {
+            return Ok(Some(cut));
+        }
+        return Ok(Some((dw.clone(), (0..vocab as u32).collect())));
+    }
     let is_gguf = matches!(lm_head, LinearWeight::Gguf { .. });
     let (lim, src) = match env {
         Some(n) => (n, format!("SQUATCHSERVE_MTP_VOCAB={n}")),
@@ -436,6 +457,18 @@ fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, vocab: usize, env: Optio
     };
     if lim == 0 {
         return Ok(None);
+    }
+    if let LinearWeight::Bf16(w) = lm_head {
+        let tail = 320.min(vocab);
+        if lim.saturating_add(tail) >= vocab {
+            return Ok(None);
+        }
+        let rows = lim + tail;
+        let t = be.zeros(DType::BF16, &[rows, w.cols()])?;
+        be.copy_rows(&t, 0, w, 0, lim)?;
+        be.copy_rows(&t, lim, w, vocab - tail, tail)?;
+        let map = (0..lim as u32).chain((vocab - tail) as u32..vocab as u32).collect();
+        return Ok(Some((LinearWeight::Bf16(t), map)));
     }
     // a speed-up only: if the head can't be cut (format, size or memory), draft with the whole head
     match crate::dflash::sub_head(be, lm_head, vocab, lim) {
@@ -494,6 +527,50 @@ impl<'a> Loader<'a> {
             writer: std::cell::RefCell::new(None),
             writer_err: std::cell::RefCell::new(None),
             mlx: false,
+        }
+    }
+}
+
+/// SQUATCHSERVE_MTP_WEIGHTS=fp8: the MTP head's 16-bit matrices
+/// (its attention, shared expert, experts, hyper-connections and input
+/// projections) converted at load as `--weights` would convert them, without
+/// the weight cache; the head's router and the output layer are untouched.
+/// It only drafts, and every draft is checked by the main model, so the
+/// output is the same; drafts read about half the bytes. Unset (or bf16):
+/// as the main model's weights. Not applied to a head from `mtp_dir`.
+fn mtp_weights_from_env() -> Option<WeightFormat> {
+    let v = std::env::var("SQUATCHSERVE_MTP_WEIGHTS").ok()?;
+    if v.trim().is_empty() {
+        return None;
+    }
+    match WeightFormat::parse(&v) {
+        // fp8 only: every backend that drafts reads FP8 blocks (not all read integer weights)
+        Some(WeightFormat::Fp8) => Some(WeightFormat::Fp8),
+        Some(WeightFormat::Bf16) => None,
+        _ => {
+            eprintln!("SQUATCHSERVE_MTP_WEIGHTS={v:?}: not fp8 or bf16; the MTP head stays as stored");
+            None
+        }
+    }
+}
+
+impl<'a> Loader<'a> {
+    /// This loader converting the checkpoint's bf16 matrices to `weights`
+    /// (as `--weights` does), with no weight cache: for the MTP head
+    /// (`mtp_weights_from_env`).
+    fn converting(&self, weights: WeightFormat) -> Loader<'a> {
+        Loader {
+            ck: self.ck,
+            be: self.be,
+            cfg: self.cfg,
+            weights,
+            cache: None,
+            missed: std::cell::Cell::new(0),
+            used: std::cell::RefCell::new(Vec::new()),
+            model_dir: self.model_dir,
+            writer: std::cell::RefCell::new(None),
+            writer_err: std::cell::RefCell::new(None),
+            mlx: self.mlx,
         }
     }
 }
@@ -698,6 +775,8 @@ impl Loader<'_> {
         }
         match v.dtype {
             StDtype::BF16 => Ok(LinearWeight::Bf16(self.tensor(&wname, &[out, inp], DType::BF16)?)),
+            // int8 with one float32 scale per `group` weights of a row (SAIT's nvfp4-mixed-halo-q8)
+            StDtype::I8 => self.int8(prefix, out, inp),
             StDtype::F8E4M3 if !self.ck.contains(&sname) && self.ck.contains(&format!("{}.weight_scale", self.name(prefix))) => self.mxfp8(prefix, out, inp),
             StDtype::F8E4M3 => {
                 let block = self.cfg.fp8_block.ok_or_else(|| Error::model(format!("{wname} is FP8 but config.json has no FP8 block size")))?;
@@ -714,6 +793,30 @@ impl Loader<'_> {
             }
             other => Err(Error::model(format!("{wname} has unsupported dtype {other:?}"))),
         }
+    }
+
+    /// A stored int8 linear weight (SAIT's `nvfp4-mixed-halo-q8`, Q8_0's arithmetic):
+    /// two's-complement `weight [out, in]` (I8) and float32 `weight_scale [out, in/group]`,
+    /// the group a power of two from 32 up that divides `in`; the weight is
+    /// `q * scale` (`LinearWeight::Quant`, bits 8).
+    fn int8(&self, prefix: &str, out: usize, inp: usize) -> Result<LinearWeight> {
+        let wname = format!("{prefix}.weight");
+        let sname = format!("{prefix}.weight_scale");
+        let mut w = self.ck.get_checked(&self.name(&wname), StDtype::I8, &[out, inp])?;
+        let sv = self.ck.get(&self.name(&sname))?;
+        let ncols = match sv.shape.as_slice() {
+            [r, c] if *r == out && *c > 0 => *c,
+            s => return Err(Error::model(format!("{sname} has shape {s:?}, expected [{out}, in / group]"))),
+        };
+        let group = inp / ncols;
+        if sv.dtype != StDtype::F32 || group * ncols != inp || group < 32 || !group.is_power_of_two() {
+            return Err(Error::model(format!("{sname} is {:?} {:?}: int8 weights need F32 scales, one per 32, 64, ... columns of {wname} [{out}, {inp}]", sv.dtype, sv.shape)));
+        }
+        let scale = self.tensor(&sname, &[out, ncols], DType::F32)?;
+        // the bytes as they are (the backends read them as two's complement)
+        w.dtype = StDtype::U8;
+        let w = self.be.load_weight(&MappedWeight { view: w }, DType::U8)?;
+        Ok(LinearWeight::Quant { w, scale, bits: 8, group, cols: inp })
     }
 
     /// An MXFP8 linear weight (ModelOpt's mixed-precision builds): E4M3
@@ -1237,12 +1340,19 @@ impl Model {
         }
         let final_hc = l.hyper("model.language_model.hyper_connection_mixer", false)?;
         let lm_head = l.linear("lm_head", cfg.vocab_size, d)?;
+        // a draft-only copy of the output layer, used as stored (see `draft_lm`)
+        let draft_lm = if ck.contains(&l.name("draft_head.weight")) { Some(l.linear_exact("draft_head", cfg.vocab_size, d)?) } else { None };
         let has_mtp = |ck: &Checkpoint, l: &Loader| ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales");
         let mtp_vocab = if opts.load_mtp { mtp_vocab_env()? } else { None };
         let mtp = if !opts.load_mtp {
             None
         } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
-            Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size, mtp_vocab)?)?)
+            let head = draft_head(be, &lm_head, draft_lm.as_ref(), cfg.vocab_size, mtp_vocab)?;
+            Some(match mtp_weights_from_env() {
+                // a format the main loader already converts to goes through it (and its cache)
+                Some(w) if w != l.weights => load_mtp(&l.converting(w), cfg.mtp_layers, head)?,
+                _ => load_mtp(&l, cfg.mtp_layers, head)?,
+            })
         } else if let Some(mdir) = &opts.mtp_dir {
             // the head from another checkpoint of the same model (same
             // sizes). It is a speed-up only: if it doesn't fit this model,
@@ -1267,7 +1377,7 @@ impl Model {
                 if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
                     return Err(Error::model("no MTP head in that checkpoint"));
                 }
-                load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size, mtp_vocab)?)
+                load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, draft_lm.as_ref(), cfg.vocab_size, mtp_vocab)?)
             };
             match from_dir() {
                 Ok(m) => Some(m),
@@ -1329,7 +1439,7 @@ impl Model {
         }
         drop(l);
         let dump = std::env::var_os("SQUATCHSERVE_DUMP_DIR").map(|d| std::sync::Mutex::new(Dumper { dir: PathBuf::from(d), entries: Vec::new() }));
-        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note, force_replay: false, gguf: ck.is_gguf() })
+        Ok(Model { cfg, backend, embed, layers, final_hc, lm_head, draft_lm, inv_freq, mtp, load_seconds: t0.elapsed().as_secs_f64(), weights: opts.weights, dump, weight_cache: cache_note, force_replay: false, gguf: ck.is_gguf() })
     }
 
     /// Debug: with SQUATCHSERVE_DEBUG_FEED_DIR set to a reference dump folder,
@@ -1444,6 +1554,15 @@ impl Model {
     pub(crate) fn output_head(&self) -> &LinearWeight {
         &self.lm_head
     }
+    /// The head drafts are made with: the checkpoint's draft head if it has
+    /// one, else the output head. Never used to check a token.
+    pub(crate) fn draft_output_head(&self) -> &LinearWeight {
+        self.draft_lm.as_ref().unwrap_or(&self.lm_head)
+    }
+    /// Does the checkpoint carry its own draft head (`draft_head.weight`)?
+    pub fn has_draft_head(&self) -> bool {
+        self.draft_lm.is_some()
+    }
 
     pub fn forward(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<Vec<f32>> {
         Ok(self.forward_hidden(st, ids, timings)?.0)
@@ -1546,6 +1665,32 @@ impl Model {
         Ok(logits.chunks_exact(v).map(<[f32]>::to_vec).collect())
     }
 
+    /// `forward` for greedy decoding: the id of the last token's largest
+    /// logit (lowest id on ties, as `sampling::argmax`), picked on the device
+    /// (`Backend::argmax_rows`), so only the id is read back, not the logits.
+    pub fn forward_argmax(&self, st: &mut SeqState, ids: &[u32]) -> Result<u32> {
+        if ids.is_empty() {
+            return Err(Error::invalid("forward needs at least one token"));
+        }
+        if let Some(&bad) = ids.iter().find(|&&t| t as usize >= self.cfg.vocab_size) {
+            return Err(Error::invalid(format!("token id {bad} is outside the vocabulary")));
+        }
+        let mut tm = Timings::default();
+        let be = self.backend.as_ref();
+        let n = ids.len();
+        let hs = self.run_layers(st, ids, None, &mut tm, false)?;
+        let last = if n == 1 {
+            hs
+        } else {
+            let row = be.empty(DType::BF16, &[1, self.cfg.hc_hidden()])?;
+            be.copy_rows(&row, 0, &hs, n - 1, 1)?;
+            row
+        };
+        let (x, _) = self.hc_read(&self.final_hc, &last)?;
+        let logits = be.linear(&x, &self.lm_head)?;
+        be.argmax_rows(&logits)?.first().copied().ok_or_else(|| Error::backend("argmax_rows returned no row"))
+    }
+
     /// `forward`, also returning the pre-mixer streams `[n, S·D]` of the
     /// new tokens (the MTP head's input).
     pub fn forward_hidden(&self, st: &mut SeqState, ids: &[u32], timings: Option<&mut Timings>) -> Result<(Vec<f32>, Tensor)> {
@@ -1563,7 +1708,7 @@ impl Model {
         let hs = self.run_layers(st, ids, None, &mut tm, timed)?;
         let clock = |t: &mut f64, start: Instant| {
             if timed {
-                be.synchronize().ok();
+                be.synchronize().ok(); // timed runs only
                 *t += start.elapsed().as_secs_f64();
             }
         };
@@ -1617,12 +1762,12 @@ impl Model {
         }
         let gpu_clock = tm.gpu_clock;
         if timed {
-            be.synchronize().ok();
+            be.synchronize()?;
             let _ = be.take_gpu_time();
         }
         let clock = |t: &mut f64, start: Instant| {
             if timed {
-                be.synchronize().ok();
+                be.synchronize().ok(); // timed runs only
                 let wall = start.elapsed().as_secs_f64();
                 let gpu = be.take_gpu_time();
                 *t += if gpu_clock { gpu.unwrap_or(wall) } else { wall };
