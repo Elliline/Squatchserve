@@ -577,11 +577,15 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         // NVFP4 gate/up with FP8 down projections in one layer (1 and 3
         // rows: the decode kernels, 12: the grouped ones on CUDA); added
         // last, so every case above keeps its inputs
+        // leniently, like the other MoE cases against the CPU (the grouped kernels sum in
+        // another order, so values that cancel near zero differ more than strictly allowed)
         let m48 = nvfp4_moe_with(&mut c, true)?;
+        c.lenient = true;
         for rows in [1usize, 3, 12] {
             let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
             c.compare(&format!("moe nvfp4 + fp8 down {rows} rows vs ref"), c.a.moe(&xa, &m48[0].params()), c.b.moe(&xb, &m48[1].params()), true);
         }
+        c.lenient = false;
     }
 
     Ok(c.out)

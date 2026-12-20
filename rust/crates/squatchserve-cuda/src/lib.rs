@@ -1968,6 +1968,13 @@ impl Backend for CudaBackend {
                 };
                 return fused::moe_shared_add(self, x, p, &routed);
             }
+            // NVFP4 + FP8 down layers run only in the two packed paths above (the
+            // generic path below needs FP8 experts): say why, not "needs FP8 experts"
+            if matches!(pe, Some(Packed::Fp4(q)) if q.down8.is_some()) {
+                return Err(Error::backend(
+                    "moe: this layer's NVFP4 gate/up + FP8 down experts need a bf16 shared-expert down projection, a gemv-readable router and shared gate/up, and sizes that are multiples of 512 (decode) / 64 (prompt)",
+                ));
+            }
             return fused::moe(self, x, p);
         }
         let pe = pe.unwrap();
