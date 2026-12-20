@@ -384,6 +384,18 @@ impl Engine {
         }
     }
 
+    /// With `auto`, a greedy request whose drafter can be either picks
+    /// it while it writes (`pick::PickDecoder`; SQUATCHSERVE_PICK=0: off):
+    /// MTP's and DFlash2's drafts per step. Not for adaptive MTP drafting.
+    pub fn pick_drafts(&self, p: &SamplingParams) -> Option<(usize, usize)> {
+        if self.drafter != DrafterKind::Auto || !crate::pick::pick_on() || !spec::plain_greedy(p) || self.dflash.is_none() {
+            return None;
+        }
+        let m = self.drafts_for_kind(DrafterKind::Mtp, p)?;
+        let d = self.drafts_for_kind(DrafterKind::DFlash2, p)?;
+        (!m.adaptive && !m.sampled && !d.sampled).then_some((m.max_drafts, d.max_drafts))
+    }
+
     /// `drafts_for` with the drafter `kind` (not `Auto`).
     fn drafts_for_kind(&self, kind: DrafterKind, p: &SamplingParams) -> Option<MtpOptions> {
         if self.model.dumping() {
@@ -529,8 +541,10 @@ impl Engine {
         let params = req.sampling.clone().unwrap_or_else(|| SamplingParams::for_thinking(effort.thinking()));
         on_event(Event::Started { prompt_tokens: ids.len(), effort });
         let drafter = self.drafter_for(req, &params);
+        let pick = self.pick_drafts(&params);
         Ok(Session {
             drafter,
+            pick,
             mtp: self.drafts_for_kind(drafter, &params),
             drafted: 0,
             accepted: 0,
@@ -568,7 +582,12 @@ impl Engine {
         };
         let mut run = match &opts {
             Some(o) => {
-                let mut d = self.new_drafter_kind(s.drafter, cap, o)?;
+                let mut d: Box<dyn Drafting + '_> = match (s.pick, &self.dflash) {
+                    (Some((k_mtp, k_dfl)), Some(dr)) => {
+                        Box::new(crate::pick::PickDecoder::new(&self.model, dr, cap + k_mtp.max(k_dfl) + 2, k_mtp, k_dfl, false)?)
+                    }
+                    _ => self.new_drafter_kind(s.drafter, cap, o)?,
+                };
                 d.set_limit(s.ids.len() + s.max_tokens + 8);
                 Run::Mtp(d)
             }
@@ -722,6 +741,10 @@ struct Session {
     effort: ReasoningEffort,
     /// This request's drafter (`Engine::drafter_for`; never `Auto`).
     drafter: DrafterKind,
+    /// Picked while writing (`Engine::pick_drafts`): MTP and DFlash2
+    /// drafts per step; it starts with MTP (faster on Halo for every short
+    /// chat measured, code included: 2026-12-20).
+    pick: Option<(usize, usize)>,
     /// Drafting for this request (see `Engine::drafts_for`), used while it
     /// runs alone.
     mtp: Option<MtpOptions>,
