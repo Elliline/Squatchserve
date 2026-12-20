@@ -299,6 +299,9 @@ struct GraphState {
     max: usize,
     /// a recording was lost: every call fails until the next wait reports it
     broken: bool,
+    /// work was lost since the last wait: that wait fails, whoever calls it
+    /// (the call that lost it may not be the one whose results it held)
+    lost: bool,
     armed: bool,
     /// a cuBLAS call since the last wait: nothing more is recorded until the next one
     paused: bool,
@@ -636,6 +639,7 @@ impl CudaBackend {
                 graph: Mutex::new(GraphState {
                     max: graphs_max,
                     broken: false,
+                    lost: false,
                     armed: false,
                     paused: false,
                     capturing: false,
@@ -750,21 +754,22 @@ impl CudaBackend {
     fn sync_stream(&self) -> Result<()> {
         let mut g = self.graph.lock().map_err(|_| Error::backend("CUDA graph lock poisoned"))?;
         if g.capturing {
-            // the rest queued since the last cut runs now, as the segment's last graph
-            self.graph_cut(&mut g)?;
+            // the rest queued since the last cut runs now, as the segment's last
+            // graph (a failure marks the work lost, reported below)
+            let _ = self.graph_cut(&mut g);
         }
         // SAFETY: the stream lives as long as the backend.
         check(unsafe { cuStreamSynchronize(self.h.stream) }, "synchronize")?;
         self.pool.free_kept();
-        if std::mem::take(&mut g.broken) {
-            // the work of a broken recording never ran: this wait's caller must not read its results
-            return Err(Error::backend("CUDA graph recording was broken by a call that can't be recorded; that work did not run"));
-        }
-        // the next queued work starts a new segment (not the caller's own copy back)
+        g.broken = false;
         g.armed = g.max > 0;
         g.paused = false;
         g.chunk = 0;
         g.in_chunk = 0;
+        if std::mem::take(&mut g.lost) {
+            // the work of a broken recording never ran: this wait's caller must not read its results
+            return Err(Error::backend("CUDA graph recording was lost (broken, or could not be built or run); work since the last wait did not run"));
+        }
         Ok(())
     }
 
@@ -790,8 +795,9 @@ impl CudaBackend {
         unsafe {
             let r = cuStreamEndCapture(self.h.stream, &mut graph);
             if r != CUDA_SUCCESS {
-                // sticky until the next wait reports it
+                // the next launch starts clean; the next wait reports the loss
                 g.broken = true;
+                g.lost = true;
                 return check(r, "graph capture (a call broke it: the recorded work is lost)");
             }
             if g.execs.len() <= g.chunk {
@@ -811,6 +817,7 @@ impl CudaBackend {
                 if r != 0 {
                     cuGraphDestroy(graph);
                     g.broken = true;
+                    g.lost = true;
                     return check(r, "graph instantiate");
                 }
                 g.execs[slot] = exec;
@@ -820,6 +827,7 @@ impl CudaBackend {
             cuGraphDestroy(graph);
             if r != 0 {
                 g.broken = true;
+                g.lost = true;
             }
             check(r, "graph launch")?;
         }
