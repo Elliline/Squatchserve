@@ -375,12 +375,14 @@ impl<'a> PickDecoder<'a> {
         let k = d.len();
         self.stats.draft_s += t.elapsed().as_secs_f64();
         let t = Instant::now();
+        // where this step's tokens start: the head's catch-up on the kept
+        // rows goes there (verify moves self.m past them), as in spec.rs
+        let m = self.m;
         let (out, hk) = self.verify(&d, k)?;
         self.stats.verify_s += t.elapsed().as_secs_f64();
         self.log.guesses[0][0] += k;
         self.log.guesses[0][1] += out.len() - 1;
         let t = Instant::now();
-        let m = self.m;
         self.mtp_on(&hk, &out, m, true)?;
         self.stats.draft_s += t.elapsed().as_secs_f64();
         Ok(out)
