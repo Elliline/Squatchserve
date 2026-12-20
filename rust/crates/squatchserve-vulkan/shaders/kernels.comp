@@ -2159,21 +2159,21 @@ void main() {
 // in 16-byte pieces, IQ4_XS (136) in 8-byte ones, Q8_0 (34) as 4-byte
 // words (rows of an even number of blocks), Q6_K (210) as 16-bit words.
 // The matrix starts 16-byte aligned (checked by the host).
-#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggiq4xs_n1sw) || defined(KERNEL_ggq80_routesw) || defined(KERNEL_ggq4k_routesw) || defined(KERNEL_ggq5k_routesw) || defined(KERNEL_ggq6k_routesw) || defined(KERNEL_ggiq4xs_routesw)
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggiq4xs_n1sw) || defined(KERNEL_ggq80_routesw) || defined(KERNEL_ggq4k_routesw) || defined(KERNEL_ggq5k_routesw) || defined(KERNEL_ggq6k_routesw) || defined(KERNEL_ggiq4xs_routesw) || defined(KERNEL_ggq80_routep) || defined(KERNEL_ggq4k_routep) || defined(KERNEL_ggq5k_routep) || defined(KERNEL_ggq6k_routep) || defined(KERNEL_ggiq4xs_routep) || defined(KERNEL_ggq80_p8)
 #define GGUF_K
-#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq80_routesw)
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq80_routesw) || defined(KERNEL_ggq80_routep) || defined(KERNEL_ggq80_p8)
 #define GT 0
 #endif
-#if defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq4k_routesw)
+#if defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq4k_routesw) || defined(KERNEL_ggq4k_routep)
 #define GT 1
 #endif
-#if defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq5k_routesw)
+#if defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq5k_routesw) || defined(KERNEL_ggq5k_routep)
 #define GT 2
 #endif
-#if defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggq6k_routesw)
+#if defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggq6k_routesw) || defined(KERNEL_ggq6k_routep)
 #define GT 3
 #endif
-#if defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg) || defined(KERNEL_ggiq4xs_n1sw) || defined(KERNEL_ggiq4xs_routesw)
+#if defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg) || defined(KERNEL_ggiq4xs_n1sw) || defined(KERNEL_ggiq4xs_routesw) || defined(KERNEL_ggiq4xs_routep)
 #define GT 4
 #endif
 
@@ -2425,6 +2425,24 @@ float gdot8(uint64_t xr, uint c, uint q[8], float a0, float a1, float b) {
 #define WPIECE float q[32], a0, a1, b; gdeq
 #define XDOT gdot
 #define XROWB(cols) uint64_t(cols) * 2ul
+#endif
+#ifndef XQ8
+// (the bf16-x kernels only: the int8 twins use gdot8)
+// gdot with the 32 values of x already unpacked (the same operations in
+// the same order, so the same result)
+float gdotx(float xs[32], float q[32], float a0, float a1, float b) {
+    float s0 = 0.0, s1 = 0.0, sx = 0.0;
+    [[unroll]] for (uint i = 0; i < 4u; i++) {
+        [[unroll]] for (uint e = 0; e < 8u; e++) {
+            if (i < 2u) s0 = fma(xs[i * 8u + e], q[i * 8u + e], s0);
+            else s1 = fma(xs[i * 8u + e], q[i * 8u + e], s1);
+#if GT == 1 || GT == 2
+            sx += xs[i * 8u + e];
+#endif
+        }
+    }
+    return fma(a0, s0, fma(a1, s1, -b * sx));
+}
 #endif
 #endif
 
@@ -2689,6 +2707,172 @@ void main() {
             float sum = 0.0;
             for (uint p = 0; p < S; p++) sum += grpartg[orl * S + p][i];
             st(A(0), U32(A(10)).v[r * 9u + 1u + i] * mm + orow, sum);
+        }
+    }
+}
+#endif
+
+#if defined(KERNEL_ggq80_p8)
+// The prompt with Q8_0 weights: y[r, m] as _n8 (up to 8 rows), but each
+// thread does PR = 2 output rows (4 measured slower) (row0 + h * RW + rl, h < PR; a workgroup
+// PR * RW rows) and reads each piece of x once for all of them. Each
+// row's sum: the same pieces in the same order (thread j: j, j + T, ...),
+// the same products (gdotx = gdot) and the same butterfly or subgroup
+// sums, so the results are identical to _n8's. Then the epilogue chain.
+// All of a prompt's rows in one dispatch: workgroup z does rows 8z ..
+// 8z + 7 (n here: all rows; each z as one _n8 call on its 8 rows).
+// out, x, w, n, m, k, row_bytes, T, nops, op0, c0, op1, c1, op2, c2
+#define PR 2u
+layout(local_size_x = 256) in;
+shared float gpartp[8][8u * PR];
+void main() {
+    uint mm = AU(4), k = AU(5), rbytes = AU(6), T = AU(7);
+    uint z = gl_WorkGroupID.z, n = min(8u, AU(3) - 8u * z);
+    uint64_t x0 = A(1) + uint64_t(8u * z) * uint64_t(k) * 2ul;
+    uint y0 = 8u * z * mm;
+    uint RW = 256u / T;
+    uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = t / T, j = t % T;
+    uint row0 = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * RW * PR;
+    float acc[PR][8];
+    [[unroll]] for (uint h = 0; h < PR; h++)
+        [[unroll]] for (uint r = 0; r < 8u; r++) acc[h][r] = 0.0;
+    if (row0 + rl < mm) {
+        uint64_t w[PR];
+        [[unroll]] for (uint h = 0; h < PR; h++) {
+            uint rw = row0 + h * RW + rl;
+            w[h] = A(2) + uint64_t(rw < mm ? rw : row0 + rl) * uint64_t(rbytes);
+        }
+        for (uint c = j; c < k / 32u; c += T) {
+            float q[PR][32], a0[PR], a1[PR], b[PR];
+            [[unroll]] for (uint h = 0; h < PR; h++) gdeq(w[h], c, q[h], a0[h], a1[h], b[h]);
+            [[unroll]] for (uint r = 0; r < 8u; r++) {
+                if (r < n) {
+                    uint64_t xr = x0 + uint64_t(r) * uint64_t(k) * 2ul;
+                    float xs[32];
+                    [[unroll]] for (uint i = 0; i < 4u; i++) {
+                        float xf[8];
+                        unpack8(V4(xr).v[c * 4u + i], xf);
+                        [[unroll]] for (uint e = 0; e < 8u; e++) xs[i * 8u + e] = xf[e];
+                    }
+                    [[unroll]] for (uint h = 0; h < PR; h++) acc[h][r] += gdotx(xs, q[h], a0[h], a1[h], b[h]);
+                }
+            }
+        }
+    }
+    if (T <= 32u) {
+        [[unroll]] for (uint h = 0; h < PR; h++)
+            [[unroll]] for (uint r = 0; r < 8u; r++)
+                for (uint o = T / 2u; o > 0u; o >>= 1) acc[h][r] += subgroupShuffleXor(acc[h][r], o);
+        if (j == 0u) {
+            [[unroll]] for (uint h = 0; h < PR; h++) {
+                uint rw = row0 + h * RW + rl;
+                [[unroll]] for (uint r = 0; r < 8u; r++)
+                    if (r < n && rw < mm) st(A(0), y0 + r * mm + rw, epi_chain(acc[h][r], 8u));
+            }
+        }
+        return;
+    }
+    [[unroll]] for (uint h = 0; h < PR; h++)
+        [[unroll]] for (uint r = 0; r < 8u; r++) {
+            float v = subgroupAdd(acc[h][r]);
+            if (lane == 0u) gpartp[sg][h * 8u + r] = v;
+        }
+    barrier();
+    uint S = T / 32u;
+    // T > 32 here: RW <= 4, so RW * 8 * PR <= 64 threads cover every (row, r)
+    uint orl = t / (8u * PR), h = (t / 8u) % PR, r = t % 8u;
+    uint orow = row0 + h * RW + orl;
+    if (orl < RW && r < n && orow < mm) {
+        float sum = 0.0;
+        for (uint p = 0; p < S; p++) sum += gpartp[orl * S + p][h * 8u + r];
+        st(A(0), y0 + r * mm + orow, epi_chain(sum, 8u));
+    }
+}
+#endif
+#if defined(KERNEL_ggq80_routep) || defined(KERNEL_ggq4k_routep) || defined(KERNEL_ggq5k_routep) || defined(KERNEL_ggq6k_routep) || defined(KERNEL_ggiq4xs_routep)
+// Prompt reading with GGUF experts: one matrix-vector product per route as
+// in _route, but the routes are grouped by expert (host plan, up to RPG
+// routes a group, workgroup row y = group), and a workgroup reads and
+// unpacks each weight block once for all of its group's routes; each
+// thread does two output rows (row0 + rl and row0 + RW + rl) and reads
+// each piece of x once for both. Each route's sum: the same products
+// (gdotx = gdot) in the same order as _route's (thread j of a row takes
+// pieces j, j + T, ...; then the same butterfly, or subgroup sums added
+// in shared memory), so the results are identical.
+// plan: per group 1 + RPG words: route count, then its route indices
+// (unused slots repeat the last). out[route, row]; x row rows[route].
+// out, x, rows, experts, w_ptrs, m, k, row_bytes, x_cols, T, plan
+#define RPG 32u
+layout(local_size_x = 256) in;
+shared float grpartp[8][2u * RPG];
+void main() {
+    uint mm = AU(5), k = AU(6), rbytes = AU(7), x_cols = AU(8), T = AU(9);
+    uint RW = 256u / T;
+    uint gi = gl_WorkGroupID.y;
+    uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = t / T, j = t % T;
+    uint row0 = gl_WorkGroupID.x * RW * 2u;
+    uint rowa = row0 + rl, rowb = row0 + RW + rl;
+    uint pb = gi * (RPG + 1u);
+    uint cnt = subgroupBroadcastFirst(U32(A(10)).v[pb]);
+    if (cnt == 0u) return;
+    uint e = subgroupBroadcastFirst(U32(A(3)).v[U32(A(10)).v[pb + 1u]]);
+    float acc[2][RPG];
+    [[unroll]] for (uint i = 0; i < RPG; i++) { acc[0][i] = 0.0; acc[1][i] = 0.0; }
+    if (rowa < mm) {
+        uint64_t wa = U64(A(4)).v[e] + uint64_t(rowa) * uint64_t(rbytes);
+        uint64_t wb = U64(A(4)).v[e] + uint64_t(rowb < mm ? rowb : rowa) * uint64_t(rbytes);
+        for (uint c = j; c < k / 32u; c += T) {
+            float qa[32], a0a, a1a, ba, qb[32], a0b, a1b, bb;
+            gdeq(wa, c, qa, a0a, a1a, ba);
+            gdeq(wb, c, qb, a0b, a1b, bb);
+            [[unroll]] for (uint i = 0; i < RPG; i++)
+                if (i < cnt) {
+                    uint64_t xr = A(1) + uint64_t(U32(A(2)).v[U32(A(10)).v[pb + 1u + i]]) * uint64_t(x_cols) * 2ul;
+                    float xs[32];
+                    [[unroll]] for (uint l = 0; l < 4u; l++) {
+                        float xf[8];
+                        unpack8(V4(xr).v[c * 4u + l], xf);
+                        [[unroll]] for (uint f = 0; f < 8u; f++) xs[l * 8u + f] = xf[f];
+                    }
+                    acc[0][i] += gdotx(xs, qa, a0a, a1a, ba);
+                    acc[1][i] += gdotx(xs, qb, a0b, a1b, bb);
+                }
+        }
+    }
+    if (T <= 32u) {
+        [[unroll]] for (uint h = 0; h < 2u; h++)
+            [[unroll]] for (uint i = 0; i < RPG; i++)
+                if (i < cnt)
+                    for (uint o = T / 2u; o > 0u; o >>= 1) acc[h][i] += subgroupShuffleXor(acc[h][i], o);
+        if (j == 0u) {
+            [[unroll]] for (uint i = 0; i < RPG; i++)
+                if (i < cnt) {
+                    uint ro = U32(A(10)).v[pb + 1u + i] * mm;
+                    if (rowa < mm) st(A(0), ro + rowa, acc[0][i]);
+                    if (rowb < mm) st(A(0), ro + rowb, acc[1][i]);
+                }
+        }
+        return;
+    }
+    [[unroll]] for (uint h = 0; h < 2u; h++)
+        [[unroll]] for (uint i = 0; i < RPG; i++) {
+            if (i < cnt) {
+                float v = subgroupAdd(acc[h][i]);
+                if (lane == 0u) grpartp[sg][h * RPG + i] = v;
+            }
+        }
+    barrier();
+    uint S = T / 32u;
+    // RW * 2 * RPG <= 256 here (T >= 64, RW <= 4): every (row, route) has a thread
+    if (t < RW * 2u * RPG) {
+        uint orl = t / (2u * RPG), h = (t / RPG) % 2u, i = t % RPG;
+        uint orow = row0 + h * RW + orl;
+        if (i < cnt && orow < mm) {
+            float sum = 0.0;
+            for (uint p = 0; p < S; p++) sum += grpartp[orl * S + p][h * RPG + i];
+            st(A(0), U32(A(10)).v[pb + 1u + i] * mm + orow, sum);
         }
     }
 }

@@ -1,6 +1,6 @@
 #!/bin/bash
-# The usual checks on the long-context build, one GPU job at a time, after
-# the long-context measurement (run-new.txt ends with NEW DONE):
+# The usual checks on a new build, one GPU job at a time, after the
+# long-context measurement (run-new.txt ends with NEW DONE):
 #  1. engine tests: rollback, batch invariance, MTP (plain and confidence 0.8)
 #     and DFlash2 drafting equal plain greedy, GGUF kernels against the CPU,
 #     the GPU group choice against the host's
@@ -9,12 +9,20 @@
 #  3. short-context speed and the 10 everyday answers: the starting build and
 #     the new one on 127.0.0.1:8112 (8111 is never touched), plain, MTP
 #     (3 drafts, confidence 0.8) and DFlash2
+# Settings (defaults: the Dec 20 long-context job): KIT_LOGS, a folder
+# under ~/reports; KIT_BASE and KIT_NEW, server binaries under
+# ~/squatchserve-builds.
 set -u
-L=$HOME/reports/halo-long-context-2026-12-20-logs
+L=${KIT_LOGS:-$HOME/reports/halo-long-context-2026-12-20-logs}
 R=$HOME/projects/Squatchserve/rust
 M=$HOME/models/Qwen4-35B-A3B-GGUF-q4run
-BASE=$HOME/squatchserve-builds/fewer-launches-2026-12-19/squatchserve
-NEW=$HOME/squatchserve-builds/long-context-2026-12-20/squatchserve
+BASE=${KIT_BASE:-$HOME/squatchserve-builds/fewer-launches-2026-12-19/squatchserve}
+NEW=${KIT_NEW:-$HOME/squatchserve-builds/long-context-2026-12-20/squatchserve}
+ok_path() { [[ $2 == "$1"/* && $2 =~ ^[A-Za-z0-9/._-]+$ && $2 != *..* ]]; }
+ok_path "$HOME/reports" "$L" || { echo "KIT_LOGS must be a folder under ~/reports"; exit 2; }
+for b in "$BASE" "$NEW"; do
+    ok_path "$HOME/squatchserve-builds" "$b" && [ -x "$b" ] || { echo "KIT_BASE and KIT_NEW must be binaries under ~/squatchserve-builds"; exit 2; }
+done
 export PATH=$HOME/.cargo/bin:$PATH
 for v in $(compgen -e | grep "^SQUATCHSERVE_"); do unset "$v"; done
 until grep -q "NEW DONE" "$L/run-new.txt" 2>/dev/null; do sleep 30; done
@@ -33,7 +41,7 @@ TESTS=(dflash2_drafting_matches_plain_greedy)
 t dfl SQUATCHSERVE_DFLASH2_DIR="$HOME/models/Qwen4-35B-A3B-Dflash2"
 TESTS=(mtp_drafting_matches_plain_greedy)
 t conf SQUATCHSERVE_MTP_CONF=0.8
-TESTS=(gguf_kernels_match_cpu)
+TESTS=(gguf_kernels_match_cpu q8_0_prompt_batches_match_rows_alone gguf_prompt_experts_match_tokens_alone)
 t cpu
 log "start quality"
 SQUATCHSERVE_MODEL_DIR=$HOME/models/Qwen4-35B-A3B-FP8 SQUATCHSERVE_QUALITY_MODES= SQUATCHSERVE_QUALITY_CHECKPOINTS=ud-q4km=$M \
