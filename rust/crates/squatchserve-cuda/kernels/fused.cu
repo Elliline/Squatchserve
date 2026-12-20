@@ -485,6 +485,9 @@ __global__ void __launch_bounds__(256) moe_gateup_fp8(bf16* a, const bf16* x, in
 //   sh     = rb( rb(sh_down . rb(rb(silu(gsh)) * ush)) * sg )
 //   y[t,i] = rb( routed + sh )
 // One warp per (t, i). inter multiple of 512.
+// moe_down_fp8: routes whose chunks are loaded together (k up to this)
+#define MOE_PREFETCH 8
+
 __global__ void __launch_bounds__(256) moe_down_fp8(bf16* y, const bf16* a, const int* expert, const float* weight, int k,
                                                    const uint64_t* dw, const uint64_t* ds, int D, int inter, int b0, int b1,
                                                    const bf16* sh_down, const bf16* gsh, const bf16* ush, int ldsh, const bf16* sg, int ldsg, int n) {
@@ -494,15 +497,40 @@ __global__ void __launch_bounds__(256) moe_down_fp8(bf16* y, const bf16* a, cons
     int t = wid / D, i = wid % D;
     int sk = (inter + b1 - 1) / b1;
     float routed = 0.0f;
-    for (int j = 0; j < k; j++) {
-        int r = t * k + j;
-        int e = expert[r];
-        const uint8_t* w = (const uint8_t*)dw[e] + (size_t)i * inter;
-        const float* sc = (const float*)ds[e] + (size_t)(i / b0) * sk;
-        float acc = 0.0f;
-        for (int c = lane * 16; c < inter; c += 512) acc = fp8_dot16(__ldg((const uint4*)(w + c)), sc[c / b1], a + (size_t)r * inter + c, acc);
-        acc = warp_sum(acc);
-        routed += rb(rb(acc) * weight[r]);
+    if (inter == 512 && k <= MOE_PREFETCH) {
+        // one 16-byte chunk per lane per route: load every route's chunk and scale
+        // first (k loads in flight, not one at a time), then the same sums in the
+        // same order as the loop below
+        uint4 wv[MOE_PREFETCH];
+        float sv[MOE_PREFETCH];
+#pragma unroll
+        for (int j = 0; j < MOE_PREFETCH; j++) {
+            if (j < k) {
+                int e = expert[t * k + j];
+                wv[j] = __ldg((const uint4*)((const uint8_t*)dw[e] + (size_t)i * inter + lane * 16));
+                sv[j] = ((const float*)ds[e] + (size_t)(i / b0) * sk)[(lane * 16) / b1];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < MOE_PREFETCH; j++) {
+            if (j < k) {
+                int r = t * k + j;
+                float acc = fp8_dot16(wv[j], sv[j], a + (size_t)r * inter + lane * 16, 0.0f);
+                acc = warp_sum(acc);
+                routed += rb(rb(acc) * weight[r]);
+            }
+        }
+    } else {
+        for (int j = 0; j < k; j++) {
+            int r = t * k + j;
+            int e = expert[r];
+            const uint8_t* w = (const uint8_t*)dw[e] + (size_t)i * inter;
+            const float* sc = (const float*)ds[e] + (size_t)(i / b0) * sk;
+            float acc = 0.0f;
+            for (int c = lane * 16; c < inter; c += 512) acc = fp8_dot16(__ldg((const uint4*)(w + c)), sc[c / b1], a + (size_t)r * inter + c, acc);
+            acc = warp_sum(acc);
+            routed += rb(rb(acc) * weight[r]);
+        }
     }
     // shared expert (bf16 weights), SwiGLU formed on the fly
     float acc = 0.0f;
