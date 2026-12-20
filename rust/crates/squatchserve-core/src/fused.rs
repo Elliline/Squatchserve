@@ -54,8 +54,22 @@ fn independent<B: Backend + ?Sized, T>(be: &B, f: impl FnOnce() -> Result<T>) ->
 }
 
 pub fn hc_read<B: Backend + ?Sized>(be: &B, hs: &Tensor, p: &HcParams) -> Result<(Tensor, Option<Tensor>)> {
-    let s = p.streams as f32;
     let normed = be.rms_norm(hs, p.norm, p.dim, p.eps, true)?;
+    hc_read_normed(be, &normed, p)
+}
+
+/// `hc_inject` then `hc_read` of its result (`Backend::hc_inject_read`):
+/// `(hs, x, iw)`.
+pub fn hc_inject_read<B: Backend + ?Sized>(be: &B, hyper: &Tensor, h: &Tensor, iw: &Tensor, p: &HcParams) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+    let hs = be.hc_inject(hyper, h, iw)?;
+    let (x, iw) = be.hc_read(&hs, p)?;
+    Ok((hs, x, iw))
+}
+
+/// `hc_read` after its first step: `normed = rms_norm(hs, norm, D, unit offset)`.
+pub fn hc_read_normed<B: Backend + ?Sized>(be: &B, normed: &Tensor, p: &HcParams) -> Result<(Tensor, Option<Tensor>)> {
+    let s = p.streams as f32;
+    let normed = normed.clone();
     // inject weights next to `down` (both read only `normed`, so a device
     // that overlaps independent work runs them together)
     let (iw, m) = independent(be, || {

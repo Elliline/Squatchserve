@@ -313,6 +313,38 @@ void main() {
 }
 #endif
 
+#ifdef KERNEL_hc_inject_norm
+layout(local_size_x = 256) in;
+// hc_inject, then rms_norm (unit offset) of each new stream, in one pass
+// with the same rounding points and the same sum order as the two kernels:
+// one workgroup per (row, stream); y = rb(hyper + rb(h * iw[s])) goes to
+// hs, then normed = rb(y * rsqrt(mean(y^2) + eps) * (w + 1)).
+// hs, normed, hyper, h, iw, w, n, streams, d, wlen, eps
+float hc_y(uint r, uint s, uint i, uint streams, uint d) {
+    uint k = r * streams * d + s * d + i;
+    return rb(ld(A(2), k) + rb(ld(A(3), r * d + i) * ld(A(4), r * streams + s)));
+}
+void main() {
+    uint streams = AU(7), d = AU(8), wlen = AU(9);
+    float eps = AF(10);
+    uint r = gl_WorkGroupID.x / streams, s = gl_WorkGroupID.x % streams;
+    uint base = r * streams * d + s * d;
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < d; i += 256) {
+        float v = hc_y(r, s, i, streams, d);
+        st(A(0), base + i, v);
+        ss += v * v;
+    }
+    ss = block_sum(ss);
+    float inv = inversesqrt(ss / float(d) + eps);
+    for (uint i = gl_LocalInvocationID.x; i < d; i += 256) {
+        float wi = ld(A(5), (s * d + i) % wlen);
+        wi += 1.0;
+        st(A(1), base + i, hc_y(r, s, i, streams, d) * inv * wi);
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- convolution
 
 #ifdef KERNEL_conv1d_causal
@@ -336,6 +368,55 @@ void main() {
 }
 #endif
 
+#if defined(KERNEL_dn_prep) || defined(KERNEL_deltanet_gates)
+// (one copy: dn_prep's gates must equal deltanet_gates bit for bit)
+float log1p_f(float u) {
+    float w = 1.0 + u;
+    // log(w) * u / (w - 1) is accurate to a few ulp for small u (Goldberg's trick)
+    return w == 1.0 ? u : log(w) * u / (w - 1.0);
+}
+#endif
+
+#ifdef KERNEL_dn_prep
+layout(local_size_x = 256) in;
+// A DeltaNet step's conv1d_causal (dilation 1, silu), conv_state_next with
+// the copy back into the state, and deltanet_gates in one kernel, with the
+// same arithmetic as those kernels. Thread idx < c owns channel idx: it
+// reads that channel's old state, writes its outputs, then its new state
+// (no other thread touches that channel). Threads past c do the gates.
+// out, x, w, state, n, c, k, g (f32), beta, a, b, a_log, dt_bias, h
+void main() {
+    uint n = AU(4), c = AU(5), kk = AU(6), h = AU(13);
+    uint hist = kk - 1u;
+    FOR_ALL(idx, c + n * h) {
+        if (idx < c) {
+            uint ch = idx;
+            uint16_t old[8];
+            for (uint r = 0; r < hist; r++) old[r] = BF(A(3)).v[r * c + ch];
+            for (uint t = 0; t < n; t++) {
+                float acc = 0.0;
+                for (uint j = 0; j < kk; j++) {
+                    uint ui = t + j;
+                    float u = ui < hist ? b2f(uint(old[ui])) : ld(A(1), (ui - hist) * c + ch);
+                    acc += ld(A(2), ch * kk + j) * u;
+                }
+                float v = rb(acc);
+                st(A(0), t * c + ch, silu_f(v));
+            }
+            for (uint r = 0; r < hist; r++) {
+                uint ui = n + r;
+                BF(A(3)).v[r * c + ch] = ui < hist ? old[ui] : BF(A(1)).v[(ui - hist) * c + ch];
+            }
+        } else {
+            uint k = idx - c, i = k % h;
+            float x = ld(A(9), k) + ld(A(12), i);
+            float sp = x > 20.0 ? x : log1p_f(exp(x));
+            F32(A(7)).v[k] = -exp(ld(A(11), i)) * sp;
+            st(A(8), k, sigmoid_f(ld(A(10), k)));
+        }
+    }
+}
+#endif
 #ifdef KERNEL_conv_state_next
 layout(local_size_x = 256) in;
 // next, x, state, n, c, hist: next[r] = u[n + r] (u = state ++ x)
@@ -354,11 +435,6 @@ void main() {
 #ifdef KERNEL_deltanet_gates
 layout(local_size_x = 256) in;
 // g (f32), beta, a, b, a_log, dt_bias, n, h
-float log1p_f(float u) {
-    float w = 1.0 + u;
-    // log(w) * u / (w - 1) is accurate to a few ulp for small u (Goldberg's trick)
-    return w == 1.0 ? u : log(w) * u / (w - 1.0);
-}
 void main() {
     uint n = AU(6), h = AU(7);
     FOR_ALL(k, n * h) {
@@ -371,9 +447,10 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_delta_rule_128
+#if defined(KERNEL_delta_rule_128) || defined(KERNEL_delta_rule_norm_128)
 // One workgroup per value head; thread j owns column j of the state (128 values in registers).
-// out, qkv, g, beta, state, n, hk, hv, dv, ck.  qkv row: q[hk*128] | k[hk*128] | v[hv*dv]
+// out, qkv, g, beta, state, n, hk, hv, dv, ck [, normed out, z, w, wlen, eps for
+// delta_rule_norm_128, which writes only the gated_rms_norm of out].  qkv row: q[hk*128] | k[hk*128] | v[hv*dv]
 // ck (0 = none): f32 [n-1, hv*128*dv], the state after each token but the
 // last (for undoing rejected draft tokens without replaying them).
 layout(local_size_x = 128) in;
@@ -388,6 +465,9 @@ void main() {
     uint sbase = h * DK * dv;
     [[unroll]] for (uint i = 0; i < DK; i++) s[i] = (j < dv) ? F32(A(4)).v[sbase + i * dv + j] : 0.0;
     float scale = inversesqrt(float(DK));
+#ifdef KERNEL_delta_rule_norm_128
+    float ov = 0.0;
+#endif
     for (uint t = 0; t < n; t++) {
         uint row = t * cols;
         float qv = ld(A(1), row + kh * DK + j), kv = ld(A(1), row + hk * DK + kh * DK + j);
@@ -404,12 +484,33 @@ void main() {
             float delta = (v - m) * b;
             float o = 0.0;
             [[unroll]] for (uint i = 0; i < DK; i++) { s[i] += ks[i] * delta; o += s[i] * qs[i]; }
+#ifdef KERNEL_delta_rule_norm_128
+            ov = rb(o);
+#else
             st(A(0), t * hv * dv + h * dv + j, o);
+#endif
             if (A(9) != 0ul && t + 1u < n) {
                 uint cb = t * hv * DK * dv + sbase + j;
                 [[unroll]] for (uint i = 0; i < DK; i++) F32(A(9)).v[cb + i * dv] = s[i];
             }
         }
+#ifdef KERNEL_delta_rule_norm_128
+        // gated_rms_norm of this head's dv outputs (group dv), the same
+        // thread per value and sum order as that kernel's 128 threads:
+        // nrm = rb(o * rsqrt(mean + eps)); y = rb(rb(w * nrm) * sigmoid(z))
+        {
+            float ss = 0.0;
+            if (j < dv) ss += ov * ov;
+            ss = block_sum(ss);
+            float inv = inversesqrt(ss / float(dv) + AF(14));
+            if (j < dv) {
+                uint col = h * dv + j, oi = t * hv * dv + col;
+                float nrm = rb(ov * inv);
+                float a = rb(ld(A(12), col % AU(13)) * nrm);
+                st(A(10), oi, a * sigmoid_f(ld(A(11), oi)));
+            }
+        }
+#endif
         barrier();
     }
     if (j < dv) {
@@ -570,6 +671,100 @@ void main() {
         total += max(dot, 0.0);
     }
     if (lane == 0u) F32(A(0)).v[i * groups + g] = total * inversesqrt(float(d));
+}
+#endif
+
+#ifdef KERNEL_index_select
+// Sparse attention's group choice on the GPU (as kernels.metal's index_select), one workgroup
+// per query, exactly as the host's fused::select_groups + backend::selected_keys: the `budget`
+// highest scores among the query's cg complete groups (f32::total_cmp order; equal scores:
+// lower group first), found by an exact 4-pass radix select on the scores' bits; then the key
+// list in the host's order (chosen groups ascending, each expanded to its G positions, then
+// the unfinished tail cg*G ..= pos). Queries with cg <= budget get 0 ..= pos.
+// keys (u32 out), scores (f32 [n, ncols]), qinfo (u32 [n, 3]: pos, cg, offset of its keys),
+// ncols, budget, G
+#define IS_WG 1024u
+layout(local_size_x = 1024) in;
+shared uint hist[256];
+shared uint wsum[32];
+shared uint chosen[2];  // the budget-th largest key, how many equal to it to take
+// Float -> uint in the order of f32::total_cmp.
+uint total_key(float f) {
+    uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+// Workgroup exclusive prefix sum of x (in invocation order); tot = the workgroup's sum.
+// Called in uniform control flow.
+uint wg_prefix(uint x, out uint tot) {
+    uint sg = gl_SubgroupID;
+    uint in_sg = subgroupExclusiveAdd(x);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) wsum[sg] = in_sg + x;
+    barrier();
+    uint before = 0u, t = 0u;
+    for (uint w = 0u; w < gl_NumSubgroups; w++) {
+        uint v = wsum[w];
+        if (w < sg) before += v;
+        t += v;
+    }
+    tot = t;
+    barrier();
+    return before + in_sg;
+}
+void main() {
+    uint qi = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint ncols = AU(3), budget = AU(4), G = AU(5);
+    U32 keys = U32(A(0));
+    F32 sc = F32(A(1));
+    U32 qinfo = U32(A(2));
+    uint pos = qinfo.v[3u * qi], cg = qinfo.v[3u * qi + 1u], o = qinfo.v[3u * qi + 2u];
+    if (cg <= budget) {
+        for (uint p = tid; p <= pos; p += IS_WG) keys.v[o + p] = p;
+        return;
+    }
+    uint row = qi * ncols;
+    uint prefix = 0u, mask = 0u, need = budget;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - 8u * pass;
+        if (tid < 256u) hist[tid] = 0u;
+        barrier();
+        for (uint g = tid; g < cg; g += IS_WG) {
+            uint u = total_key(sc.v[row + g]);
+            if ((u & mask) == prefix) atomicAdd(hist[(u >> shift) & 255u], 1u);
+        }
+        barrier();
+        // the bin holding the need-th largest key, scanning from the top
+        // bin down: thread t takes bin 255 - t; cum = the count in the bins
+        // above it. Exactly one bin has cum < need <= cum + h.
+        uint bin = 255u - min(tid, 255u);
+        uint h = tid < 256u ? hist[bin] : 0u;
+        uint unused;
+        uint cum = wg_prefix(h, unused);
+        if (tid < 256u && cum < need && need <= cum + h) {
+            chosen[0] = prefix | (bin << shift);
+            chosen[1] = need - cum;
+        }
+        barrier();
+        prefix = chosen[0];
+        need = chosen[1];
+        mask |= 255u << shift;
+    }
+    // prefix = the budget-th largest key: take every larger one and the first `need` equal
+    // ones in group order, written in group order
+    uint base_eq = 0u, base_sel = 0u;
+    for (uint c0 = 0u; c0 < cg; c0 += IS_WG) {
+        uint g = c0 + tid;
+        uint u = g < cg ? total_key(sc.v[row + g]) : 0u;
+        uint eq = (g < cg && u == prefix) ? 1u : 0u;
+        uint teq, tsel;
+        uint eq_rank = base_eq + wg_prefix(eq, teq);
+        uint sel = (g < cg && (u > prefix || (eq == 1u && eq_rank < need))) ? 1u : 0u;
+        uint at = base_sel + wg_prefix(sel, tsel);
+        if (sel == 1u)
+            for (uint e = 0u; e < G; e++) keys.v[o + at * G + e] = g * G + e;
+        base_eq += teq;
+        base_sel += tsel;
+    }
+    for (uint p = cg * G + tid; p <= pos; p += IS_WG) keys.v[o + budget * G + (p - cg * G)] = p;
 }
 #endif
 
@@ -1559,8 +1754,16 @@ void main() {
     for (uint e = tid; e < E; e += 256u) pe[e] = exp_acc(ld(A(0), base + e) - mx);
     barrier();
     if (tid == 0u) {
+        // in expert order; the loads 16 at a time (one thread's reads of
+        // shared memory one by one were most of this kernel's time)
         float s = 0.0;
-        for (uint e = 0u; e < E; e++) s += pe[e];
+        uint e = 0u;
+        for (; e + 16u <= E; e += 16u) {
+            float w[16];
+            [[unroll]] for (uint i = 0u; i < 16u; i++) w[i] = pe[e + i];
+            [[unroll]] for (uint i = 0u; i < 16u; i++) s += w[i];
+        }
+        for (; e < E; e++) s += pe[e];
         total_s = s;
     }
     barrier();
@@ -1642,6 +1845,26 @@ void main() {
         float acc = 0.0;
         for (uint j = 0u; j < k; j++) acc += rb(ld(A(1), (t * k + j) * d + i) * F32(A(2)).v[t * k + j]);
         st(A(0), idx, acc);
+    }
+}
+#endif
+
+#ifdef KERNEL_moe_tail
+// moe_combine_fixed, then the shared expert's gate and the sum, in one
+// pass with the same rounding points as the three separate kernels:
+// routed = rb(sum_j rb(y[t*k+j] * w[t*k+j])), s = rb(sh * sg[t]),
+// out = rb(routed + s).
+// out, y, weights (f32), sh, sg, n, d, k
+layout(local_size_x = 256) in;
+void main() {
+    uint n = AU(5), d = AU(6), k = AU(7);
+    FOR_ALL(idx, n * d) {
+        uint t = idx / d, i = idx % d;
+        float acc = 0.0;
+        for (uint j = 0u; j < k; j++) acc += rb(ld(A(1), (t * k + j) * d + i) * F32(A(2)).v[t * k + j]);
+        float routed = rb(acc);
+        float s = rb(ld(A(3), idx) * ld(A(4), t));
+        st(A(0), idx, routed + s);
     }
 }
 #endif
@@ -1936,21 +2159,21 @@ void main() {
 // in 16-byte pieces, IQ4_XS (136) in 8-byte ones, Q8_0 (34) as 4-byte
 // words (rows of an even number of blocks), Q6_K (210) as 16-bit words.
 // The matrix starts 16-byte aligned (checked by the host).
-#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg)
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggiq4xs_n1sw) || defined(KERNEL_ggq80_routesw) || defined(KERNEL_ggq4k_routesw) || defined(KERNEL_ggq5k_routesw) || defined(KERNEL_ggq6k_routesw) || defined(KERNEL_ggiq4xs_routesw)
 #define GGUF_K
-#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg)
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq80_route) || defined(KERNEL_ggq80x_route) || defined(KERNEL_ggq80_routeg) || defined(KERNEL_ggq80x_routeg) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq80_routesw)
 #define GT 0
 #endif
-#if defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg)
+#if defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq4k_route) || defined(KERNEL_ggq4kx_route) || defined(KERNEL_ggq4k_routeg) || defined(KERNEL_ggq4kx_routeg) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq4k_routesw)
 #define GT 1
 #endif
-#if defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg)
+#if defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq5k_route) || defined(KERNEL_ggq5kx_route) || defined(KERNEL_ggq5k_routeg) || defined(KERNEL_ggq5kx_routeg) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq5k_routesw)
 #define GT 2
 #endif
-#if defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg)
+#if defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggq6k_route) || defined(KERNEL_ggq6kx_route) || defined(KERNEL_ggq6k_routeg) || defined(KERNEL_ggq6kx_routeg) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggq6k_routesw)
 #define GT 3
 #endif
-#if defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg)
+#if defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggiq4xs_route) || defined(KERNEL_ggiq4xsx_route) || defined(KERNEL_ggiq4xs_routeg) || defined(KERNEL_ggiq4xsx_routeg) || defined(KERNEL_ggiq4xs_n1sw) || defined(KERNEL_ggiq4xs_routesw)
 #define GT 4
 #endif
 
@@ -2205,9 +2428,14 @@ float gdot8(uint64_t xr, uint c, uint q[8], float a0, float a1, float b) {
 #endif
 #endif
 
-#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8)
-#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1)
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq80_n4) || defined(KERNEL_ggq80x_n4) || defined(KERNEL_ggq80_n8) || defined(KERNEL_ggq80x_n8) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq4k_n4) || defined(KERNEL_ggq4kx_n4) || defined(KERNEL_ggq4k_n8) || defined(KERNEL_ggq4kx_n8) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq5k_n4) || defined(KERNEL_ggq5kx_n4) || defined(KERNEL_ggq5k_n8) || defined(KERNEL_ggq5kx_n8) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggq6k_n4) || defined(KERNEL_ggq6kx_n4) || defined(KERNEL_ggq6k_n8) || defined(KERNEL_ggq6kx_n8) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2) || defined(KERNEL_ggiq4xs_n4) || defined(KERNEL_ggiq4xsx_n4) || defined(KERNEL_ggiq4xs_n8) || defined(KERNEL_ggiq4xsx_n8) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggiq4xs_n1sw)
+#if defined(KERNEL_ggq80_n1) || defined(KERNEL_ggq80x_n1) || defined(KERNEL_ggq4k_n1) || defined(KERNEL_ggq4kx_n1) || defined(KERNEL_ggq5k_n1) || defined(KERNEL_ggq5kx_n1) || defined(KERNEL_ggq6k_n1) || defined(KERNEL_ggq6kx_n1) || defined(KERNEL_ggiq4xs_n1) || defined(KERNEL_ggiq4xsx_n1) || defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggiq4xs_n1sw)
 #define NMAX 1
+#endif
+#if defined(KERNEL_ggq80_n1sw) || defined(KERNEL_ggq4k_n1sw) || defined(KERNEL_ggq5k_n1sw) || defined(KERNEL_ggq6k_n1sw) || defined(KERNEL_ggiq4xs_n1sw)
+// gate and up (w at A(2), up at A(15)) and swiglu of the two, one row:
+// out = rb(rb(silu(rb(gate sum))) * rb(up sum)), each sum as the plain kernel's
+#define DSW
 #endif
 #if defined(KERNEL_ggq80_n2) || defined(KERNEL_ggq80x_n2) || defined(KERNEL_ggq4k_n2) || defined(KERNEL_ggq4kx_n2) || defined(KERNEL_ggq5k_n2) || defined(KERNEL_ggq5kx_n2) || defined(KERNEL_ggq6k_n2) || defined(KERNEL_ggq6kx_n2) || defined(KERNEL_ggiq4xs_n2) || defined(KERNEL_ggiq4xsx_n2)
 #define NMAX 2
@@ -2228,6 +2456,9 @@ float gdot8(uint64_t xr, uint c, uint q[8], float a0, float a1, float b) {
 // out, x, w, n, m, k, row_bytes, T, nops, op0, c0, op1, c1, op2, c2
 layout(local_size_x = 256) in;
 shared float gpart[8][NMAX];
+#ifdef DSW
+shared float gpartu[8][NMAX];
+#endif
 void main() {
     uint n = AU(3), mm = AU(4), k = AU(5), rbytes = AU(6), T = AU(7);
     uint RW = 256u / T;
@@ -2237,26 +2468,48 @@ void main() {
     uint row = row0 + rl;
     float acc[NMAX];
     [[unroll]] for (uint r = 0; r < NMAX; r++) acc[r] = 0.0;
+#ifdef DSW
+    float accu[NMAX];
+    [[unroll]] for (uint r = 0; r < NMAX; r++) accu[r] = 0.0;
+#endif
     if (row < mm) {
         uint64_t wrow = A(2) + uint64_t(row) * uint64_t(rbytes);
         for (uint c = j; c < k / 32u; c += T) {
             WPIECE(wrow, c, q, a0, a1, b);
             [[unroll]] for (uint r = 0; r < NMAX; r++)
                 if (r < n) acc[r] += XDOT(A(1) + uint64_t(r) * XROWB(k), c, q, a0, a1, b);
+#ifdef DSW
+            gdeq(A(15) + uint64_t(row) * uint64_t(rbytes), c, q, a0, a1, b);
+            [[unroll]] for (uint r = 0; r < NMAX; r++)
+                if (r < n) accu[r] += gdot(A(1) + uint64_t(r) * uint64_t(k) * 2ul, c, q, a0, a1, b);
+#endif
         }
     }
     if (T <= 32u) {
         [[unroll]] for (uint r = 0; r < NMAX; r++)
             for (uint o = T / 2u; o > 0u; o >>= 1) acc[r] += subgroupShuffleXor(acc[r], o);
+#ifdef DSW
+        [[unroll]] for (uint r = 0; r < NMAX; r++)
+            for (uint o = T / 2u; o > 0u; o >>= 1) accu[r] += subgroupShuffleXor(accu[r], o);
+        if (j == 0u && row < mm) {
+            [[unroll]] for (uint r = 0; r < NMAX; r++)
+                if (r < n) st(A(0), r * mm + row, rb(silu_f(rb(acc[r]))) * rb(accu[r]));
+        }
+#else
         if (j == 0u && row < mm) {
             [[unroll]] for (uint r = 0; r < NMAX; r++)
                 if (r < n) st(A(0), r * mm + row, epi_chain(acc[r], 8u));
         }
+#endif
         return;
     }
     [[unroll]] for (uint r = 0; r < NMAX; r++) {
         float v = subgroupAdd(acc[r]);
         if (lane == 0u) gpart[sg][r] = v;
+#ifdef DSW
+        float vu = subgroupAdd(accu[r]);
+        if (lane == 0u) gpartu[sg][r] = vu;
+#endif
     }
     barrier();
     uint S = T / 32u;
@@ -2265,7 +2518,13 @@ void main() {
     if (orl < RW && r < n && orow < mm) {
         float sum = 0.0;
         for (uint p = 0; p < S; p++) sum += gpart[orl * S + p][r];
+#ifdef DSW
+        float sumu = 0.0;
+        for (uint p = 0; p < S; p++) sumu += gpartu[orl * S + p][r];
+        st(A(0), r * mm + orow, rb(silu_f(rb(sum))) * rb(sumu));
+#else
         st(A(0), r * mm + orow, epi_chain(sum, 8u));
+#endif
     }
 }
 #endif
@@ -2309,6 +2568,59 @@ void main() {
             float sum = 0.0;
             for (uint p = 0; p < S; p++) sum += grpart[t * S + p];
             st(A(0), r * mm + orow, sum);
+        }
+    }
+}
+#endif
+#if defined(KERNEL_ggq80_routesw) || defined(KERNEL_ggq4k_routesw) || defined(KERNEL_ggq5k_routesw) || defined(KERNEL_ggq6k_routesw) || defined(KERNEL_ggiq4xs_routesw)
+// The gate and up products of the `_route` kernel for one route at a time
+// in one dispatch, and swiglu of the two: out[r, row] = rb(rb(silu(g)) * u)
+// with g = rb(sum gate), u = rb(sum up), each sum the same products in the
+// same order as the `_route` kernel's (the same T, pieces and reduction).
+// out, x, rows, experts, w_ptrs (gate), m, k, row_bytes, x_cols, T, w_ptrs (up)
+layout(local_size_x = 256) in;
+shared float grpart[8], grpartu[8];
+void main() {
+    uint mm = AU(5), k = AU(6), rbytes = AU(7), x_cols = AU(8), T = AU(9);
+    uint RW = 256u / T;
+    uint r = gl_WorkGroupID.y;
+    uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint rl = t / T, j = t % T;
+    uint row = gl_WorkGroupID.x * RW + rl;
+    float acc = 0.0, accu = 0.0;
+    if (row < mm) {
+        uint e = U32(A(3)).v[r];
+        uint64_t w = U64(A(4)).v[e] + uint64_t(row) * uint64_t(rbytes);
+        uint64_t wu = U64(A(10)).v[e] + uint64_t(row) * uint64_t(rbytes);
+        uint64_t xr = A(1) + uint64_t(U32(A(2)).v[r]) * uint64_t(x_cols) * 2ul;
+        for (uint c = j; c < k / 32u; c += T) {
+            float q[32], a0, a1, b;
+            gdeq(w, c, q, a0, a1, b);
+            acc += gdot(xr, c, q, a0, a1, b);
+            gdeq(wu, c, q, a0, a1, b);
+            accu += gdot(xr, c, q, a0, a1, b);
+        }
+    }
+    if (T <= 32u) {
+        for (uint o = T / 2u; o > 0u; o >>= 1) {
+            acc += subgroupShuffleXor(acc, o);
+            accu += subgroupShuffleXor(accu, o);
+        }
+        if (j == 0u && row < mm) st(A(0), r * mm + row, rb(silu_f(rb(acc))) * rb(accu));
+        return;
+    }
+    acc = subgroupAdd(acc);
+    accu = subgroupAdd(accu);
+    if (lane == 0u) { grpart[sg] = acc; grpartu[sg] = accu; }
+    barrier();
+    uint S = T / 32u;
+    if (t < RW) {
+        uint orow = gl_WorkGroupID.x * RW + t;
+        if (orow < mm) {
+            float sum = 0.0, sumu = 0.0;
+            for (uint p = 0; p < S; p++) sum += grpart[t * S + p];
+            for (uint p = 0; p < S; p++) sumu += grpartu[t * S + p];
+            st(A(0), r * mm + orow, rb(silu_f(rb(sum))) * rb(sumu));
         }
     }
 }
@@ -2387,10 +2699,10 @@ void main() {
  && !defined(KERNEL_rms_norm) && !defined(KERNEL_gated_rms_norm) && !defined(KERNEL_unary) && !defined(KERNEL_binary) \
  && !defined(KERNEL_swiglu) && !defined(KERNEL_hc_mix) && !defined(KERNEL_hc_inject) && !defined(KERNEL_conv1d_causal) \
  && !defined(KERNEL_conv_state_next) && !defined(KERNEL_deltanet_gates) && !defined(KERNEL_delta_rule_128) && !defined(KERNEL_rope) \
- && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
+ && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) && !defined(KERNEL_index_select) \
  && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
  && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
- && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_moe_groups) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8) && !defined(KERNEL_qgemv4_route) \
+ && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_moe_tail) && !defined(KERNEL_hc_inject_norm) && !defined(KERNEL_dn_prep) && !defined(KERNEL_delta_rule_norm_128) && !defined(KERNEL_moe_groups) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8) && !defined(KERNEL_qgemv4_route) \
  && !defined(KERNEL_gemm_t64d) && !defined(KERNEL_moe_count) && !defined(KERNEL_moe_plan) && !defined(KERNEL_moe_scatter) && !defined(KERNEL_flash_attn) \
  && !defined(KERNEL_gemm_cm) && !defined(KERNEL_gemm_cmq) && !defined(KERNEL_gemm_cmg) && !defined(KERNEL_gemm_cmd) && !defined(KERNEL_row_scale) && !defined(KERNEL_block_scale) && !defined(KERNEL_quant_x8)
 #error "compile with -DKERNEL_<name>"

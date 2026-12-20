@@ -20,6 +20,10 @@ pub const KERNELS: &[&str] = &[
     "ggq80_n1", "ggq80_n2", "ggq80_n4", "ggq80_n8", "ggq4k_n1", "ggq4k_n2", "ggq4k_n4", "ggq4k_n8", "ggq5k_n1", "ggq5k_n2", "ggq5k_n4", "ggq5k_n8", "ggq6k_n1", "ggq6k_n2", "ggq6k_n4", "ggq6k_n8", "ggiq4xs_n1", "ggiq4xs_n2", "ggiq4xs_n4", "ggiq4xs_n8", "ggq80_route", "ggq4k_route", "ggq5k_route", "ggq6k_route", "ggiq4xs_route",
     "moe_groups", "ggq80_routeg", "ggq4k_routeg", "ggq5k_routeg", "ggq6k_routeg", "ggiq4xs_routeg",
     "quant_x8", "ggq80x_n1", "ggq80x_n2", "ggq80x_n4", "ggq80x_n8", "ggq80x_route", "ggq80x_routeg", "ggq4kx_n1", "ggq4kx_n2", "ggq4kx_n4", "ggq4kx_n8", "ggq4kx_route", "ggq4kx_routeg", "ggq5kx_n1", "ggq5kx_n2", "ggq5kx_n4", "ggq5kx_n8", "ggq5kx_route", "ggq5kx_routeg", "ggq6kx_n1", "ggq6kx_n2", "ggq6kx_n4", "ggq6kx_n8", "ggq6kx_route", "ggq6kx_routeg", "ggiq4xsx_n1", "ggiq4xsx_n2", "ggiq4xsx_n4", "ggiq4xsx_n8", "ggiq4xsx_route", "ggiq4xsx_routeg",
+    "moe_tail", "hc_inject_norm", "dn_prep", "delta_rule_norm_128",
+    "ggq80_routesw", "ggq4k_routesw", "ggq5k_routesw", "ggq6k_routesw", "ggiq4xs_routesw",
+    "ggq80_n1sw", "ggq4k_n1sw", "ggq5k_n1sw", "ggq6k_n1sw", "ggiq4xs_n1sw",
+    "index_select",
 ];
 
 fn main() {

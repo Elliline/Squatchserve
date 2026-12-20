@@ -1650,8 +1650,8 @@ impl Model {
                     be.linear(&att, &w.o)?
                 }
             };
-            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
-            let (x, iw) = self.hc_read(&layer.mlp_hc, &hs)?;
+            let (h2, x, iw) = self.hc_inject_read(&layer.mlp_hc, &hs, &y, iw.as_ref().expect("inject weights"))?;
+            hs = h2;
             let y = be.moe(&x, &self.moe_params(&layer.moe))?;
             hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
         }
@@ -1782,6 +1782,11 @@ impl Model {
         let mut hs = be.tile_cols(&h, c.hc_count)?;
         clock(&mut tm.embed, t);
 
+        // The next layer's first hyper-connection read, done with this
+        // layer's last inject (`Backend::hc_inject_read`) when nothing
+        // looks at or changes the streams in between.
+        let mut next_read: Option<(Tensor, Option<Tensor>)> = None;
+        let feed = std::env::var_os("SQUATCHSERVE_DEBUG_FEED_DIR").is_some();
         for (li, layer) in self.layers.iter().enumerate() {
             let ls = &mut st.layers[li];
             if li > 0 {
@@ -1809,7 +1814,10 @@ impl Model {
                 clock(&mut tm.ple, t);
             }
             let t = Instant::now();
-            let (x, iw) = self.hc_read(&layer.attn_hc, &hs)?;
+            let (x, iw) = match next_read.take() {
+                Some(r) => r,
+                None => self.hc_read(&layer.attn_hc, &hs)?,
+            };
             self.dump(&format!("layer{li}.attn_hc.x"), &x);
             if let Some(t) = st.taps.as_mut().filter(|t| t.kind == TapKind::NextMix) {
                 for (j, &l) in t.layers.iter().enumerate() {
@@ -1855,8 +1863,8 @@ impl Model {
             };
             self.dump(&format!("layer{li}.mixer"), &y);
             let t = Instant::now();
-            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
-            let (x, iw) = self.hc_read(&layer.mlp_hc, &hs)?;
+            let (h2, x, iw) = self.hc_inject_read(&layer.mlp_hc, &hs, &y, iw.as_ref().expect("inject weights"))?;
+            hs = h2;
             self.dump(&format!("layer{li}.mlp_hc.x"), &x);
             clock(&mut tm.hyper, t);
             let y = if dumping {
@@ -1870,7 +1878,15 @@ impl Model {
             };
             self.dump(&format!("layer{li}.moe"), &y);
             let t = Instant::now();
-            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
+            let iw = iw.as_ref().expect("inject weights");
+            match self.layers.get(li + 1) {
+                Some(next) if next.ple.is_none() && st.taps.is_none() && self.dump.is_none() && !feed => {
+                    let (h2, x2, iw2) = self.hc_inject_read(&next.attn_hc, &hs, &y, iw)?;
+                    hs = h2;
+                    next_read = Some((x2, iw2));
+                }
+                _ => hs = be.hc_inject(&hs, &y, iw)?,
+            }
             self.dump(&format!("layer{li}.out"), &hs);
             clock(&mut tm.hyper, t);
             if let Some(k) = keep.as_deref_mut() {
@@ -2090,8 +2106,8 @@ impl Model {
             let [k, v, ir, icomp] = &ms.layers[i];
             let (x, iw) = self.hc_read(ahc, &hs)?;
             let y = self.attention(aw, &x, &positions, p0, k, v, ir, icomp, usize::MAX)?;
-            hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
-            let (x, iw) = self.hc_read(mhc, &hs)?;
+            let (h2, x, iw) = self.hc_inject_read(mhc, &hs, &y, iw.as_ref().expect("inject weights"))?;
+            hs = h2;
             let y = be.moe(&x, &self.moe_params(mw))?;
             hs = be.hc_inject(&hs, &y, iw.as_ref().expect("inject weights"))?;
         }
@@ -2232,6 +2248,21 @@ impl Model {
 
     /// Gated residual read: returns the mixed input and, for blocks that
     /// write back, the injection weights.
+    /// `hc_inject` of `y` into `hs`, then `hc_read` with `w`: (new hs, x, iw).
+    fn hc_inject_read(&self, w: &HyperWeights, hs: &Tensor, y: &Tensor, iw: &Tensor) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let c = &self.cfg;
+        let p = crate::fused::HcParams {
+            norm: &w.norm,
+            down: &w.down,
+            up: &w.up,
+            inject: w.inject.as_ref(),
+            streams: c.hc_count,
+            dim: c.hidden_size,
+            eps: c.rms_norm_eps,
+        };
+        self.backend.hc_inject_read(hs, y, iw, &p)
+    }
+
     fn hc_read(&self, w: &HyperWeights, hs: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let c = &self.cfg;
         let p = crate::fused::HcParams {

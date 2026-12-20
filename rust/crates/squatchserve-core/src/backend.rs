@@ -577,6 +577,12 @@ pub trait Backend: Send + Sync {
         crate::fused::hc_read(self, hs, p)
     }
 
+    /// `hc_inject` and then `hc_read` of the new streams: `(hs, x, iw)`;
+    /// see `fused::hc_inject_read`.
+    fn hc_inject_read(&self, hyper: &Tensor, h: &Tensor, iw: &Tensor, p: &crate::fused::HcParams) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        crate::fused::hc_inject_read(self, hyper, h, iw, p)
+    }
+
     /// Gated DeltaNet mixer, updating both states: see `fused::deltanet`.
     fn deltanet(&self, x: &Tensor, p: &crate::fused::DeltaNetParams, conv_state: &Tensor, rec_state: &Tensor) -> Result<Tensor> {
         crate::fused::deltanet(self, x, p, conv_state, rec_state)

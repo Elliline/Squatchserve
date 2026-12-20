@@ -449,3 +449,69 @@ fn gguf_kernels_match_cpu() {
     let cpu = squatchserve_cpu::CpuBackend::new();
     squatchserve_core::gguf_check::check(&gpu, &cpu).unwrap();
 }
+
+/// Sparse attention with the groups chosen on the GPU (`attention_topk`,
+/// the decoding and draft-checking path past the indexer's budget) gives
+/// bit for bit what choosing them on the host (`fused::select_groups`, as
+/// before) gives: the model's shapes (16 heads, 2 KV heads, 256 wide,
+/// groups of 4, 512 groups), 1 to 16 queries, contexts up to ~33,000
+/// tokens, scores with many ties at the cut-off (and -0.0, NaN, infinities),
+/// and real-looking distinct scores.
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn gpu_group_choice_matches_the_host() {
+    use squatchserve_core::backend::*;
+    let gpu = squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU");
+    let (h, hkv, hd, gs, budget) = (16usize, 2usize, 256usize, 4usize, 512usize);
+    let mut seed = 11u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let cases: [&[usize]; 6] = [
+        &[2048],                                      // 512 complete groups: still causal
+        &[2051],                                      // 513: the first choice
+        &[4095, 4096, 4097, 4098],                    // a draft check across a group edge
+        &[32999],                                     // ~33k context: 8,250 groups
+        &[16000, 16001, 16002, 16003, 16004, 16005, 16006, 16007],
+        &[9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010, 9011, 9012, 9013, 9014, 2047],
+    ];
+    let cap = 33_008usize;
+    let rnd = |next: &mut dyn FnMut() -> u32, n: usize| -> Vec<u16> { (0..n).map(|_| squatchserve_core::numerics::f32_to_bf16_bits((next() % 1000) as f32 / 250.0 - 2.0)).collect() };
+    let k = rnd(&mut next, cap * hkv * hd);
+    let v = rnd(&mut next, cap * hkv * hd);
+    let kt = gpu.upload(HostData::Bf16(&k), &[cap, hkv * hd]).unwrap();
+    let vt = gpu.upload(HostData::Bf16(&v), &[cap, hkv * hd]).unwrap();
+    let vals = [0.0f32, -0.0, 0.5, 1.0, 1.5, 2.0, 2.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    for (ci, positions) in cases.iter().enumerate() {
+        for tied in [true, false] {
+            let n = positions.len();
+            let q = rnd(&mut next, n * h * hd);
+            let ncols = positions.iter().map(|&p| (p + 1) / gs).max().unwrap();
+            let scores: Vec<f32> = (0..n * ncols)
+                .map(|_| if tied { vals[(next() % 10) as usize] } else { (next() % 1_000_000) as f32 / 1000.0 + 0.001 })
+                .collect();
+            let qt = gpu.upload(HostData::Bf16(&q), &[n, h * hd]).unwrap();
+            let st = gpu.upload(HostData::F32(&scores), &[n, ncols]).unwrap();
+            let on_gpu = gpu.attention_topk(&qt, &kt, &vt, positions, &st, budget, h, hkv, hd, gs, 0.0625).unwrap().expect("offered for up to 16 queries");
+            let pos32: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
+            let queries = squatchserve_core::fused::select_groups(&scores, ncols, &pos32, budget, gs).unwrap();
+            // the key lists themselves, in order
+            let gpu_keys = gpu.group_keys_for_test(positions, &st, budget, gs, cap).unwrap();
+            let host_keys: Vec<u32> = queries.iter().flat_map(|qr| selected_keys(qr, gs)).map(|p| p as u32).collect();
+            assert!(gpu_keys == host_keys, "case {ci}: key lists differ ({} on the GPU, {} on the host)", gpu_keys.len(), host_keys.len());
+            let on_host = gpu.attention(&qt, &kt, &vt, &queries, h, hkv, hd, gs, 0.0625).unwrap();
+            let (a, b) = (gpu.to_host_f32(&on_gpu).unwrap(), gpu.to_host_f32(&on_host).unwrap());
+            let differ = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            eprintln!("case {ci} ({n} queries, {ncols} groups, {}): {differ} of {} values differ", if tied { "ties" } else { "distinct" }, a.len());
+            assert_eq!(differ, 0, "case {ci}: {differ} of {} values differ", a.len());
+        }
+    }
+    // more than 16 queries of 256-wide heads: not offered (the flash kernel, host choice)
+    let p17: Vec<usize> = (3000..3017).collect();
+    let q = rnd(&mut next, 17 * h * hd);
+    let qt = gpu.upload(HostData::Bf16(&q), &[17, h * hd]).unwrap();
+    let ncols = 3017 / gs;
+    let st = gpu.upload(HostData::F32(&vec![1.0f32; 17 * ncols]), &[17, ncols]).unwrap();
+    assert!(gpu.attention_topk(&qt, &kt, &vt, &p17, &st, budget, h, hkv, hd, gs, 0.0625).unwrap().is_none());
+}

@@ -42,8 +42,17 @@ const BATCH_DISPATCHES: usize = 384;
 /// 0.48 -> 0.31 s). Writing (small dispatches) keeps long batches: short
 /// batches all the time cost ~4% of writing speed in submits. Measured:
 /// 1,000-16,000 groups give the same prompt time; 64,000 is slower.
+///
+/// Writing with GGUF weights crossed EARLY_GROUPS every few dispatches
+/// (about a hundred submits per token). Now, once a batch was submitted since the
+/// last full wait, a batch goes early only at BUSY_GROUPS workgroups, or
+/// when its dispatches average PROMPT_GROUPS_EACH (prompt reading keeps its
+/// short batches): writing 18.10 -> 17.66 ms per token (64-token context);
+/// a 2,048-token prompt and writing after it within the noise.
 const EARLY_DISPATCHES: usize = 4;
 const EARLY_GROUPS: u64 = 4096;
+const BUSY_GROUPS: u64 = 16384;
+const PROMPT_GROUPS_EACH: u64 = 2048;
 
 /// Everything owned by the Vulkan device. Kept alive by every buffer (through
 /// its chunk), so the device outlives the last tensor.
@@ -225,6 +234,9 @@ struct Stream {
     pub launches: u64,
     /// Commands of any kind recorded so far (see `Gpu::recordings`).
     recordings: u64,
+    /// A copy or fill was recorded after the last full barrier (see
+    /// `barrier_dispatch`).
+    transfer_since_full: bool,
     /// GPU timestamps around every dispatch (SQUATCHSERVE_VK_PROFILE=1).
     prof: Option<Profiler>,
 }
@@ -246,6 +258,8 @@ pub struct Gpu {
     bump: Mutex<Option<(Arc<Chunk>, u64)>>,
     stream: Mutex<Stream>,
     pub pipes: HashMap<&'static str, (vk::Pipeline, vk::PipelineLayout)>,
+    /// Full waits for the GPU so far (submitted work waited on), for profiling.
+    waits: std::sync::atomic::AtomicU64,
 }
 
 type GetInstanceProcAddr = unsafe extern "system" fn(vk::Instance, *const std::ffi::c_char) -> vk::PFN_vkVoidFunction;
@@ -493,9 +507,11 @@ impl Gpu {
                     stage_busy: Vec::new(),
                     launches: 0,
                     recordings: 0,
+                    transfer_since_full: false,
                     prof,
                 }),
                 pipes,
+                waits: std::sync::atomic::AtomicU64::new(0),
             })
         }
     }
@@ -618,6 +634,28 @@ impl Gpu {
 
     /// Everything recorded so far happens before what is recorded next.
     fn barrier(&self, cmd: vk::CommandBuffer) {
+        self.barrier_full(cmd);
+    }
+
+    /// Before a dispatch: `barrier`, or, when nothing but dispatches was
+    /// recorded since the last full barrier, one between compute shaders
+    /// only (all that work is compute shaders' reads and writes; a
+    /// transfer's is ordered by that full barrier, which comes after it).
+    fn barrier_dispatch(&self, s: &mut Stream, cmd: vk::CommandBuffer) {
+        if s.transfer_since_full {
+            self.barrier_full(cmd);
+            s.transfer_since_full = false;
+            return;
+        }
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+        let st = vk::PipelineStageFlags::COMPUTE_SHADER;
+        // SAFETY: cmd is in the recording state (under the stream lock).
+        unsafe { self.sh.dev.cmd_pipeline_barrier(cmd, st, st, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+    }
+
+    fn barrier_full(&self, cmd: vk::CommandBuffer) {
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
@@ -651,6 +689,7 @@ impl Gpu {
         let d = &self.sh.dev;
         let fences: Vec<vk::Fence> = s.in_flight.iter().map(|b| b.fence).collect();
         if !fences.is_empty() {
+            self.waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: fences belong to submitted batches.
             unsafe {
                 d.wait_for_fences(&fences, true, u64::MAX).map_err(|e| vk_err("wait", e))?;
@@ -734,6 +773,11 @@ impl Gpu {
         self.stream.lock().map(|s| s.prof.is_some()).unwrap_or(false)
     }
 
+    /// Full waits for the GPU so far (for profiling).
+    pub fn waits(&self) -> u64 {
+        self.waits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Commands of any kind recorded so far: unchanged between two calls
     /// means nothing was recorded in between.
     pub fn recordings(&self) -> u64 {
@@ -783,7 +827,7 @@ impl Gpu {
         // dispatches past the pool's size are simply not timed)
         let cmd = self.begin(&mut s)?;
         if ordered {
-            self.barrier(cmd);
+            self.barrier_dispatch(&mut s, cmd);
         }
         // SAFETY: recording under the lock; the push-constant range covers PUSH_BYTES;
         // query indices are below the pool size.
@@ -809,7 +853,14 @@ impl Gpu {
         s.launches += 1;
         s.dispatches += 1;
         s.groups += groups.0 as u64 * groups.1 as u64 * groups.2 as u64;
-        if s.dispatches >= BATCH_DISPATCHES || (s.dispatches >= EARLY_DISPATCHES && s.groups >= EARLY_GROUPS) {
+        // Early: the first batch after a full wait (the GPU is idle), big
+        // batches, and prompt-sized dispatches; otherwise let a batch grow,
+        // as each submit costs time on the GPU too.
+        let early = s.dispatches >= EARLY_DISPATCHES
+            && s.groups >= EARLY_GROUPS
+            && (s.in_flight.is_empty() || s.groups >= BUSY_GROUPS || s.groups >= PROMPT_GROUPS_EACH * s.dispatches as u64);
+        let go = s.dispatches >= BATCH_DISPATCHES || early;
+        if go {
             self.submit(&mut s)?;
         }
         Ok(())
@@ -827,6 +878,7 @@ impl Gpu {
         unsafe {
             self.sh.dev.cmd_copy_buffer(cmd, src.0, dst.0, &[vk::BufferCopy { src_offset: src.1, dst_offset: dst.1, size: bytes }]);
         }
+        s.transfer_since_full = true;
         s.dispatches += 1;
         Ok(())
     }
@@ -838,6 +890,7 @@ impl Gpu {
         self.barrier(cmd);
         // SAFETY: the range is inside the chunk.
         unsafe { self.sh.dev.cmd_fill_buffer(cmd, b.chunk.buf, b.off, b.bytes, 0) };
+        s.transfer_since_full = true;
         s.dispatches += 1;
         Ok(())
     }
