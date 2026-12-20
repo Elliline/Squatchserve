@@ -115,8 +115,21 @@ impl Speed {
 /// server (a try, any request), for guessing DFlash2's speed from its
 /// silent drafts before it has run in a request. Starts at a rough guess.
 static STEP_RATIO: std::sync::Mutex<f64> = std::sync::Mutex::new(1.35);
-/// Silent DFlash2 drafts while MTP drafts: one every this many steps.
-const SHADOW_EVERY: usize = 2;
+/// Silent DFlash2 drafts while MTP drafts: one every this many steps
+/// (SQUATCHSERVE_PICK_SHADOW; default 0, off: on Halo a silent draft costs
+/// about 8 ms against an MTP step's 25, so it slowed chat by 15%).
+fn shadow_every() -> usize {
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("SQUATCHSERVE_PICK_SHADOW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+/// Without silent drafts: DFlash2 is tried only while MTP's recent steps
+/// give at least this many tokens each (its guesses landing well, text
+/// DFlash2's longer blocks could use), and MTP is tried only while
+/// DFlash2's give fewer than `DFL_GATE`. Halo, 2026-12-20, tokens a step:
+/// MTP 1.9-2.5 on chat and explanations, 3.4 writing code; DFlash2 1.7-2.4
+/// on chat, 4.6 writing code.
+const MTP_GATE: f64 = 3.0;
+const DFL_GATE: f64 = 3.5;
 /// Silent drafts resolved before they may call for a try.
 const SHADOW_MIN: f64 = 3.0;
 
@@ -323,7 +336,7 @@ impl<'a> PickDecoder<'a> {
         if !self.mtp_ready {
             self.mtp_take_over()?;
         }
-        if self.shadow.is_none() && self.steps % SHADOW_EVERY == 0 {
+        if shadow_every() > 0 && self.shadow.is_none() && self.steps % shadow_every() == 0 {
             // what DFlash2 would draft here (its context is up to date);
             // checked against the tokens as they come
             let t = Instant::now();
@@ -423,8 +436,12 @@ impl<'a> PickDecoder<'a> {
             return !self.dfl;
         }
         if self.until_try == 0 && !self.dfl && !self.dfl_promising() {
-            // DFlash2's silent drafts say it would be slower: no try yet
+            // DFlash2 would likely be slower: no try yet
             return false;
+        }
+        if self.until_try == 0 && self.dfl && self.speed[1].per_step().is_some_and(|(t, _)| t >= DFL_GATE) {
+            // DFlash2's blocks are landing well: no MTP try yet
+            return true;
         }
         if self.until_try == 0 {
             self.trying = if self.dfl { MTP_TRY_STEPS } else { TRY_STEPS };
@@ -440,6 +457,9 @@ impl<'a> PickDecoder<'a> {
     /// measured ratio to MTP's)?
     fn dfl_promising(&self) -> bool {
         let Some((m_tok, m_sec)) = self.speed[0].per_step() else { return true };
+        if shadow_every() == 0 {
+            return m_tok >= MTP_GATE;
+        }
         if self.dfl_guess.steps < SHADOW_MIN {
             return false;
         }
