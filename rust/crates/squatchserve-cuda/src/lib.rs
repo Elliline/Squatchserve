@@ -689,7 +689,7 @@ impl CudaBackend {
         let mut r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
         if r != CUDA_SUCCESS && self.pool.later.lock().is_ok_and(|l| l.as_ref().is_some_and(|v| !v.is_empty())) {
             // graphs on: frees waiting for the next wait may make room
-            self.sync_stream()?;
+            self.drain(false)?;
             r = unsafe { cuMemAlloc_v2(&mut ptr, bytes) };
         }
         if r != CUDA_SUCCESS {
@@ -752,6 +752,14 @@ impl CudaBackend {
     }
 
     fn sync_stream(&self) -> Result<()> {
+        self.drain(true)
+    }
+
+    /// Run what is recorded, wait for the stream, free what waited, start a
+    /// new segment; `report`: return lost work's error (a wait). Without it
+    /// (the out-of-memory retry in `alloc_raw`) the loss stays for the next
+    /// wait, the read-back of the step that it belongs to.
+    fn drain(&self, report: bool) -> Result<()> {
         let mut g = self.graph.lock().map_err(|_| Error::backend("CUDA graph lock poisoned"))?;
         if g.capturing {
             // the rest queued since the last cut runs now, as the segment's last
@@ -766,7 +774,7 @@ impl CudaBackend {
         g.paused = false;
         g.chunk = 0;
         g.in_chunk = 0;
-        if std::mem::take(&mut g.lost) {
+        if report && std::mem::take(&mut g.lost) {
             // the work of a broken recording never ran: this wait's caller must not read its results
             return Err(Error::backend("CUDA graph recording was lost (broken, or could not be built or run); work since the last wait did not run"));
         }
