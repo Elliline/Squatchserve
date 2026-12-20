@@ -497,6 +497,50 @@ impl<'a> Loader<'a> {
     }
 }
 
+/// SQUATCHSERVE_MTP_WEIGHTS=fp8: the MTP head's 16-bit matrices
+/// (its attention, shared expert, experts, hyper-connections and input
+/// projections) converted at load as `--weights` would convert them, without
+/// the weight cache; the head's router and the output layer are untouched.
+/// It only drafts, and every draft is checked by the main model, so the
+/// output is the same; drafts read about half the bytes. Unset (or bf16):
+/// as stored.
+fn mtp_weights_from_env() -> Option<WeightFormat> {
+    let v = std::env::var("SQUATCHSERVE_MTP_WEIGHTS").ok()?;
+    if v.trim().is_empty() {
+        return None;
+    }
+    match WeightFormat::parse(&v) {
+        // fp8 only: every backend that drafts reads FP8 blocks (not all read integer weights)
+        Some(WeightFormat::Fp8) => Some(WeightFormat::Fp8),
+        Some(WeightFormat::Bf16) => None,
+        _ => {
+            eprintln!("SQUATCHSERVE_MTP_WEIGHTS={v:?}: not fp8 or bf16; the MTP head stays as stored");
+            None
+        }
+    }
+}
+
+impl<'a> Loader<'a> {
+    /// This loader converting the checkpoint's bf16 matrices to `weights`
+    /// (as `--weights` does), with no weight cache: for the MTP head
+    /// (`mtp_weights_from_env`).
+    fn converting(&self, weights: WeightFormat) -> Loader<'a> {
+        Loader {
+            ck: self.ck,
+            be: self.be,
+            cfg: self.cfg,
+            weights,
+            cache: None,
+            missed: std::cell::Cell::new(0),
+            used: std::cell::RefCell::new(Vec::new()),
+            model_dir: self.model_dir,
+            writer: std::cell::RefCell::new(None),
+            writer_err: std::cell::RefCell::new(None),
+            mlx: self.mlx,
+        }
+    }
+}
+
 impl Loader<'_> {
     /// The checkpoint's name for a tensor (names are written in Qwen's layout).
     fn name(&self, n: &str) -> String {
@@ -1268,7 +1312,11 @@ impl Model {
         let mtp = if !opts.load_mtp {
             None
         } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
-            Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, draft_lm.as_ref(), cfg.vocab_size)?)?)
+            let head = draft_head(be, &lm_head, draft_lm.as_ref(), cfg.vocab_size)?;
+            Some(match mtp_weights_from_env() {
+                Some(w) => load_mtp(&l.converting(w), cfg.mtp_layers, head)?,
+                None => load_mtp(&l, cfg.mtp_layers, head)?,
+            })
         } else if let Some(mdir) = &opts.mtp_dir {
             // the head from another checkpoint of the same model (same
             // sizes). It is a speed-up only: if it doesn't fit this model,

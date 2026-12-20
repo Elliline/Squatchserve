@@ -2,6 +2,7 @@
 //! `steps` tokens inside a profiler capture range.
 //!   nsys profile --capture-range=cudaProfilerApi -o out \
 //!     target/release/examples/profile <model_dir> [steps] [prompt_tokens]
+//! VERIFY=n: instead, `steps` verifies of n rows as MTP's (each keeping one).
 
 use squatchserve_core::model::{LoadOptions, Model};
 use squatchserve_core::sampling::argmax;
@@ -44,6 +45,30 @@ fn main() {
         let (out, s) = squatchserve_core::spec::greedy_mtp(&model, &ids2, steps, k, &[]).unwrap();
         be.profiler(false).unwrap();
         println!("{} tokens in {:.1} ms, {:?}", out.len(), 1000.0 * t.elapsed().as_secs_f64(), s);
+        return;
+    }
+    if let Ok(n) = std::env::var("VERIFY") {
+        // the main model checking n rows (a token and n - 1 drafts) as MTP's verify does,
+        // keeping one row each step (rollback), so each step's work is one verify
+        let n: usize = n.parse().unwrap();
+        let mut ck = squatchserve_core::model::VerifyCkpt::default();
+        let mut x = argmax(&logits);
+        let step = |st: &mut squatchserve_core::model::SeqState, ck: &mut squatchserve_core::model::VerifyCkpt, x: u32| {
+            let batch: Vec<u32> = (0..n as u32).map(|j| if j == 0 { x } else { 1000 + (x + 37 * j) % 5000 }).collect();
+            let (g, _) = model.forward_verify(st, &batch, ck).unwrap();
+            model.rollback(st, ck, 1).unwrap();
+            g[0]
+        };
+        for _ in 0..4 {
+            x = step(&mut st, &mut ck, x);
+        }
+        be.profiler(true).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..steps {
+            x = step(&mut st, &mut ck, x);
+        }
+        be.profiler(false).unwrap();
+        println!("{steps} verifies of {n} rows: {:.2} ms each", 1000.0 * t.elapsed().as_secs_f64() / steps as f64);
         return;
     }
     be.profiler(true).unwrap();
