@@ -37,11 +37,16 @@ fn set_mode(engine: &mut Engine, mode: &str) {
     if mode == "plain" {
         engine.drafter = DrafterKind::Off;
     } else if let Some(n) = mode.strip_prefix("mtp") {
+        // mtpN: N drafts every step; mtpNa: adaptive, at most N
+        let (n, adaptive) = match n.strip_suffix('a') {
+            Some(n) => (n, true),
+            None => (n, false),
+        };
         engine.drafter = DrafterKind::Mtp;
-        engine.mtp_drafts = n.parse().expect("mtpN");
-        engine.mtp_adaptive = false;
+        engine.mtp_drafts = n.parse().expect("mtpN or mtpNa");
+        engine.mtp_adaptive = adaptive;
     } else {
-        panic!("mode {mode:?}: plain or mtpN");
+        panic!("mode {mode:?}: plain, mtpN or mtpNa");
     }
 }
 
@@ -137,7 +142,7 @@ fn main() {
                 }
                 t.draft_s += s.draft_s;
                 t.verify_s += s.verify_s;
-                let k: usize = mode.trim_start_matches("mtp").parse().unwrap_or(0);
+                let k: usize = mode.trim_start_matches("mtp").trim_end_matches('a').parse().unwrap_or(0);
                 kept_s = (0..k.min(3)).map(|j| format!("{}/{}", s.kept_at[j], s.checked_at[j])).collect::<Vec<_>>().join(" ");
                 dms = format!("{:.2}", 1e3 * s.draft_s / s.steps.max(1) as f64);
                 vms = format!("{:.2}", 1e3 * s.verify_s / s.steps.max(1) as f64);
