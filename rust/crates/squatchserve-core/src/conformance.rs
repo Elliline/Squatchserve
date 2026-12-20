@@ -574,6 +574,14 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
         // then NVIDIA's split (SAIT's nvfp4-mixed): FP8 attention, DeltaNet and
         // hyper-connections next to NVFP4 experts
         nvfp4_dense(&mut c, candidate.as_ref(), Dense::Mixed)?;
+        // NVFP4 gate/up with FP8 down projections in one layer (1 and 3
+        // rows: the decode kernels, 12: the grouped ones on CUDA); added
+        // last, so every case above keeps its inputs
+        let m48 = nvfp4_moe_with(&mut c, true)?;
+        for rows in [1usize, 3, 12] {
+            let (xa, xb) = c.bf(&[rows, FD_D], 1.0)?;
+            c.compare(&format!("moe nvfp4 + fp8 down {rows} rows vs ref"), c.a.moe(&xa, &m48[0].params()), c.b.moe(&xb, &m48[1].params()), true);
+        }
     }
 
     Ok(c.out)
@@ -727,6 +735,13 @@ fn indexed_large(c: &mut Ctx, sfx: &str) -> Result<()> {
 /// An MoE block with 8 NVFP4 experts (inter 512, top 3) for both backends
 /// (both must support NVFP4 experts).
 fn nvfp4_moe(c: &mut Ctx) -> Result<[MoeW; 2]> {
+    nvfp4_moe_with(c, false)
+}
+
+/// `nvfp4_moe`; with `fp8_down` the experts' down projections are FP8
+/// (128 x 128 blocks) next to NVFP4 gate and up (Halo's recipe: the down
+/// projections at more bits).
+fn nvfp4_moe_with(c: &mut Ctx, fp8_down: bool) -> Result<[MoeW; 2]> {
     let (d, inter) = (FD_D, 512usize);
     let lin = |c: &mut Ctx, m: usize, k: usize| -> Result<(LinearWeight, LinearWeight)> {
         let (a, b) = c.bf(&[m, k], 0.05)?;
@@ -738,7 +753,7 @@ fn nvfp4_moe(c: &mut Ctx) -> Result<[MoeW; 2]> {
     for _ in 0..8 {
         let (g1, g2) = c.fp4(inter, d)?;
         let (u1, u2) = c.fp4(inter, d)?;
-        let (d1, d2) = c.fp4(d, inter)?;
+        let (d1, d2) = if fp8_down { c.fp8(d, inter, [128, 128])? } else { c.fp4(d, inter)? };
         ea.push(Expert { gate: g1, up: u1, down: d1 });
         eb.push(Expert { gate: g2, up: u2, down: d2 });
     }
@@ -1360,6 +1375,13 @@ pub fn batch_invariance(be: Arc<dyn Backend>, rows: usize) -> Result<Vec<OpResul
                 }
             }
         }
+    }
+    // NVFP4 gate/up with FP8 down projections (last: every case above keeps its inputs)
+    if b.supports_nvfp4_experts() {
+        let m48 = nvfp4_moe_with(&mut c, true)?;
+        let (x, _) = c.bf(&[rows, d], 1.0)?;
+        let p48 = m48[0].params();
+        exact("moe nvfp4 + fp8 down".into(), b.moe(&x, &p48), one_by_one(&x, &mut |r| b.moe(r, &p48)), &mut out);
     }
     Ok(out)
 }

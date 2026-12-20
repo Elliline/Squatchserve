@@ -182,6 +182,13 @@ struct PackedExperts {
 
 /// NVFP4 experts: pointer tables like PackedExperts (scales are E4M3
 /// bytes, one per 16 columns) plus each matrix's global scale.
+///
+/// With `down8` set, the down projections are FP8 instead (one block size
+/// for the layer, as in PackedExperts): `down_w` / `down_s` then point at
+/// FP8 weights and their float32 block scales, and `down_g` is empty. The
+/// gate/up and down kernels pass the same bf16 activations, so the FP4
+/// gate/up kernel pairs with the FP8 down kernel unchanged (Halo's recipe
+/// keeps the down projections at more bits than gate and up).
 struct PackedFp4 {
     gate_w: CudaBuf,
     gate_s: CudaBuf,
@@ -194,6 +201,7 @@ struct PackedFp4 {
     down_g: CudaBuf,
     inter: usize,
     hidden: usize,
+    down8: Option<[usize; 2]>,
 }
 
 /// Packed experts in either format.
@@ -227,7 +235,7 @@ impl<'a> Packed<'a> {
     fn small_ok(&self) -> bool {
         match self {
             Packed::Fp8(q) => q.inter % 512 == 0 && q.block[1] % 16 == 0,
-            Packed::Fp4(q) => q.inter % 16 == 0 && q.hidden % 32 == 0,
+            Packed::Fp4(q) => q.inter % 16 == 0 && q.hidden % 32 == 0 && q.down8.map_or(true, |b| q.inter % 512 == 0 && b[1] % 16 == 0),
         }
     }
     /// The grouped kernels' shape needs.
@@ -235,7 +243,7 @@ impl<'a> Packed<'a> {
         let base = self.inter() % 64 == 0 && self.hidden() % 64 == 0;
         match self {
             Packed::Fp8(q) => base && q.block[1] % 16 == 0,
-            Packed::Fp4(_) => base,
+            Packed::Fp4(q) => base && q.down8.map_or(true, |b| b[1] % 16 == 0),
         }
     }
 }
@@ -395,6 +403,24 @@ fn f8_scales_fit(s: &Tensor, f8: i32, rows: usize, cols: usize) -> bool {
     let grid = |sh: i32, len: usize| if sh >= 24 { 1 } else { len.div_ceil(1 << sh) };
     let (s0, s1) = ((f8 >> 8) & 0xFF, (f8 >> 16) & 0xFF);
     f8 & 1 == 1 && s.dtype == DType::F32 && s.shape == [grid(s0, rows), grid(s1, cols)]
+}
+
+/// The FP8 block if every expert's gate and up are NVFP4 and every down
+/// projection is FP8 with that one block and scales that fit it.
+fn fp4_with_fp8_down(experts: &[Expert]) -> Option<[usize; 2]> {
+    let mut block = None;
+    for e in experts {
+        if !matches!(e.gate, LinearWeight::Nvfp4 { .. }) || !matches!(e.up, LinearWeight::Nvfp4 { .. }) {
+            return None;
+        }
+        let LinearWeight::Fp8Block { w, scale, block: b } = &e.down else { return None };
+        let (m, k) = (w.shape[0], w.shape[1]);
+        if b[0] == 0 || b[1] == 0 || scale.numel() < m.div_ceil(b[0]) * k.div_ceil(b[1]) || block.is_some_and(|x| x != *b) {
+            return None;
+        }
+        block = Some(*b);
+    }
+    block
 }
 
 fn bf16_ptr(w: &LinearWeight) -> Option<&Tensor> {
@@ -988,6 +1014,10 @@ impl CudaBackend {
         let dhead = [Arg::P(y.ptr), Arg::P(a.ptr), Arg::P(sorted.ptr), Arg::P(te.ptr), Arg::P(t0.ptr), Arg::P(tr.ptr), Arg::P(nt.ptr)];
         let (dname, dtail): (&'static str, Vec<Arg>) = match pe {
             Packed::Fp8(q) => ("moe_gg_down", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)]),
+            Packed::Fp4(q) if q.down8.is_some() => {
+                let b = q.down8.unwrap();
+                ("moe_gg_down", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(b[0] as i32), Arg::I(b[1] as i32)])
+            }
             Packed::Fp4(q) => ("moe_gg_down_fp4", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::P(q.down_g.ptr), Arg::I(d as i32), Arg::I(inter as i32)]),
         };
         let dargs: Vec<Arg> = dhead.into_iter().chain(dtail).collect();
@@ -1075,8 +1105,9 @@ impl CudaBackend {
         Ok(out)
     }
 
-    /// Pointer tables for NVFP4 experts (see PackedFp4).
-    fn prepare_fp4(&self, experts: Vec<Expert>) -> Result<ExpertSet> {
+    /// Pointer tables for NVFP4 experts (see PackedFp4). `down8`: the down
+    /// projections are FP8 with this block (checked by the caller).
+    fn prepare_fp4(&self, experts: Vec<Expert>, down8: Option<[usize; 2]>) -> Result<ExpertSet> {
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut glob: [Vec<f32>; 3] = Default::default();
         let (inter, hidden) = (experts[0].gate.out_features(), experts[0].gate.in_features());
@@ -1085,10 +1116,17 @@ impl CudaBackend {
                 return Err(Error::backend("NVFP4 experts of different shapes"));
             }
             for (i, lw) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
-                if let LinearWeight::Nvfp4 { w, scale, global } = lw {
-                    cols[2 * i].push(self.ptr(w)?);
-                    cols[2 * i + 1].push(self.ptr(scale)?);
-                    glob[i].push(*global);
+                match lw {
+                    LinearWeight::Nvfp4 { w, scale, global } if i < 2 || down8.is_none() => {
+                        cols[2 * i].push(self.ptr(w)?);
+                        cols[2 * i + 1].push(self.ptr(scale)?);
+                        glob[i].push(*global);
+                    }
+                    LinearWeight::Fp8Block { w, scale, block } if i == 2 && down8 == Some(*block) => {
+                        cols[4].push(self.ptr(w)?);
+                        cols[5].push(self.ptr(scale)?);
+                    }
+                    _ => return Err(Error::backend("NVFP4 experts: a projection in an unexpected format")),
                 }
             }
         }
@@ -1106,6 +1144,7 @@ impl CudaBackend {
             down_g: upf(&glob[2])?,
             inter,
             hidden,
+            down8,
         };
         Ok(ExpertSet { experts: Arc::new(experts), packed: Some(Arc::new(packed) as Arc<dyn std::any::Any + Send + Sync>) })
     }
@@ -1248,7 +1287,12 @@ impl Backend for CudaBackend {
         refuse_unsupported_nvfp4(self, &experts)?;
         let _g = self.enter()?;
         if !experts.is_empty() && experts.iter().all(|e| [&e.gate, &e.up, &e.down].iter().all(|w| matches!(w, LinearWeight::Nvfp4 { .. }))) {
-            return self.prepare_fp4(experts);
+            return self.prepare_fp4(experts, None);
+        }
+        // NVFP4 gate/up with FP8 down projections: one block for every down
+        // projection, its scales the size that block needs
+        if let Some(b) = fp4_with_fp8_down(&experts) {
+            return self.prepare_fp4(experts, Some(b));
         }
         let mut cols: [Vec<u64>; 6] = Default::default();
         let mut meta: Option<(usize, usize, [usize; 2])> = None;
@@ -1890,7 +1934,7 @@ impl Backend for CudaBackend {
         // NVFP4 only by moe_down_fp4
         let sh_down_ok = match shared[4] {
             Some(GvW::Bf16(_)) => true,
-            Some(GvW::Fp4 { .. }) => matches!(pe, Some(Packed::Fp4(_))) && p.sh_down.in_features() % 256 == 0,
+            Some(GvW::Fp4 { .. }) => matches!(pe, Some(Packed::Fp4(q)) if q.down8.is_none()) && p.sh_down.in_features() % 256 == 0,
             // the routed down kernels have no FP8 shared-expert read
             Some(GvW::Fp8 { .. }) | None => false,
         };
@@ -1960,6 +2004,10 @@ impl Backend for CudaBackend {
         let y = self.act(&[n, d])?;
         let (dn_name, dn_w): (&'static str, Vec<Arg>) = match pe {
             Packed::Fp8(q) => ("moe_down_fp8", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(q.block[0] as i32), Arg::I(q.block[1] as i32)]),
+            Packed::Fp4(q) if q.down8.is_some() => {
+                let b = q.down8.unwrap();
+                ("moe_down_fp8", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::I(d as i32), Arg::I(inter as i32), Arg::I(b[0] as i32), Arg::I(b[1] as i32)])
+            }
             Packed::Fp4(q) => ("moe_down_fp4", vec![Arg::P(q.down_w.ptr), Arg::P(q.down_s.ptr), Arg::P(q.down_g.ptr), Arg::I(d as i32), Arg::I(inter as i32)]),
         };
         let (sh_w, sh_tail) = match shared[4].unwrap() {
@@ -1968,7 +2016,7 @@ impl Backend for CudaBackend {
             GvW::Fp8 { .. } => return Err(Error::backend("moe: an FP8 shared-expert down projection is not read by the fused MoE op")),
         };
         // moe_down_fp4 always takes the two NVFP4 shared-expert arguments (null: bf16)
-        let sh_tail = if matches!(pe, Packed::Fp4(_)) && sh_tail.is_empty() { vec![Arg::P(0), Arg::F(0.0)] } else { sh_tail };
+        let sh_tail = if dn_name == "moe_down_fp4" && sh_tail.is_empty() { vec![Arg::P(0), Arg::F(0.0)] } else { sh_tail };
         let dn_args: Vec<Arg> = [Arg::P(self.ptr(&y)?), Arg::P(a.ptr), Arg::P(eb.ptr), Arg::P(wb.ptr), Arg::I(k as i32)]
             .into_iter()
             .chain(dn_w)
