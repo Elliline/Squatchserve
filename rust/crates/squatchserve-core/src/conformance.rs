@@ -612,6 +612,16 @@ pub fn run(candidate: Arc<dyn Backend>, reference: Arc<dyn Backend>) -> Result<V
     Ok(c.out)
 }
 
+/// The int8 group of `nvfp4_dense`'s linear case `i` (rows `rows`): 32, but
+/// 64 for the 3-row case and the last one, 128 for the first extra case.
+fn int8_group(i: usize, rows: usize) -> usize {
+    match (i, rows) {
+        (5, _) => 128,
+        (6, _) | (_, 3) => 64,
+        _ => 32,
+    }
+}
+
 /// Is this a backend's refusal of dense NVFP4 weights (not a wrong result)?
 fn dense_fp4_refused(e: &crate::error::Error) -> bool {
     e.message.contains("NVFP4") && (e.message.contains("not supported") || e.message.contains("only for MoE experts"))
@@ -629,25 +639,31 @@ fn nvfp4_dense(c: &mut Ctx, candidate: &dyn Backend, mode: Dense) -> Result<()> 
     let int8 = mode == Dense::Int8;
     let tag = if int8 { "int8 dense" } else if mixed { "fp8 mixed dense" } else { "nvfp4 dense" };
     let mut refused = None;
-    for (rows, k, m) in [(1usize, 512usize, 384usize), (3, 1024, 200), (8, 256, 256), (40, 512, 200), (130, 256, 96)] {
+    // (int8 also: 40 rows at group 128 and 20 rows at group 64, so the prompt kernel meets a
+    // scale shared by several of its 32-column steps, with outputs not a multiple of 64)
+    let extra: &[(usize, usize, usize)] = if int8 { &[(40, 512, 200), (20, 1024, 72)] } else { &[] };
+    let base = [(1usize, 512usize, 384usize), (3, 1024, 200), (8, 256, 256), (40, 512, 200), (130, 256, 96)];
+    for (i, &(rows, k, m)) in base.iter().chain(extra).enumerate() {
+        // the extra cases draw from a stream of their own, so every case after them keeps
+        // the inputs it had before they were added
+        let saved = (i >= base.len()).then(|| std::mem::replace(&mut c.rng, Rng::new(0x4938_5854 ^ ((i as u64) << 32))));
         let (xa, xb) = c.bf(&[rows, k], 1.0)?;
         let whole = mixed && rows == 3;
         let (fa, fb) = match (mixed, whole) {
-            _ if int8 => c.int8_std(m, k, 0.05, if rows == 3 { 64 } else { 32 })?,
+            _ if int8 => c.int8_std(m, k, 0.05, int8_group(i, rows))?,
             (false, _) => c.fp4(m, k)?,
             (true, false) => c.fp8_std(m, k, 0.05, [128, 128])?,
             (true, true) => c.fp8_std(m, k, 0.05, [m, k])?,
         };
         let kind = match (mixed, whole) {
-            _ if int8 && rows == 3 => "int8 g64",
-            _ if int8 => "int8 g32",
+            _ if int8 => ["int8 g32", "int8 g64", "int8 g128"][int8_group(i, rows).trailing_zeros() as usize - 5],
             (false, _) => "nvfp4",
             (true, false) => "fp8 128x128",
             (true, true) => "fp8 one scale",
         };
         let name = format!("linear {kind} {rows}x{k}->{m}");
         match c.a.linear(&xa, &fa) {
-            Err(e) if dense_fp4_refused(&e) || (int8 && e.message.contains("not supported")) => {
+            Err(e) if dense_fp4_refused(&e) || (int8 && e.message.contains("integer weights") && e.message.contains("not supported")) => {
                 refused = Some(e.message.clone());
                 c.out.push(OpResult { op: name, elements: 0, off: 0, max_rel: 0.0, ok: true, error: Some(e.message) })
             }
@@ -656,6 +672,9 @@ fn nvfp4_dense(c: &mut Ctx, candidate: &dyn Backend, mode: Dense) -> Result<()> 
         let ops = [Unary::Scale(0.25), Unary::Silu];
         if refused.is_none() {
             c.compare(&format!("linear_unary {kind} silu {rows}x{k}->{m}"), c.a.linear_unary(&xa, &fa, &ops), c.b.linear_unary(&xb, &fb, &ops), true);
+        }
+        if let Some(r) = saved {
+            c.rng = r;
         }
     }
     if let Some(msg) = refused {

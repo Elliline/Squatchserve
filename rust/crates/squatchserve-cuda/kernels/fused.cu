@@ -1393,9 +1393,10 @@ __global__ void __launch_bounds__(128) gemm_fp4(bf16* y, const bf16* x, const ui
 
 // y[n, M] = x[n, K] W^T for int8 W [M, K] (two's complement) with one float32 scale per g columns
 // of a row (g a multiple of GG_BK = 32, K a multiple of g): LinearWeight::Quant's sums, the
-// prompt-sized form of the gemv's. The bytes are exact in bf16, so the tensor cores sum
-// x * q exactly in float32 over each 32 columns; that partial sum times its scale is added in
-// float32 (the scale applied once per group's partial sum; never a bf16-rounded weight).
+// prompt-sized form of the gemv's. The bytes are exact in bf16 and each product x * q is exact,
+// so the tensor cores sum those products (in float32, their own order and rounding) over each
+// 32 columns; that partial sum times its scale is added in float32 (the scale applied once per
+// partial sum; never a bf16-rounded weight).
 __global__ void __launch_bounds__(128) gemm_i8(bf16* y, const bf16* x, const int8_t* W, const float* WS, int n, int M, int K, int g) {
     using namespace nvcuda;
     int m0 = blockIdx.y * GG_BM, n0 = blockIdx.x * GG_BN;
@@ -1440,13 +1441,12 @@ __global__ void __launch_bounds__(128) gemm_i8(bf16* y, const bf16* x, const int
         }
         for (int j = 0; j < 2; j++) wmma::store_matrix_sync(Cs + wr * GG_BN + wc + 16 * j, part[j], GG_BN, wmma::mem_row_major);
         __syncthreads();
-        int grp = k0 / g;
+        // every element this thread owns is in column tid % GG_BN (128 is a multiple of GG_BN),
+        // so one scale serves them all; the next k0 step writes Cs only after its first barrier
+        int c = tid % GG_BN;
+        float sc = n0 + c < M ? WS[(size_t)(n0 + c) * ng + k0 / g] : 0.0f;
 #pragma unroll
-        for (int e = 0; e < OWN; e++) {
-            int i = tid + e * 128, c = i % GG_BN;
-            if (n0 + c < M) acc[e] = fmaf(Cs[i], WS[(size_t)(n0 + c) * ng + grp], acc[e]);
-        }
-        __syncthreads();
+        for (int e = 0; e < OWN; e++) acc[e] = fmaf(Cs[tid + e * 128], sc, acc[e]);
     }
 #pragma unroll
     for (int e = 0; e < OWN; e++) {

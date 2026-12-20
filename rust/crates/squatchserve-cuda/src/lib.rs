@@ -415,7 +415,7 @@ struct Seg {
 /// its 8-bit data (`LinearWeight::Fp8Block` whose block is a power of two at
 /// least 8 columns wide, or covers the whole matrix; `f8` as `GvSeg::f8`).
 /// `Fp8` with `F8_INT8` in `f8` is an int8 `LinearWeight::Quant` (bits 8,
-/// a power-of-two group of at least 8): the same byte layout and scale grid
+/// a power-of-two group, a multiple of 32): the same byte layout and scale grid
 /// (blocks of 1 row x `group` columns), each weight `q * scale` in float32.
 #[derive(Clone, Copy)]
 enum GvW<'a> {
@@ -478,7 +478,7 @@ fn gv_weight(w: &LinearWeight) -> Option<GvW<'_>> {
             let m = w.shape[0];
             let ok = w.dtype == DType::U8
                 && w.shape == [m, *cols]
-                && *group >= 8
+                && *group >= 32
                 && group.is_power_of_two()
                 && *group < (1 << 24)
                 && cols % group == 0

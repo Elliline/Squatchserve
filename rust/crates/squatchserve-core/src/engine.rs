@@ -259,6 +259,10 @@ pub struct GenResult {
     pub accepted: usize,
     /// Drafting steps run (0 without drafting).
     pub draft_steps: usize,
+    /// MTP while the request ran alone: the decoder's own counts (each draft
+    /// position checked and kept, seconds drafting and verifying); None
+    /// otherwise.
+    pub spec: Option<crate::spec::SpecStats>,
 }
 
 impl Engine {
@@ -528,6 +532,7 @@ impl Engine {
             drafted: 0,
             accepted: 0,
             draft_steps: 0,
+            spec: None,
             sampler: Sampler::new(params),
             reasoning: effort.thinking(),
             ids,
@@ -599,6 +604,7 @@ impl Engine {
                 Run::Mtp(d) => {
                     a.queue.extend(if d.sampled() { d.step_sampled(&mut a.s.sampler)? } else { d.step()? });
                     (a.s.drafted, a.s.accepted, a.s.draft_steps) = (d.stats().drafted, d.stats().accepted, d.stats().steps);
+                    a.s.spec = Some(d.stats().clone());
                 }
                 Run::Plain(_) => return Err(Error::backend("a request has no logits to sample")),
                 Run::Switching => return Err(Error::backend("internal: a request's state was being switched")),
@@ -702,6 +708,7 @@ impl Engine {
             drafted: s.drafted,
             accepted: s.accepted,
             draft_steps: s.draft_steps,
+            spec: s.spec,
         }
     }
 }
@@ -719,6 +726,8 @@ struct Session {
     drafted: usize,
     accepted: usize,
     draft_steps: usize,
+    /// MTP: the decoder's stats after its last step
+    spec: Option<crate::spec::SpecStats>,
     sampler: Sampler,
     reasoning: bool,
     in_tools: bool,
