@@ -94,6 +94,11 @@ struct Pool {
     free: Mutex<HashMap<usize, Vec<CUdeviceptr>>>,
     cached: Mutex<usize>,
     ctx: usize,
+    /// With CUDA graphs on (see `GraphState`): frees of this backend's
+    /// buffers wait here for its next stream wait (a free can't wait for the
+    /// GPU while a graph is recorded, nor while recorded work hasn't run).
+    /// None: graphs off, frees wait for the GPU and happen at once.
+    later: Mutex<Option<Vec<CUdeviceptr>>>,
 }
 
 const POOL_LIMIT: usize = 8 << 30;
@@ -114,9 +119,7 @@ impl Pool {
         };
         if *c + bytes > POOL_LIMIT {
             drop(c);
-            // SAFETY: ptr came from cuMemAlloc in this context; make it current
-            // first, and let queued work that may still use it finish.
-            free_later_or_now(self.ctx, ptr);
+            self.free_device(ptr);
             return;
         }
         *c += bytes;
@@ -126,8 +129,50 @@ impl Pool {
     }
 }
 
+impl Pool {
+    /// Free one of this backend's allocations once queued work that may read
+    /// it is done: at the backend's next stream wait (graphs on), or now,
+    /// waiting for the GPU first (graphs off).
+    fn free_device(&self, ptr: CUdeviceptr) {
+        let mut later = match self.later.lock() {
+            Ok(l) => l,
+            Err(_) => return, // poisoned: leak rather than free in use
+        };
+        if let Some(v) = later.as_mut() {
+            v.push(ptr);
+            return;
+        }
+        // SAFETY: ptr came from cuMemAlloc in this context; make it current first,
+        // and let queued work that may still use it finish.
+        unsafe {
+            cuCtxSetCurrent(self.ctx as CUcontext);
+            cuCtxSynchronize();
+            cuMemFree_v2(ptr);
+        }
+    }
+
+    /// The frees kept for the next wait: call after this backend's stream is
+    /// drained (nothing recorded or queued still reads them).
+    fn free_kept(&self) {
+        let kept = match self.later.lock() {
+            Ok(mut l) => l.as_mut().map(std::mem::take).unwrap_or_default(),
+            Err(_) => return,
+        };
+        if kept.is_empty() {
+            return;
+        }
+        // SAFETY: allocations of this context; the work that read them has finished.
+        unsafe { cuCtxSetCurrent(self.ctx as CUcontext) };
+        for ptr in kept {
+            unsafe { cuMemFree_v2(ptr) };
+        }
+    }
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
+        // the backend drained its stream before it went (CudaBackend::drop)
+        self.free_kept();
         if let Ok(f) = self.free.lock() {
             // SAFETY: all pointers came from cuMemAlloc in this context.
             unsafe { cuCtxSetCurrent(self.ctx as CUcontext) };
@@ -140,54 +185,21 @@ impl Drop for Pool {
     }
 }
 
-/// While a CUDA graph is being recorded (see `GraphState`), a free can't wait
-/// for the GPU: frees are kept here and done at the next wait instead.
-static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static FREE_LATER: Mutex<Vec<(usize, CUdeviceptr)>> = Mutex::new(Vec::new());
-
-/// Free a device allocation once queued work that may read it is done: now
-/// (waiting for the GPU), or at the next wait if a graph is being recorded.
-fn free_later_or_now(ctx: usize, ptr: CUdeviceptr) {
-    if RECORDING.load(std::sync::atomic::Ordering::Acquire) {
-        if let Ok(mut v) = FREE_LATER.lock() {
-            v.push((ctx, ptr));
-            return;
-        }
-    }
-    // SAFETY: owned allocation from this context; queued work that may still read it
-    // finishes first.
-    unsafe {
-        cuCtxSetCurrent(ctx as CUcontext);
-        cuCtxSynchronize();
-        cuMemFree_v2(ptr);
-    }
-}
-
-/// The frees kept while recording; call after the stream is drained and recording stopped.
-fn free_kept() {
-    let kept = FREE_LATER.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
-    for (ctx, ptr) in kept {
-        // SAFETY: as free_later_or_now; the work that read them has finished.
-        unsafe {
-            cuCtxSetCurrent(ctx as CUcontext);
-            cuMemFree_v2(ptr);
-        }
-    }
-}
-
 /// A device buffer. Pooled buffers go back to the pool when dropped.
 pub struct CudaBuf {
     pub ptr: CUdeviceptr,
     pub bytes: usize,
-    pool: Option<Arc<Pool>>,
-    ctx: usize,
+    /// the owning backend's pool (also for unpooled buffers: their frees go through it)
+    pool: Arc<Pool>,
+    pooled: bool,
 }
 
 impl Drop for CudaBuf {
     fn drop(&mut self) {
-        match &self.pool {
-            Some(p) => p.give(self.ptr, self.bytes),
-            None => free_later_or_now(self.ctx, self.ptr),
+        if self.pooled {
+            self.pool.give(self.ptr, self.bytes)
+        } else {
+            self.pool.free_device(self.ptr)
         }
     }
 }
@@ -285,6 +297,8 @@ impl<'a> Packed<'a> {
 /// cut or wait reports an error rather than lose work silently.
 struct GraphState {
     max: usize,
+    /// a recording was lost: every call fails until the next wait reports it
+    broken: bool,
     armed: bool,
     /// a cuBLAS call since the last wait: nothing more is recorded until the next one
     paused: bool,
@@ -607,14 +621,21 @@ impl CudaBackend {
             check_blas(cublasSetStream_v2(blas, stream), "set stream")?;
             let mut host = std::ptr::null_mut();
             check(cuMemHostAlloc(&mut host, RING_BYTES, 0), "pinned upload buffer")?;
-            let pool = Arc::new(Pool { free: Mutex::new(HashMap::new()), cached: Mutex::new(0), ctx: ctx as usize });
+            let graphs_max: usize = std::env::var("SQUATCHSERVE_CUDA_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            let pool = Arc::new(Pool {
+                free: Mutex::new(HashMap::new()),
+                cached: Mutex::new(0),
+                ctx: ctx as usize,
+                later: Mutex::new((graphs_max > 0).then(Vec::new)),
+            });
             Ok(CudaBackend {
                 h: Handles { ctx, dev, module, blas, stream, funcs },
                 pool,
                 lock: Mutex::new(()),
                 ring: Mutex::new(Ring { host: host as *mut u8, size: RING_BYTES, pos: 0 }),
                 graph: Mutex::new(GraphState {
-                    max: std::env::var("SQUATCHSERVE_CUDA_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+                    max: graphs_max,
+                    broken: false,
                     armed: false,
                     paused: false,
                     capturing: false,
@@ -656,7 +677,7 @@ impl CudaBackend {
         let bytes = bytes.max(1).next_multiple_of(256);
         if pooled {
             if let Some(ptr) = self.pool.take(bytes) {
-                return Ok(CudaBuf { ptr, bytes, pool: Some(self.pool.clone()), ctx: self.h.ctx as usize });
+                return Ok(CudaBuf { ptr, bytes, pool: self.pool.clone(), pooled: true });
             }
         }
         let mut ptr = 0;
@@ -668,7 +689,7 @@ impl CudaBackend {
                 bytes as f64 / 1e6
             )));
         }
-        Ok(CudaBuf { ptr, bytes, pool: if pooled { Some(self.pool.clone()) } else { None }, ctx: self.h.ctx as usize })
+        Ok(CudaBuf { ptr, bytes, pool: self.pool.clone(), pooled })
     }
 
     fn new_tensor(&self, dtype: DType, shape: &[usize], pooled: bool) -> Result<Tensor> {
@@ -729,11 +750,16 @@ impl CudaBackend {
         }
         // SAFETY: the stream lives as long as the backend.
         check(unsafe { cuStreamSynchronize(self.h.stream) }, "synchronize")?;
-        free_kept();
+        self.pool.free_kept();
+        if std::mem::take(&mut g.broken) {
+            // the work of a broken recording never ran: this wait's caller must not read its results
+            return Err(Error::backend("CUDA graph recording was broken by a call that can't be recorded; that work did not run"));
+        }
         // the next queued work starts a new segment (not the caller's own copy back)
         g.armed = g.max > 0;
         g.paused = false;
         g.chunk = 0;
+        g.in_chunk = 0;
         Ok(())
     }
 
@@ -753,12 +779,16 @@ impl CudaBackend {
     /// graph from the last segment when it has the same shape), stop recording.
     fn graph_cut(&self, g: &mut GraphState) -> Result<()> {
         g.capturing = false;
-        RECORDING.store(false, std::sync::atomic::Ordering::Release);
         let mut graph: CUgraph = std::ptr::null_mut();
         // SAFETY: the stream is recording (graph_arm); the graph is ours to destroy; an
         // exec is replaced only after the last wait, so none of them is running.
         unsafe {
-            check(cuStreamEndCapture(self.h.stream, &mut graph), "graph capture (a call broke it: the recorded work is lost)")?;
+            let r = cuStreamEndCapture(self.h.stream, &mut graph);
+            if r != CUDA_SUCCESS {
+                // sticky until the next wait reports it
+                g.broken = true;
+                return check(r, "graph capture (a call broke it: the recorded work is lost)");
+            }
             if g.execs.len() <= g.chunk {
                 g.execs.push(std::ptr::null_mut());
             }
@@ -797,6 +827,9 @@ impl CudaBackend {
         if g.max == 0 {
             return Ok(());
         }
+        if g.broken {
+            return Err(Error::backend("CUDA graph recording was broken; the next wait reports it"));
+        }
         if g.capturing && g.in_chunk >= (8usize << g.chunk.min(20)).min(g.max) {
             self.graph_cut(&mut g)?;
             g.armed = !g.paused;
@@ -806,10 +839,11 @@ impl CudaBackend {
             // graph) stays ahead of what is recorded; relaxed mode lets the pool allocate.
             check(unsafe { cuStreamBeginCapture_v2(self.h.stream, CU_STREAM_CAPTURE_MODE_RELAXED) }, "graph capture start")?;
             g.capturing = true;
-            RECORDING.store(true, std::sync::atomic::Ordering::Release);
         }
         g.armed = false;
-        g.in_chunk += 1;
+        if g.capturing {
+            g.in_chunk += 1;
+        }
         Ok(())
     }
 
@@ -1356,6 +1390,28 @@ impl CudaBackend {
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
+        // graphs: run or drop what is recorded, drain the stream, then free
+        // what waited for it and the cached graphs
+        if let Ok(mut g) = self.graph.lock() {
+            // SAFETY: handles created in `new`; nothing else uses this backend now.
+            unsafe {
+                cuCtxSetCurrent(self.h.ctx);
+                if g.capturing {
+                    let mut graph: CUgraph = std::ptr::null_mut();
+                    if cuStreamEndCapture(self.h.stream, &mut graph) == CUDA_SUCCESS && !graph.is_null() {
+                        cuGraphDestroy(graph);
+                    }
+                    g.capturing = false;
+                }
+                cuStreamSynchronize(self.h.stream);
+                for e in g.execs.drain(..) {
+                    if !e.is_null() {
+                        cuGraphExecDestroy(e);
+                    }
+                }
+            }
+        }
+        self.pool.free_kept();
         // SAFETY: handles created in `new`.
         unsafe {
             cuCtxSetCurrent(self.h.ctx);
