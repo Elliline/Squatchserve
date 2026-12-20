@@ -515,3 +515,112 @@ fn gpu_group_choice_matches_the_host() {
     let st = gpu.upload(HostData::F32(&vec![1.0f32; 17 * ncols]), &[17, ncols]).unwrap();
     assert!(gpu.attention_topk(&qt, &kt, &vt, &p17, &st, budget, h, hkv, hd, gs, 0.0625).unwrap().is_none());
 }
+
+/// Q8_0 products for prompts (`ggq80_p8`: two output rows a thread) give
+/// every row bit for bit what the row alone gives (the one-row kernel), so
+/// a prompt pass gives the same numbers as with the 8-row kernel. Row
+/// lengths 512 and 1,024 (butterfly sums), 2,048, 4,096 and 8,192 (shared
+/// memory), output counts that leave a workgroup's second rows partly or
+/// wholly past the end, batch sizes with 8-row chunks and tails, with and
+/// without an elementwise epilogue (silu), and a full 2,048-row chunk.
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn q8_0_prompt_batches_match_rows_alone() {
+    use squatchserve_core::backend::*;
+    use squatchserve_core::gguf::GgmlType;
+    let gpu = squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU");
+    let rows = |n: usize, k: usize, seed: u64| -> Vec<u16> {
+        let mut s = seed;
+        (0..n * k)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                squatchserve_core::numerics::f32_to_bf16_bits(((s >> 33) % 2001) as f32 / 1000.0 - 1.0)
+            })
+            .collect()
+    };
+    for (m, k) in [(1000usize, 512usize), (300, 1024), (777, 2048), (4096, 2048), (513, 4096), (200, 8192), (7, 2048)] {
+        let b = squatchserve_core::gguf_check::weight_bytes(GgmlType::Q8_0, m, k, (m * 31 + k) as u64);
+        let w = LinearWeight::Gguf { w: gpu.upload(HostData::U8(&b), &[m, b.len() / m]).unwrap(), ty: GgmlType::Q8_0, out: m, inp: k };
+        for &n in &[9usize, 17, 33, 64, 65, 100, 127, 2048] {
+            if n == 2048 && m != 4096 {
+                continue;
+            }
+            let xs = rows(n, k, n as u64 * 7 + k as u64);
+            let x = gpu.upload(HostData::Bf16(&xs), &[n, k]).unwrap();
+            for epi in [&[][..], &[Unary::Silu][..]] {
+                let all = gpu.to_host_f32(&gpu.linear_unary(&x, &w, epi).unwrap()).unwrap();
+                let mut differ = 0usize;
+                for r in 0..n {
+                    let xr = gpu.upload(HostData::Bf16(&xs[r * k..(r + 1) * k]), &[1, k]).unwrap();
+                    let one = gpu.to_host_f32(&gpu.linear_unary(&xr, &w, epi).unwrap()).unwrap();
+                    differ += one.iter().zip(&all[r * m..(r + 1) * m]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                }
+                eprintln!("q8_0 {m}x{k}, {n} rows{}: {differ} of {} values differ from the rows alone", if epi.is_empty() { "" } else { ", silu" }, n * m);
+                assert_eq!(differ, 0, "q8_0 {m}x{k}, {n} rows: batches differ from rows alone");
+            }
+        }
+    }
+}
+
+/// A prompt's GGUF experts grouped by expert (the `_routep` kernels, past
+/// 64 routes) give every token bit for bit what the token alone gives (one
+/// product per route): every block type, the model's shapes (gate/up of
+/// 2,048: shared-memory sums; down of 512: butterfly sums), experts with
+/// more routes than one group holds (32) and experts with few.
+#[test]
+#[ignore = "needs a Vulkan 1.3 GPU"]
+fn gguf_prompt_experts_match_tokens_alone() {
+    use squatchserve_core::backend::*;
+    use squatchserve_core::gguf::GgmlType;
+    use squatchserve_core::numerics::{bf16_to_f32, f32_to_bf16_bits};
+    let gpu = squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU");
+    let gw = |ty: GgmlType, m: usize, k: usize, seed: u64| {
+        let b = squatchserve_core::gguf_check::weight_bytes(ty, m, k, seed);
+        LinearWeight::Gguf { w: gpu.upload(HostData::U8(&b), &[m, b.len() / m]).unwrap(), ty, out: m, inp: k }
+    };
+    for (gt, dt, hidden, inter) in [
+        (GgmlType::Q4K, GgmlType::Q5K, 2048usize, 512usize),
+        (GgmlType::Iq4Xs, GgmlType::Q6K, 2048, 512),
+        (GgmlType::Q5K, GgmlType::Q8_0, 2048, 512),
+        (GgmlType::Q6K, GgmlType::Iq4Xs, 512, 256),
+        (GgmlType::Q8_0, GgmlType::Q4K, 512, 256),
+    ] {
+        let ne = 16usize;
+        let experts: Vec<Expert> = (0..ne)
+            .map(|e| Expert { gate: gw(gt, inter, hidden, 10 + e as u64), up: gw(gt, inter, hidden, 40 + e as u64), down: gw(dt, hidden, inter, 70 + e as u64) })
+            .collect();
+        let es = gpu.prepare_experts(experts).unwrap();
+        let (n, top_k) = (150usize, 8usize);
+        let mut s = 12345u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let x: Vec<u16> = (0..n * hidden).map(|_| f32_to_bf16_bits((next() % 2001) as f32 / 1000.0 - 1.0)).collect();
+        // experts 0 and 1 in most tokens (groups of 32 and a tail), the rest spread
+        let routes: Vec<Route> = (0..n)
+            .flat_map(|t| {
+                let mut es: Vec<u32> = vec![];
+                while es.len() < top_k {
+                    let e = if es.len() < 2 && t % 5 != 0 { es.len() as u32 } else { next() % ne as u32 };
+                    if !es.contains(&e) {
+                        es.push(e);
+                    }
+                }
+                let w: Vec<f32> = (0..top_k).map(|_| bf16_to_f32(f32_to_bf16_bits(0.05 + (next() % 100) as f32 / 400.0))).collect();
+                (0..top_k).map(move |k| Route { token: t as u32, slot: k as u32, expert: es[k], weight: w[k] }).collect::<Vec<_>>()
+            })
+            .collect();
+        let xg = gpu.upload(HostData::Bf16(&x), &[n, hidden]).unwrap();
+        let all = gpu.to_host_f32(&gpu.moe_experts(&xg, &routes, &es).unwrap()).unwrap();
+        let mut differ = 0usize;
+        for t in 0..n {
+            let xt = gpu.upload(HostData::Bf16(&x[t * hidden..(t + 1) * hidden]), &[1, hidden]).unwrap();
+            let rt: Vec<Route> = routes[t * top_k..(t + 1) * top_k].iter().map(|r| Route { token: 0, ..*r }).collect();
+            let one = gpu.to_host_f32(&gpu.moe_experts(&xt, &rt, &es).unwrap()).unwrap();
+            differ += one.iter().zip(&all[t * hidden..(t + 1) * hidden]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        }
+        eprintln!("experts {}/{} {hidden}x{inter}: {differ} of {} values differ from the tokens alone", gt.name(), dt.name(), n * hidden);
+        assert_eq!(differ, 0, "experts {}/{}: grouped prompt experts differ from tokens alone", gt.name(), dt.name());
+    }
+}

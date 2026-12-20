@@ -181,6 +181,25 @@ fn gpu_topk() -> bool {
     *T.get_or_init(|| std::env::var("SQUATCHSERVE_VK_TOPK").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
 }
 
+/// Routes per workgroup of the `_routep` kernels (RPG in kernels.comp).
+const ROUTES_PER_GROUP: usize = 32;
+
+/// A prompt's GGUF experts grouped by expert (`_routep`; the same
+/// results): on unless SQUATCHSERVE_VK_PROMPT_EXPERTS is 0, false, off or no.
+fn prompt_experts() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("SQUATCHSERVE_VK_PROMPT_EXPERTS").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
+}
+
+/// The prompt's Q8_0 products by `ggq80_p8` (two output rows a thread,
+/// each piece of x read once for both; all rows in one dispatch), or by
+/// `_n8` 8 rows at a time when SQUATCHSERVE_VK_PROMPT_PAIRS is 0, false,
+/// off or no (the same results either way).
+fn prompt_pairs() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("SQUATCHSERVE_VK_PROMPT_PAIRS").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
+}
+
 /// Grouped expert kernels for short verify calls (`_routeg`); off with
 /// SQUATCHSERVE_GROUPED_EXPERTS=0 (for comparisons).
 fn grouped_experts() -> bool {
@@ -468,6 +487,39 @@ impl VulkanBackend {
             "fp8_route_gemv",
             (m.div_ceil(8) as u32, routes as u32, 1),
             &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wtab), Arg::P(stab), Arg::U(m as u32), Arg::U(k as u32), Arg::U(block[0] as u32), Arg::U(block[1] as u32), Arg::U(x_cols as u32)],
+            ordered,
+        )
+    }
+
+    /// `expert_gemv` for a prompt's routes with GGUF experts, grouped by
+    /// expert (`_routep`): `plan` holds per group its route count and
+    /// ROUTES_PER_GROUP route indices; the same sums as one per route.
+    #[allow(clippy::too_many_arguments)]
+    fn expert_gemv_grouped(&self, pe: &PackedExperts, which: usize, out: u64, x: u64, x_cols: usize, rows: u64, experts: u64, plan: u64, groups: usize, ordered: bool) -> Result<()> {
+        let (wt, m, k) = match which {
+            0 => (&pe.gate_w, pe.inter, pe.hidden),
+            1 => (&pe.up_w, pe.inter, pe.hidden),
+            _ => (&pe.down_w, pe.hidden, pe.inter),
+        };
+        let ty = pe.gguf[which].ok_or_else(|| Error::backend("expert_gemv_grouped: GGUF experts only"))?;
+        let stem = gguf_kernel(ty).expect("packed GGUF experts have kernels");
+        let rb = gguf_row_bytes(ty, k).ok_or_else(|| Error::backend("expert_gemv_grouped: GGUF rows of this size have no kernel"))?;
+        if !x_cols.is_multiple_of(8) {
+            return Err(Error::backend("expert_gemv_grouped: input rows must be a multiple of 8 wide"));
+        }
+        if groups == 0 {
+            return Ok(());
+        }
+        if groups > 65535 {
+            return Err(Error::backend("expert_gemv_grouped: too many route groups for one dispatch"));
+        }
+        let tpr = gguf_threads_per_row(k);
+        // two output rows a thread: 2 * 256 / T rows a workgroup
+        let r = 2 * (256 / tpr);
+        self.gpu.dispatch_ordered(
+            &format!("{stem}_routep"),
+            (m.div_ceil(r) as u32, groups as u32, 1),
+            &[Arg::P(out), Arg::P(x), Arg::P(rows), Arg::P(experts), Arg::P(wt.addr()), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(x_cols as u32), Arg::U(tpr as u32), Arg::P(plan)],
             ordered,
         )
     }
@@ -1110,8 +1162,23 @@ impl VulkanBackend {
                 if !wp.is_multiple_of(16) {
                     return Err(Error::backend("linear: GGUF weight not 16-byte aligned"));
                 }
-                // up to 8 rows per dispatch (the prompt: chunks of 8)
+                // up to 8 rows per dispatch; the prompt with Q8_0 weights:
+                // two output rows a thread (ggq80_p8: each piece of x read
+                // once for both; the same sums as _n8, so the same results)
                 let (e, fused) = Self::epi_or_none(epi);
+                let pairs = n > GEMV_MAX_ROWS && *ty == GgmlType::Q8_0 && prompt_pairs();
+                if pairs {
+                    // one dispatch for all rows: workgroup z does rows 8z .. 8z + 7
+                    let z = n.div_ceil(GEMV_MAX_ROWS);
+                    if z > 65535 || n * m >= u32::MAX as usize {
+                        return Err(Error::backend("linear: prompt too long for one dispatch"));
+                    }
+                    let (gx, gy, _) = grid2(m.div_ceil(2 * r));
+                    let mut args = vec![Arg::P(y), Arg::P(x), Arg::P(wp), Arg::U(n as u32), Arg::U(m as u32), Arg::U(k as u32), Arg::U(rb as u32), Arg::U(tpr as u32)];
+                    args.extend(e);
+                    self.gpu.dispatch_ordered(&format!("{stem}_p8"), (gx, gy, z as u32), &args, true)?;
+                    return Ok(fused);
+                }
                 let mut t = 0;
                 while t < n {
                     let c = (n - t).min(GEMV_MAX_ROWS);
@@ -1990,7 +2057,39 @@ impl Backend for VulkanBackend {
         let g = self.gpu.alloc(r * inter * 2, true)?;
         let u = self.gpu.alloc(r * inter * 2, true)?;
         let a = self.gpu.alloc(r * inter * 2, true)?;
-        if r <= ROUTE_GEMV_MAX || pe.gguf[0].is_some() {
+        if r > ROUTE_GEMV_MAX && prompt_experts() && pe.gguf.iter().all(|t| t.is_some()) {
+            // Prompt reading with GGUF experts: the routes grouped by expert
+            // (up to ROUTES_PER_GROUP a workgroup), each weight block read
+            // once for its group; each route's sum as one product per route.
+            let rows: Vec<u32> = routes.iter().map(|rt| rt.token).collect();
+            let exps: Vec<u32> = routes.iter().map(|rt| rt.expert).collect();
+            let mut order: Vec<u32> = (0..r as u32).collect();
+            order.sort_by_key(|&i| (routes[i as usize].expert, i));
+            let mut plan: Vec<u32> = Vec::new();
+            let mut s = 0usize;
+            while s < r {
+                let e = routes[order[s] as usize].expert;
+                let mut end = s;
+                while end < r && routes[order[end] as usize].expert == e && end - s < ROUTES_PER_GROUP {
+                    end += 1;
+                }
+                plan.push((end - s) as u32);
+                for i in 0..ROUTES_PER_GROUP {
+                    plan.push(order[(s + i).min(end - 1)]);
+                }
+                s = end;
+            }
+            let groups = plan.len() / (ROUTES_PER_GROUP + 1);
+            let rowb = self.stage(&bytes_u32(&rows))?;
+            let expb = self.stage(&bytes_u32(&exps))?;
+            let planb = self.stage(&bytes_u32(&plan))?;
+            let ident: Vec<u32> = (0..r as u32).collect();
+            let identb = self.stage(&bytes_u32(&ident))?;
+            self.expert_gemv_grouped(pe, 0, g.addr(), self.ptr(x)?, d, rowb, expb, planb, groups, true)?;
+            self.expert_gemv_grouped(pe, 1, u.addr(), self.ptr(x)?, d, rowb, expb, planb, groups, false)?;
+            self.launch("swiglu", grid_for(r * inter), &[Arg::P(a.addr()), Arg::P(g.addr()), Arg::P(u.addr()), Arg::U((r * inter) as u32)])?;
+            self.expert_gemv_grouped(pe, 2, y.addr(), a.addr(), inter, identb, expb, planb, groups, true)?;
+        } else if r <= ROUTE_GEMV_MAX || pe.gguf[0].is_some() {
             // Decoding (and any GGUF reading): read the experts directly,
             // one product per route.
             let rows: Vec<u32> = routes.iter().map(|rt| rt.token).collect();

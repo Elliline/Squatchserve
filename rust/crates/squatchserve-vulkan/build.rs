@@ -23,6 +23,8 @@ pub const KERNELS: &[&str] = &[
     "ggq80_routesw", "ggq4k_routesw", "ggq5k_routesw", "ggq6k_routesw", "ggiq4xs_routesw",
     "ggq80_n1sw", "ggq4k_n1sw", "ggq5k_n1sw", "ggq6k_n1sw", "ggiq4xs_n1sw",
     "index_select",
+    "ggq80_p8",
+    "ggq80_routep", "ggq4k_routep", "ggq5k_routep", "ggq6k_routep", "ggiq4xs_routep",
 ];
 
 fn main() {

@@ -10,7 +10,10 @@ bin=$1 label=$2 mode=$3
 shift 3
 [[ $label =~ ^[a-z0-9-]+$ ]] || { echo "bad label"; exit 2; }
 [ -x "$bin" ] || { echo "no binary $bin"; exit 2; }
-OUT=$HOME/reports/halo-long-context-2026-12-20-logs
+# results folder: LONGCTX_OUT (a folder under ~/reports), default the Dec 20 long-context logs
+OUT=${LONGCTX_OUT:-$HOME/reports/halo-long-context-2026-12-20-logs}
+case $OUT in "$HOME"/reports/*) ;; *) echo "LONGCTX_OUT must be under ~/reports"; exit 2 ;; esac
+[[ $OUT =~ ^[A-Za-z0-9/._-]+$ && $OUT != *..* ]] || { echo "bad LONGCTX_OUT"; exit 2; }
 TOOLS=$(dirname "$(readlink -f "$0")")
 model=Qwen4-35B-A3B-GGUF-q4run
 LENGTHS=(1000 2000 4000 8000 16000 32000)
