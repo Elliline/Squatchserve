@@ -194,6 +194,8 @@ struct PickLog {
     switches: usize,
     last_dfl: bool,
     rates: [Option<f64>; 2],
+    /// Each drafter's guesses checked and kept (MTP, DFlash2).
+    guesses: [[usize; 2]; 2],
     started: bool,
 }
 
@@ -202,7 +204,7 @@ impl Drop for PickLog {
         if pick_log() && self.started {
             let r = |s: Option<f64>| s.map_or("-".to_string(), |r| format!("{r:.1}"));
             eprintln!(
-                "squatchserve: pick: prompt {} tokens {} (MTP {}, DFlash2 {}), switches {}, last drafter {}, recent tok/s MTP {} DFlash2 {}",
+                "squatchserve: pick: prompt {} tokens {} (MTP {}, DFlash2 {}), switches {}, last drafter {}, recent tok/s MTP {} DFlash2 {}, guesses kept MTP {}/{} DFlash2 {}/{}",
                 self.prompt,
                 self.tokens[0] + self.tokens[1],
                 self.tokens[0],
@@ -210,7 +212,11 @@ impl Drop for PickLog {
                 self.switches,
                 if self.last_dfl { "DFlash2" } else { "MTP" },
                 r(self.rates[0]),
-                r(self.rates[1])
+                r(self.rates[1]),
+                self.guesses[0][1],
+                self.guesses[0][0],
+                self.guesses[1][1],
+                self.guesses[1][0]
             );
         }
     }
@@ -371,6 +377,8 @@ impl<'a> PickDecoder<'a> {
         let t = Instant::now();
         let (out, hk) = self.verify(&d, k)?;
         self.stats.verify_s += t.elapsed().as_secs_f64();
+        self.log.guesses[0][0] += k;
+        self.log.guesses[0][1] += out.len() - 1;
         let t = Instant::now();
         let m = self.m;
         self.mtp_on(&hk, &out, m, true)?;
@@ -389,6 +397,8 @@ impl<'a> PickDecoder<'a> {
         let m = self.m;
         let (out, hk) = self.verify(&d, k)?;
         self.stats.verify_s += t.elapsed().as_secs_f64();
+        self.log.guesses[1][0] += k;
+        self.log.guesses[1][1] += out.len() - 1;
         // the MTP head no longer follows: keep the last rows for it
         self.mtp_ready = false;
         self.mh_last = None;
