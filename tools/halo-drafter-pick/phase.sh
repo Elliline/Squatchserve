@@ -12,6 +12,7 @@
 # points); pick also: the 5 facts and the 10 everyday answers.
 set -u
 mode=$1
+if [ "$mode" = oldpick ] && [ -e "$HOME/reports/halo-drafter-pick-2026-12-20-logs/skip-oldpick" ]; then echo "$(date +%T) skipped oldpick" >> "$HOME/reports/halo-drafter-pick-2026-12-20-logs/run.txt"; exit 0; fi
 L=$HOME/reports/halo-drafter-pick-2026-12-20-logs
 B=$HOME/squatchserve-builds
 T=$(dirname "$(readlink -f "$0")")
@@ -22,6 +23,9 @@ env=(SQUATCHSERVE_DFLASH2=$HOME/models/Qwen4-35B-A3B-Dflash2 SQUATCHSERVE_MTP=3 
 bin=$B/drafter-pick-2026-12-20/squatchserve
 case $mode in
     pick) env+=(SQUATCHSERVE_PICK_LOG=1) ;;
+    pick2) bin=$B/drafter-pick-v2-2026-12-20/squatchserve; env+=(SQUATCHSERVE_PICK_LOG=2) ;;
+    pick3) bin=$B/drafter-pick-v3-2026-12-20/squatchserve; env+=(SQUATCHSERVE_PICK_LOG=2) ;;
+    pick4) bin=$B/drafter-pick-v4-2026-12-20/squatchserve; env+=(SQUATCHSERVE_PICK_LOG=2) ;;
     mtp) env+=(SQUATCHSERVE_DRAFTER=mtp) ;;
     dflash2) env+=(SQUATCHSERVE_DRAFTER=dflash2) ;;
     oldpick) bin=$B/prompt-speed-2026-12-20/squatchserve ;;
@@ -41,10 +45,10 @@ for k in chat code; do
     LONGCTX_SERVER_PID=$sp LONGCTX_LABEL=$mode LONGCTX_OUT=$L python3 -I "$LC" 8112 "$model" "$L" "$k" 8000 16000 >> "$L/longctx.txt" 2>&1
     log "$mode longctx $k exit $?"
 done
-if [ "$mode" = pick ]; then
-    python3 -I "$T/facts.py" 8112 "$model" "$L/facts-pick.json" >> "$L/facts.txt" 2>&1
+if [[ $mode == pick* ]]; then
+    python3 -I "$T/facts.py" 8112 "$model" "$L/facts-$mode.json" >> "$L/facts.txt" 2>&1
     log "facts exit $?"
-    SSCHECK_SERVER_PID=$sp SSCHECK_LABEL=pick python3 -I "$HOME/juno-recipe/tools/sscheck.py" 8112 "$model" "$L" answers > "$L/answers.txt" 2>&1
+    SSCHECK_SERVER_PID=$sp SSCHECK_LABEL=$mode python3 -I "$HOME/juno-recipe/tools/sscheck.py" 8112 "$model" "$L" answers >> "$L/answers.txt" 2>&1
     log "answers exit $?"
 fi
 kill $sp 2>/dev/null
