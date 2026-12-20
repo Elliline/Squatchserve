@@ -503,7 +503,7 @@ impl<'a> Loader<'a> {
 /// the weight cache; the head's router and the output layer are untouched.
 /// It only drafts, and every draft is checked by the main model, so the
 /// output is the same; drafts read about half the bytes. Unset (or bf16):
-/// as stored.
+/// as the main model's weights. Not applied to a head from `mtp_dir`.
 fn mtp_weights_from_env() -> Option<WeightFormat> {
     let v = std::env::var("SQUATCHSERVE_MTP_WEIGHTS").ok()?;
     if v.trim().is_empty() {
@@ -1314,8 +1314,9 @@ impl Model {
         } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
             let head = draft_head(be, &lm_head, draft_lm.as_ref(), cfg.vocab_size)?;
             Some(match mtp_weights_from_env() {
-                Some(w) => load_mtp(&l.converting(w), cfg.mtp_layers, head)?,
-                None => load_mtp(&l, cfg.mtp_layers, head)?,
+                // a format the main loader already converts to goes through it (and its cache)
+                Some(w) if w != l.weights => load_mtp(&l.converting(w), cfg.mtp_layers, head)?,
+                _ => load_mtp(&l, cfg.mtp_layers, head)?,
             })
         } else if let Some(mdir) = &opts.mtp_dir {
             // the head from another checkpoint of the same model (same
