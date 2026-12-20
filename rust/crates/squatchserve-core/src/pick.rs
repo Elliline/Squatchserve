@@ -12,7 +12,7 @@
 //! Both drafters stay ready to take over at any step:
 //! - the DFlash2 context gets every kept token (from the target's taps,
 //!   captured on every pass, as `DFlashDecoder` does);
-//! - the MTP head reads the whole prompt, catches up on every kept token
+//! - the MTP head reads the prompt's last rows, catches up on every kept token
 //!   while it drafts, and, while DFlash2 drafts, only on the last tokens
 //!   before it takes over (as adaptive MTP drafting does after a plain
 //!   stretch: the head's own attention over older positions adds little).
@@ -38,10 +38,33 @@ pub fn pick_on() -> bool {
     *P.get_or_init(|| !matches!(std::env::var("SQUATCHSERVE_PICK").ok().as_deref().map(str::trim), Some("0" | "off" | "false")))
 }
 
-fn pick_log() -> bool {
-    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *P.get_or_init(|| matches!(std::env::var("SQUATCHSERVE_PICK_LOG").ok().as_deref().map(str::trim), Some("1" | "on" | "true")))
+/// SQUATCHSERVE_PICK_LOG: 1 = a line per request, 2 = also one per step.
+fn pick_log_level() -> u8 {
+    static P: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match std::env::var("SQUATCHSERVE_PICK_LOG").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
 }
+
+fn pick_log() -> bool {
+    pick_log_level() > 0
+}
+
+/// Prompt rows the MTP head reads: SQUATCHSERVE_PICK_MTP_PROMPT = a number,
+/// or "all" (0); default `PROMPT_TAIL`. Read once.
+fn mtp_prompt_rows() -> usize {
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match std::env::var("SQUATCHSERVE_PICK_MTP_PROMPT").ok().as_deref().map(str::trim) {
+        Some("all" | "0") => 0,
+        Some(v) => v.parse().ok().filter(|&n: &usize| n > 0).unwrap_or(PROMPT_TAIL),
+        None => PROMPT_TAIL,
+    })
+}
+
+/// Prompt rows the MTP head reads by default.
+const PROMPT_TAIL: usize = 64;
 
 /// How fast recent steps are forgotten (per step of that drafter).
 const DECAY: f64 = 0.85;
@@ -86,6 +109,8 @@ pub struct PickDecoder<'a> {
     k_mtp: usize,
     k_dfl: usize,
     conf: f32,
+    /// prompt rows the MTP head reads (0: all; SQUATCHSERVE_PICK_MTP_PROMPT)
+    prompt_tail: usize,
     /// prompt read so far, and the streams of its last piece (MTP)
     prompt: Vec<u32>,
     pending: Option<(usize, Tensor)>,
@@ -171,6 +196,7 @@ impl<'a> PickDecoder<'a> {
             k_mtp,
             k_dfl,
             conf: conf_threshold(),
+            prompt_tail: mtp_prompt_rows(),
             prompt: Vec::new(),
             pending: None,
             m: 0,
@@ -216,12 +242,26 @@ impl<'a> PickDecoder<'a> {
     }
 
     /// MTP rows for the last prompt piece, now that the token after it is
-    /// known.
+    /// known. With `prompt_tail` (the default), the head reads only the
+    /// prompt's last `prompt_tail` rows, at `start`: a full read costs about
+    /// 0.17 ms a token on Halo (2.8 s at 16K tokens), more than its better
+    /// first drafts give back.
     fn flush_pending(&mut self, next: u32, last: bool) -> Result<()> {
+        if self.prompt_tail > 0 && !last {
+            self.pending = None;
+            return Ok(());
+        }
         if let Some((p0, hs)) = self.pending.take() {
             let mut ids: Vec<u32> = self.prompt[p0 + 1..].to_vec();
             ids.push(next);
-            self.mtp_on(&hs, &ids, p0, last)?;
+            let n = ids.len();
+            let skip = if self.prompt_tail > 0 { n.saturating_sub(self.prompt_tail) } else { 0 };
+            if skip > 0 {
+                let hs = rows(self.model, &hs, skip, n - skip)?;
+                self.mtp_on(&hs, &ids[skip..], p0 + skip, last)?;
+            } else {
+                self.mtp_on(&hs, &ids, p0, last)?;
+            }
         }
         Ok(())
     }
@@ -413,6 +453,9 @@ impl Drafting for PickDecoder<'_> {
         let dfl = self.next_dfl();
         let t = Instant::now();
         let out = if dfl { self.step_dfl()? } else { self.step_mtp()? };
+        if pick_log_level() > 1 {
+            eprintln!("squatchserve: pick step {} {} {} tokens {:.2} ms", self.steps, if dfl { "D" } else { "M" }, out.len(), t.elapsed().as_secs_f64() * 1e3);
+        }
         if self.force.is_empty() {
             self.learn(dfl, out.len(), t.elapsed().as_secs_f64());
         } else {
