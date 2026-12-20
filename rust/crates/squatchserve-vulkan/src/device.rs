@@ -254,6 +254,8 @@ pub struct Gpu {
     bump: Mutex<Option<(Arc<Chunk>, u64)>>,
     stream: Mutex<Stream>,
     pub pipes: HashMap<&'static str, (vk::Pipeline, vk::PipelineLayout)>,
+    /// Full waits for the GPU so far (submitted work waited on), for profiling.
+    waits: std::sync::atomic::AtomicU64,
 }
 
 type GetInstanceProcAddr = unsafe extern "system" fn(vk::Instance, *const std::ffi::c_char) -> vk::PFN_vkVoidFunction;
@@ -499,6 +501,7 @@ impl Gpu {
                     prof,
                 }),
                 pipes,
+                waits: std::sync::atomic::AtomicU64::new(0),
             })
         }
     }
@@ -676,6 +679,7 @@ impl Gpu {
         let d = &self.sh.dev;
         let fences: Vec<vk::Fence> = s.in_flight.iter().map(|b| b.fence).collect();
         if !fences.is_empty() {
+            self.waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: fences belong to submitted batches.
             unsafe {
                 d.wait_for_fences(&fences, true, u64::MAX).map_err(|e| vk_err("wait", e))?;
@@ -757,6 +761,11 @@ impl Gpu {
     /// queue with timestamps).
     pub fn profiling(&self) -> bool {
         self.stream.lock().map(|s| s.prof.is_some()).unwrap_or(false)
+    }
+
+    /// Full waits for the GPU so far (for profiling).
+    pub fn waits(&self) -> u64 {
+        self.waits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Commands of any kind recorded so far: unchanged between two calls

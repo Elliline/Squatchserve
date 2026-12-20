@@ -173,6 +173,14 @@ fn fuse_on() -> bool {
     *F.get_or_init(|| std::env::var("SQUATCHSERVE_VK_FUSE").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
 }
 
+/// Sparse attention's group choice on the GPU past the indexer's budget
+/// (no wait for the host in each attention layer; the same results): on
+/// unless SQUATCHSERVE_VK_TOPK is 0, false, off or no.
+fn gpu_topk() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("SQUATCHSERVE_VK_TOPK").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
+}
+
 /// Grouped expert kernels for short verify calls (`_routeg`); off with
 /// SQUATCHSERVE_GROUPED_EXPERTS=0 (for comparisons).
 fn grouped_experts() -> bool {
@@ -280,6 +288,11 @@ impl VulkanBackend {
     /// dispatch is then timed with GPU timestamps); empty otherwise.
     pub fn take_profile(&self) -> Vec<(&'static str, u64, f64)> {
         self.gpu.take_profile()
+    }
+
+    /// Full waits for the GPU so far (for profiling).
+    pub fn waits(&self) -> u64 {
+        self.gpu.waits()
     }
 
     /// Kernel launches recorded so far (for profiling).
@@ -575,6 +588,100 @@ impl VulkanBackend {
                 Arg::P(ntiles),
             ],
         )
+    }
+
+    /// Each query's key list for sparse attention, chosen on the GPU
+    /// (`index_select`): query i reads `keys[off[i] .. off[i+1])`, exactly
+    /// `select_groups` + `selected_keys` of the same scores (F32 `[n, ≥ cg]`).
+    /// Returns the keys buffer, the staged offsets' address and the key count.
+    /// Every position must be below `cache_rows`.
+    fn group_keys(&self, positions: &[usize], scores: &Tensor, budget: usize, group_size: usize, cache_rows: usize) -> Result<(VkBuf, u64, usize)> {
+        let n = positions.len();
+        let ncols = scores.cols();
+        if n == 0 || group_size == 0 || budget == 0 || scores.dtype != DType::F32 || scores.shape.len() != 2 || scores.rows() != n {
+            return Err(Error::backend("attention_indexed: scores don't cover the queries"));
+        }
+        let too_big = || Error::backend("attention_indexed: sizes too large");
+        if n.checked_mul(ncols).is_none_or(|c| c > u32::MAX as usize) || budget.checked_mul(group_size).is_none_or(|c| c > u32::MAX as usize) {
+            return Err(too_big());
+        }
+        // each query's key count follows from its position alone
+        let mut qinfo: Vec<u32> = Vec::with_capacity(3 * n);
+        let mut off: Vec<u32> = Vec::with_capacity(n + 1);
+        off.push(0);
+        for &pos in positions {
+            if pos >= cache_rows {
+                return Err(Error::backend("attention: key outside the cache"));
+            }
+            let cg = (pos + 1) / group_size;
+            if cg > ncols {
+                return Err(Error::backend("attention_indexed: scores don't cover the queries"));
+            }
+            let count = if cg <= budget { pos + 1 } else { budget * group_size + (pos + 1 - cg * group_size) };
+            let o = *off.last().expect("offsets");
+            qinfo.extend([u32::try_from(pos).map_err(|_| too_big())?, u32::try_from(cg).map_err(|_| too_big())?, o]);
+            off.push(o.checked_add(u32::try_from(count).map_err(|_| too_big())?).ok_or_else(too_big)?);
+        }
+        let total = *off.last().expect("offsets") as usize;
+        let keys = self.gpu.alloc(total.max(1) * 4, true)?;
+        let qb = self.stage(&bytes_u32(&qinfo))?;
+        let ob = self.stage(&bytes_u32(&off))?;
+        self.launch(
+            "index_select",
+            (n as u32, 1, 1),
+            &[Arg::P(keys.addr()), Arg::P(self.ptr(scores)?), Arg::P(qb), Arg::U(ncols as u32), Arg::U(budget as u32), Arg::U(group_size as u32)],
+        )?;
+        Ok((keys, ob, total))
+    }
+
+    /// For tests: the key lists `group_keys` makes, read back (all queries'
+    /// keys in order; query i's count is its position's, as the host's).
+    #[doc(hidden)]
+    pub fn group_keys_for_test(&self, positions: &[usize], scores: &Tensor, budget: usize, group_size: usize, cache_rows: usize) -> Result<Vec<u32>> {
+        let (keys, _, total) = self.group_keys(positions, scores, budget, group_size, cache_rows)?;
+        let raw = self.gpu.read(&keys, total * 4)?;
+        Ok(raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
+    }
+
+    /// The split attention kernel on staged or device key lists: query i
+    /// reads `keys[off[i] .. off[i+1])` (device addresses `kb`, `ob`).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_lists(&self, q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, n: usize, kb: u64, ob: u64, heads: usize, kv_heads: usize, head_dim: usize, scale: f32) -> Result<Tensor> {
+        let out = self.act(&[n, heads * head_dim])?;
+        // Few queries (decoding, MTP verification): split each query's keys
+        // into a fixed number of slices so the whole GPU works, then merge
+        // them in a fixed order. The count depends only on `heads`, and each
+        // query's slices only on its own keys, so a query gets exactly the
+        // same result alone or in a batch of up to 16 (MTP's output then
+        // equals plain decoding's).
+        let nchunk = if n <= 16 { (256 / heads.max(1)).max(1) } else { 1 };
+        let partial = if nchunk > 1 { Some(self.gpu.alloc(n * heads * nchunk * (head_dim + 2) * 4, true)?) } else { None };
+        self.launch(
+            "attention",
+            ((n * heads) as u32, nchunk as u32, 1),
+            &[
+                Arg::P(self.ptr(&out)?),
+                Arg::P(self.ptr(q)?),
+                Arg::P(self.ptr(k_cache)?),
+                Arg::P(self.ptr(v_cache)?),
+                Arg::P(kb),
+                Arg::P(ob),
+                Arg::U(heads as u32),
+                Arg::U(kv_heads as u32),
+                Arg::U(head_dim as u32),
+                Arg::F(scale),
+                Arg::U(nchunk as u32),
+                Arg::P(partial.as_ref().map_or(0, |p| p.addr())),
+            ],
+        )?;
+        if let Some(p) = &partial {
+            self.launch(
+                "attention_combine",
+                ((n * heads) as u32, 1, 1),
+                &[Arg::P(self.ptr(&out)?), Arg::P(p.addr()), Arg::U(n as u32), Arg::U(heads as u32), Arg::U(head_dim as u32), Arg::U(nchunk as u32)],
+            )?;
+        }
+        Ok(out)
     }
 
     /// Prompt attention (`flash_attn`, head size 256): tiles of 64 query
@@ -1783,41 +1890,48 @@ impl Backend for VulkanBackend {
         }
         let kb = self.stage(&bytes_u32(&keys))?;
         let ob = self.stage(&bytes_u32(&off))?;
-        let out = self.act(&[n, qc])?;
-        // Few queries (decoding, MTP verification): split each query's keys
-        // into a fixed number of slices so the whole GPU works, then merge
-        // them in a fixed order. The count depends only on `heads`, and each
-        // query's slices only on its own keys, so a query gets exactly the
-        // same result alone or in a batch of up to 16 (MTP's output then
-        // equals plain decoding's).
-        let nchunk = if n <= 16 { (256 / heads.max(1)).max(1) } else { 1 };
-        let partial = if nchunk > 1 { Some(self.gpu.alloc(n * heads * nchunk * (head_dim + 2) * 4, true)?) } else { None };
-        self.launch(
-            "attention",
-            ((n * heads) as u32, nchunk as u32, 1),
-            &[
-                Arg::P(self.ptr(&out)?),
-                Arg::P(self.ptr(q)?),
-                Arg::P(self.ptr(k_cache)?),
-                Arg::P(self.ptr(v_cache)?),
-                Arg::P(kb),
-                Arg::P(ob),
-                Arg::U(heads as u32),
-                Arg::U(kv_heads as u32),
-                Arg::U(head_dim as u32),
-                Arg::F(scale),
-                Arg::U(nchunk as u32),
-                Arg::P(partial.as_ref().map_or(0, |p| p.addr())),
-            ],
-        )?;
-        if let Some(p) = &partial {
-            self.launch(
-                "attention_combine",
-                ((n * heads) as u32, 1, 1),
-                &[Arg::P(self.ptr(&out)?), Arg::P(p.addr()), Arg::U(n as u32), Arg::U(heads as u32), Arg::U(head_dim as u32), Arg::U(nchunk as u32)],
-            )?;
+        self.attention_lists(q, k_cache, v_cache, n, kb, ob, heads, kv_heads, head_dim, scale)
+    }
+
+    fn attention_topk(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        positions: &[usize],
+        scores: &Tensor,
+        budget: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        group_size: usize,
+        scale: f32,
+    ) -> Result<Option<Tensor>> {
+        // Decoding and checking drafts past the indexer's budget: each
+        // query's groups are chosen on the GPU (index_select), so the scores
+        // never go back to the host (one full wait per attention layer
+        // before). The key lists are exactly the host's (select_groups +
+        // selected_keys) and the same split kernel reads them, so the result
+        // is bit for bit the host path's. Prompts (more than 16 queries of
+        // 256-wide heads: the flash kernel) keep the host's choice.
+        // The trait's attention_indexed then gates with unary(Sigmoid) and
+        // binary(Mul), as fused::attention_gated does; if this backend ever
+        // overrides attention_gated, it must give the same bits as that pair.
+        let n = positions.len();
+        if !gpu_topk() || n == 0 || group_size == 0 || budget == 0 || (head_dim == 256 && n > 16) || scores.dtype != DType::F32 {
+            return Ok(None);
         }
-        Ok(out)
+        let (qn, qc) = shape2(q);
+        if qn != n || qc != heads * head_dim || !head_dim.is_multiple_of(32) || head_dim > 512 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+            return Err(Error::backend("attention: shapes don't fit (head size must be a multiple of 32, at most 512)"));
+        }
+        if k_cache.cols() != kv_heads * head_dim || v_cache.cols() != kv_heads * head_dim {
+            return Err(Error::backend("attention: cache width doesn't fit"));
+        }
+        let (keys, ob, _) = self.group_keys(positions, scores, budget, group_size, k_cache.rows().min(v_cache.rows()))?;
+        let out = self.attention_lists(q, k_cache, v_cache, n, keys.addr(), ob, heads, kv_heads, head_dim, scale)?;
+        drop(keys); // back to the pool: later users are ordered after the dispatches above
+        Ok(Some(out))
     }
 
     fn index_scores(&self, q: &Tensor, keys: &Tensor, num_groups: usize, heads: usize, head_dim: usize) -> Result<Tensor> {

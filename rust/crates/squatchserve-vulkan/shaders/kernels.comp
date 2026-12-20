@@ -671,6 +671,100 @@ void main() {
 }
 #endif
 
+#ifdef KERNEL_index_select
+// Sparse attention's group choice on the GPU (as kernels.metal's index_select), one workgroup
+// per query, exactly as the host's fused::select_groups + backend::selected_keys: the `budget`
+// highest scores among the query's cg complete groups (f32::total_cmp order; equal scores:
+// lower group first), found by an exact 4-pass radix select on the scores' bits; then the key
+// list in the host's order (chosen groups ascending, each expanded to its G positions, then
+// the unfinished tail cg*G ..= pos). Queries with cg <= budget get 0 ..= pos.
+// keys (u32 out), scores (f32 [n, ncols]), qinfo (u32 [n, 3]: pos, cg, offset of its keys),
+// ncols, budget, G
+layout(local_size_x = 256) in;
+shared uint hist[256];
+shared uint wsum[8];
+shared uint chosen[2];  // the budget-th largest key, how many equal to it to take
+// Float -> uint in the order of f32::total_cmp.
+uint total_key(float f) {
+    uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+// Workgroup exclusive prefix sum of x (in invocation order); tot = the workgroup's sum.
+// Called in uniform control flow.
+uint wg_prefix(uint x, out uint tot) {
+    uint sg = gl_SubgroupID;
+    uint in_sg = subgroupExclusiveAdd(x);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) wsum[sg] = in_sg + x;
+    barrier();
+    uint before = 0u, t = 0u;
+    for (uint w = 0u; w < gl_NumSubgroups; w++) {
+        uint v = wsum[w];
+        if (w < sg) before += v;
+        t += v;
+    }
+    tot = t;
+    barrier();
+    return before + in_sg;
+}
+void main() {
+    uint qi = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint ncols = AU(3), budget = AU(4), G = AU(5);
+    U32 keys = U32(A(0));
+    F32 sc = F32(A(1));
+    U32 qinfo = U32(A(2));
+    uint pos = qinfo.v[3u * qi], cg = qinfo.v[3u * qi + 1u], o = qinfo.v[3u * qi + 2u];
+    if (cg <= budget) {
+        for (uint p = tid; p <= pos; p += 256u) keys.v[o + p] = p;
+        return;
+    }
+    uint row = qi * ncols;
+    uint prefix = 0u, mask = 0u, need = budget;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - 8u * pass;
+        hist[tid] = 0u;
+        barrier();
+        for (uint g = tid; g < cg; g += 256u) {
+            uint u = total_key(sc.v[row + g]);
+            if ((u & mask) == prefix) atomicAdd(hist[(u >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            uint cum = 0u;
+            for (int bin = 255; bin >= 0; bin--) {
+                uint h = hist[bin];
+                if (cum + h >= need) {
+                    chosen[0] = prefix | (uint(bin) << shift);
+                    chosen[1] = need - cum;
+                    break;
+                }
+                cum += h;
+            }
+        }
+        barrier();
+        prefix = chosen[0];
+        need = chosen[1];
+        mask |= 255u << shift;
+    }
+    // prefix = the budget-th largest key: take every larger one and the first `need` equal
+    // ones in group order, written in group order
+    uint base_eq = 0u, base_sel = 0u;
+    for (uint c0 = 0u; c0 < cg; c0 += 256u) {
+        uint g = c0 + tid;
+        uint u = g < cg ? total_key(sc.v[row + g]) : 0u;
+        uint eq = (g < cg && u == prefix) ? 1u : 0u;
+        uint teq, tsel;
+        uint eq_rank = base_eq + wg_prefix(eq, teq);
+        uint sel = (g < cg && (u > prefix || (eq == 1u && eq_rank < need))) ? 1u : 0u;
+        uint at = base_sel + wg_prefix(sel, tsel);
+        if (sel == 1u)
+            for (uint e = 0u; e < G; e++) keys.v[o + at * G + e] = g * G + e;
+        base_eq += teq;
+        base_sel += tsel;
+    }
+    for (uint p = cg * G + tid; p <= pos; p += 256u) keys.v[o + budget * G + (p - cg * G)] = p;
+}
+#endif
+
 // ---------------------------------------------------------------- matrix products
 
 // Eight bf16 values (one uvec4) -> floats.
@@ -2426,7 +2520,7 @@ void main() {
  && !defined(KERNEL_rms_norm) && !defined(KERNEL_gated_rms_norm) && !defined(KERNEL_unary) && !defined(KERNEL_binary) \
  && !defined(KERNEL_swiglu) && !defined(KERNEL_hc_mix) && !defined(KERNEL_hc_inject) && !defined(KERNEL_conv1d_causal) \
  && !defined(KERNEL_conv_state_next) && !defined(KERNEL_deltanet_gates) && !defined(KERNEL_delta_rule_128) && !defined(KERNEL_rope) \
- && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) \
+ && !defined(KERNEL_mean_rows) && !defined(KERNEL_attention) && !defined(KERNEL_index_scores) && !defined(KERNEL_index_select) \
  && !defined(KERNEL_fp8_route_gemv) && !defined(KERNEL_gemm) && !defined(KERNEL_moe_combine) && !defined(KERNEL_ple_gate) \
  && !defined(KERNEL_gemv_n1) && !defined(KERNEL_gemv_n2) && !defined(KERNEL_gemv_n4) && !defined(KERNEL_gemv_n8) \
  && !defined(KERNEL_fp8_gemv) && !defined(KERNEL_attention_combine) && !defined(KERNEL_moe_route) && !defined(KERNEL_moe_combine_fixed) && !defined(KERNEL_moe_tail) && !defined(KERNEL_hc_inject_norm) && !defined(KERNEL_dn_prep) && !defined(KERNEL_delta_rule_norm_128) && !defined(KERNEL_moe_groups) && !defined(KERNEL_gemm_t128) && !defined(KERNEL_gemm_t64) && !defined(KERNEL_qgemv8_n1) && !defined(KERNEL_qgemv8_n2) && !defined(KERNEL_qgemv8_n4) && !defined(KERNEL_qgemv8_n8) && !defined(KERNEL_qgemv4_n1) && !defined(KERNEL_qgemv4_n2) && !defined(KERNEL_qgemv4_n4) && !defined(KERNEL_qgemv4_n8) && !defined(KERNEL_qgemv4_route) \

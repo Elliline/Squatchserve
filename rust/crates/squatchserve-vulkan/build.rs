@@ -22,6 +22,7 @@ pub const KERNELS: &[&str] = &[
     "moe_tail", "hc_inject_norm", "dn_prep", "delta_rule_norm_128",
     "ggq80_routesw", "ggq4k_routesw", "ggq5k_routesw", "ggq6k_routesw", "ggiq4xs_routesw",
     "ggq80_n1sw", "ggq4k_n1sw", "ggq5k_n1sw", "ggq6k_n1sw", "ggiq4xs_n1sw",
+    "index_select",
 ];
 
 fn main() {
