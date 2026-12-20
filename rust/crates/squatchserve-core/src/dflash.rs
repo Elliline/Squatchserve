@@ -288,7 +288,7 @@ pub struct DFlash2 {
 pub const DEFAULT_HEAD_VOCAB: usize = 65536;
 pub const DEFAULT_CUTOFF: f32 = 0.1;
 
-fn env_usize(name: &str, default: usize) -> Result<usize> {
+pub(crate) fn env_usize(name: &str, default: usize) -> Result<usize> {
     match std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
         None => Ok(default),
         Some(v) => v.trim().parse().map_err(|_| Error::invalid(format!("{name} must be a whole number, not {v:?}"))),
@@ -298,7 +298,7 @@ fn env_usize(name: &str, default: usize) -> Result<usize> {
 /// The first `n` rows of the output head plus its last 384 (the special
 /// tokens), as a head of its own; None if that isn't smaller or the head's
 /// format can't be cut (then the whole head is used).
-fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+pub(crate) fn sub_head(be: &dyn Backend, lm: &LinearWeight, vocab: usize, n: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
     let tail = 384usize;
     if n.saturating_add(tail) >= vocab || vocab % 128 != 0 {
         return Ok(None);

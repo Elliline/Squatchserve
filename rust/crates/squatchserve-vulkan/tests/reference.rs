@@ -388,7 +388,7 @@ fn dflash2_is_the_default_drafter_when_given() {
     }
     let dir = std::env::var_os("SQUATCHSERVE_MODEL_DIR").expect("set SQUATCHSERVE_MODEL_DIR to the Qwen4-35B-A3B-FP8 folder");
     let ddir = std::env::var_os("SQUATCHSERVE_DFLASH2_DIR").expect("set SQUATCHSERVE_DFLASH2_DIR to the DFlash2 drafter's folder");
-    let vars = ["SQUATCHSERVE_DRAFTER", "SQUATCHSERVE_DFLASH2", "SQUATCHSERVE_DFLASH2_BLOCK", "SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", "SQUATCHSERVE_MTP", "SQUATCHSERVE_MTP_SAMPLED"];
+    let vars = ["SQUATCHSERVE_DRAFTER", "SQUATCHSERVE_DFLASH2", "SQUATCHSERVE_DFLASH2_BLOCK", "SQUATCHSERVE_DFLASH2_BLOCK_SAMPLED", "SQUATCHSERVE_MTP", "SQUATCHSERVE_MTP_SAMPLED", "SQUATCHSERVE_MTP_VOCAB"];
     let _restore = Restore(vars.iter().map(|&k| (k, std::env::var_os(k))).collect());
     let load = || {
         let be = Arc::new(squatchserve_vulkan::VulkanBackend::new().expect("Vulkan GPU"));

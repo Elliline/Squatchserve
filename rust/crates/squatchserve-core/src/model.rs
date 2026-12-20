@@ -403,24 +403,52 @@ impl Dumper {
     }
 }
 
-/// The MTP draft head's vocabulary: by default the whole vocabulary (the
-/// lm_head itself). SQUATCHSERVE_MTP_VOCAB=N keeps only token ids below N
-/// plus the last 320 (the special tokens): cheaper drafts, but on the
-/// reference prompts 65,536 lost more accepted drafts than it saved time
-/// (see ~/reports/cuda-speed-night1.md).
-fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, vocab: usize) -> Result<Option<(LinearWeight, Vec<u32>)>> {
-    let lim: usize = std::env::var("SQUATCHSERVE_MTP_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let tail = 320.min(vocab);
-    let LinearWeight::Bf16(w) = lm_head else { return Ok(None) };
-    if lim == 0 || lim + tail >= vocab {
+/// The MTP head's default cut for a GGUF output head (ids kept before the last 384).
+pub const GGUF_MTP_VOCAB: usize = 65536;
+
+/// SQUATCHSERVE_MTP_VOCAB as set (None: unset), read once per load so both
+/// MTP load paths treat a bad value the same way (the load fails).
+fn mtp_vocab_env() -> Result<Option<usize>> {
+    match std::env::var("SQUATCHSERVE_MTP_VOCAB").ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(None),
+        Some(_) => Ok(Some(crate::dflash::env_usize("SQUATCHSERVE_MTP_VOCAB", 0)?)),
+    }
+}
+
+/// The MTP draft head's vocabulary, for greedy drafts only (sampled drafts
+/// and the verify step always use the whole lm_head, so the output is
+/// unchanged). By default the whole vocabulary, except for a GGUF head:
+/// `GGUF_MTP_VOCAB` (Halo 2026-12-18, Vulkan, greedy MTP with 1 draft:
+/// chat 63.0 -> 66.9, prose 58.1 -> 62.2, code 71.3 -> 76.6 tok/s, same
+/// text; 32,768 was no better). SQUATCHSERVE_MTP_VOCAB=N keeps only token
+/// ids below N (rounded up to 128) plus the last 384 (the special tokens),
+/// cut like the DFlash2 drafter's head (`dflash::sub_head`: bf16, FP8 block,
+/// GGUF and MLX affine heads); 0 keeps the whole head. On Sparky (CUDA,
+/// bf16/FP8 heads) 65,536 lost more accepted drafts than it saved time (see
+/// ~/reports/cuda-speed-night1.md), so other formats keep the whole head.
+/// The cut head is a second copy of its rows (~143 MB for the GGUF's Q8_0 head).
+fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, vocab: usize, env: Option<usize>) -> Result<Option<(LinearWeight, Vec<u32>)>> {
+    let is_gguf = matches!(lm_head, LinearWeight::Gguf { .. });
+    let (lim, src) = match env {
+        Some(n) => (n, format!("SQUATCHSERVE_MTP_VOCAB={n}")),
+        None if is_gguf => (GGUF_MTP_VOCAB, format!("the GGUF default MTP head cut ({GGUF_MTP_VOCAB})")),
+        None => return Ok(None),
+    };
+    if lim == 0 {
         return Ok(None);
     }
-    let rows = lim + tail;
-    let t = be.zeros(DType::BF16, &[rows, w.cols()])?;
-    be.copy_rows(&t, 0, w, 0, lim)?;
-    be.copy_rows(&t, lim, w, vocab - tail, tail)?;
-    let map = (0..lim as u32).chain((vocab - tail) as u32..vocab as u32).collect();
-    Ok(Some((LinearWeight::Bf16(t), map)))
+    // a speed-up only: if the head can't be cut (format, size or memory), draft with the whole head
+    match crate::dflash::sub_head(be, lm_head, vocab, lim) {
+        Ok(Some(h)) => Ok(Some(h)),
+        Ok(None) => {
+            eprintln!("squatchserve: {src}: the MTP head uses the whole output head (this head can't be cut to that size)");
+            Ok(None)
+        }
+        Err(e) => {
+            eprintln!("squatchserve: {src}: cutting the MTP head failed ({e}); using the whole output head");
+            Ok(None)
+        }
+    }
 }
 
 struct Loader<'a> {
@@ -1210,10 +1238,11 @@ impl Model {
         let final_hc = l.hyper("model.language_model.hyper_connection_mixer", false)?;
         let lm_head = l.linear("lm_head", cfg.vocab_size, d)?;
         let has_mtp = |ck: &Checkpoint, l: &Loader| ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales");
+        let mtp_vocab = if opts.load_mtp { mtp_vocab_env()? } else { None };
         let mtp = if !opts.load_mtp {
             None
         } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
-            Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)?)
+            Some(load_mtp(&l, cfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size, mtp_vocab)?)?)
         } else if let Some(mdir) = &opts.mtp_dir {
             // the head from another checkpoint of the same model (same
             // sizes). It is a speed-up only: if it doesn't fit this model,
@@ -1238,7 +1267,7 @@ impl Model {
                 if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
                     return Err(Error::model("no MTP head in that checkpoint"));
                 }
-                load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size)?)
+                load_mtp(&ml, mcfg.mtp_layers, draft_head(be, &lm_head, cfg.vocab_size, mtp_vocab)?)
             };
             match from_dir() {
                 Ok(m) => Some(m),
