@@ -410,7 +410,8 @@ impl Dumper {
 
 /// The MTP draft head's vocabulary: by default the whole vocabulary (the
 /// lm_head itself). SQUATCHSERVE_MTP_VOCAB=N keeps only token ids below N
-/// plus the last 320 (the special tokens): cheaper drafts, but on the
+/// plus the last 320 (the special tokens; a non-bf16 head: N rounded up to
+/// 128 plus the last 384, as `dflash::sub_head` cuts): cheaper drafts, but on the
 /// reference prompts 65,536 lost more accepted drafts than it saved time
 /// (see ~/reports/cuda-speed-night1.md).
 ///
@@ -429,7 +430,15 @@ fn draft_head(be: &dyn Backend, lm_head: &LinearWeight, draft: Option<&LinearWei
         return Ok(Some((dw.clone(), (0..vocab as u32).collect())));
     }
     let tail = 320.min(vocab);
-    let LinearWeight::Bf16(w) = lm_head else { return Ok(None) };
+    let LinearWeight::Bf16(w) = lm_head else {
+        // an FP8, NVFP4 or int8 head (and GGUF / MLX ones) is cut by rows as the DFlash2
+        // drafter cuts it (`dflash::sub_head`: the first N ids rounded up to 128, plus the last
+        // 384); a format it can't cut keeps the whole head
+        if lim > 0 {
+            return crate::dflash::sub_head(be, lm_head, vocab, lim);
+        }
+        return Ok(None);
+    };
     if lim == 0 || lim + tail >= vocab {
         return Ok(None);
     }
