@@ -805,6 +805,7 @@ impl CudaBackend {
                 let r = cuGraphInstantiateWithFlags(&mut exec, graph, 0);
                 if r != 0 {
                     cuGraphDestroy(graph);
+                    g.broken = true;
                     return check(r, "graph instantiate");
                 }
                 g.execs[slot] = exec;
@@ -812,6 +813,9 @@ impl CudaBackend {
             g.graphs += 1;
             let r = cuGraphLaunch(g.execs[slot], self.h.stream);
             cuGraphDestroy(graph);
+            if r != 0 {
+                g.broken = true;
+            }
             check(r, "graph launch")?;
         }
         g.chunk += 1;
@@ -1392,7 +1396,8 @@ impl Drop for CudaBackend {
     fn drop(&mut self) {
         // graphs: run or drop what is recorded, drain the stream, then free
         // what waited for it and the cached graphs
-        if let Ok(mut g) = self.graph.lock() {
+        {
+            let mut g = self.graph.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: handles created in `new`; nothing else uses this backend now.
             unsafe {
                 cuCtxSetCurrent(self.h.ctx);
