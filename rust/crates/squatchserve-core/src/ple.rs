@@ -407,12 +407,15 @@ pub enum PlePrefetch {
     /// Only while free memory ([`mem_available`]: MemAvailable on Linux,
     /// free + inactive pages on macOS) stays at least what is left to read
     /// plus the spare memory [`prefetch_headroom`] keeps; checked again
-    /// before every shard. On
-    /// Linux MemAvailable counts page cache (the table's own pages too) as
-    /// free, so what stops it is other programs taking memory, e.g. a second
-    /// model being loaded; on macOS the table's pages turn active as they
-    /// are read and stop counting. The default: it can't push a busy machine into
-    /// swap or out of memory.
+    /// before every shard. On Linux MemAvailable counts page cache (the
+    /// table's own pages too) as free, so what stops it is other programs
+    /// taking memory, e.g. a second model being loaded; on macOS the table's
+    /// pages turn active as they are read and stop counting. On macOS the
+    /// model's whole size also counts as used, read yet or not
+    /// ([`room_for_table`]); the margin must cover what is allocated after
+    /// the check (a DFlash2 drafter, the KV cache).
+    ///
+    /// The default: it can't push a busy machine into swap or out of memory.
     Auto,
     /// Always read the whole table (the old behaviour).
     Always,
@@ -524,6 +527,42 @@ pub fn fits(available: Option<u64>, still_to_read: u64, headroom: u64) -> bool {
     available.is_some_and(|a| a >= still_to_read.saturating_add(headroom))
 }
 
+/// Whether a tensor counts towards the model's size for [`room_for_table`]:
+/// every weight but the n-gram table (prefetched separately) and the vision
+/// tower (never loaded).
+pub fn is_model_weight(name: &str) -> bool {
+    !name.contains("ngram_embedding") && !name.starts_with("vision_tower.") && !name.starts_with("model.visual.")
+}
+
+/// `Auto`'s rule for a model of `model_bytes` (its weights, without the
+/// table): [`plenty_of_memory`], and on macOS also [`fits_whole_model`].
+/// The weights are mapped from disk and fill in as they are first read, so
+/// right after loading most of them still count as free memory; the second
+/// check counts all of them as used. Linux: [`plenty_of_memory`] only, as
+/// before.
+pub fn room_for_table(model_bytes: u64, still_to_read: u64) -> bool {
+    if !plenty_of_memory(mem_available(), still_to_read) {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        fits_whole_model(mem_total(), mem_committed(), model_bytes, still_to_read, prefetch_headroom())
+    } else {
+        true
+    }
+}
+
+/// The table's bytes still to read fit in what is left of `total` after the
+/// memory nothing can drop (`committed`: wired, anonymous and compressed
+/// pages), the model's whole size (read yet or not) and `headroom`. Cached
+/// file pages, the model's own included, count as reclaimable, so nothing is
+/// counted twice. Unknown memory counts as not enough.
+pub fn fits_whole_model(total: Option<u64>, committed: Option<u64>, model_bytes: u64, still_to_read: u64, headroom: u64) -> bool {
+    match (total, committed) {
+        (Some(t), Some(c)) => t.saturating_sub(c).saturating_sub(model_bytes).saturating_sub(headroom) >= still_to_read,
+        _ => false,
+    }
+}
+
 /// MemAvailable from /proc/meminfo, in bytes (None where there is none).
 #[cfg(not(target_os = "macos"))]
 pub fn mem_available() -> Option<u64> {
@@ -540,6 +579,29 @@ pub fn mem_available() -> Option<u64> {
 /// call fails.
 #[cfg(target_os = "macos")]
 pub fn mem_available() -> Option<u64> {
+    let (stats, page) = vm_stats()?;
+    Some(pages_to_bytes(stats.free_count, stats.inactive_count, page))
+}
+
+/// Memory nothing can simply drop, in bytes: wired + anonymous + compressed
+/// pages (vm_stat's "wired down", "Anonymous pages" and "occupied by
+/// compressor" lines). macOS only; None elsewhere, where nothing uses it.
+pub fn mem_committed() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let (s, page) = vm_stats()?;
+        let pages = s.wire_count as u64 + s.internal_page_count as u64 + s.compressor_page_count as u64;
+        Some(pages.saturating_mul(page))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// host_statistics64's page counts and the page size.
+#[cfg(target_os = "macos")]
+fn vm_stats() -> Option<(libc::vm_statistics64, u64)> {
     use std::sync::OnceLock;
     // One host port for the whole run: each mach_host_self() adds a send right.
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
@@ -560,7 +622,7 @@ pub fn mem_available() -> Option<u64> {
     if page <= 0 {
         return None;
     }
-    Some(pages_to_bytes(stats.free_count, stats.inactive_count, page as u64))
+    Some((stats, page as u64))
 }
 
 /// (free + inactive) pages in bytes, without overflowing.
@@ -611,6 +673,52 @@ mod tests {
         assert_eq!(headroom_for_machine(Some(128 * G)), 16 * G);
         assert_eq!(headroom_for_machine(Some(512 * G)), PREFETCH_HEADROOM);
         assert_eq!(headroom_for_machine(None), PREFETCH_HEADROOM);
+    }
+
+    #[test]
+    fn whole_model_counts_as_used() {
+        const G: u64 = 1 << 30;
+        let gib = |x: f64| (x * G as f64) as u64;
+        let total = Some(64 * G);
+        let committed = Some(gib(7.5)); // wired + anonymous + compressed, measured with the 4-bit engine live
+        let h = headroom_for_machine(total);
+        // the 56 GB FP8 test model (35.3 GiB of weights + 0.85 MTP, what the
+        // loader counts) and its 19.1 GiB table: refused on 64 GB, though right
+        // after mapping ~31 GiB counted as free and the old rule loaded it
+        // (and the Mac thrashed)
+        assert!(fits(Some(gib(30.9)), gib(19.1), h));
+        assert!(!fits_whole_model(total, committed, gib(35.3 + 0.85), gib(19.1), h));
+        // and with only the wired memory this Mac always has (2.7 GiB)
+        assert!(!fits_whole_model(total, Some(gib(2.7)), gib(35.3 + 0.85), gib(19.1), h));
+        // the live 4-bit model (20.9 GiB + 0.85 MTP from the FP8 folder) and
+        // its 10.7 GiB table: allowed (the DFlash2 drafter, 0.74 GiB, loads
+        // later and comes out of the margin)
+        assert!(fits_whole_model(total, committed, gib(20.9 + 0.85), gib(10.7), h));
+        // unknown memory refuses
+        assert!(!fits_whole_model(None, committed, 0, 1, h));
+        assert!(!fits_whole_model(total, None, 0, 1, h));
+        // a model bigger than the machine doesn't wrap round
+        assert!(!fits_whole_model(total, committed, 200 * G, 1, h));
+    }
+
+    #[test]
+    fn model_weights_leave_out_table_and_vision() {
+        // names as the 4-bit MLX and FP8 folders have them
+        assert!(is_model_weight("model.layers.3.mlp.switch_mlp.gate_proj.weight"));
+        assert!(is_model_weight("model.language_model.layers.3.self_attn.q_proj.weight"));
+        assert!(is_model_weight("mtp.layers.0.mlp.experts.0.down_proj.weight"));
+        assert!(is_model_weight("lm_head.weight"));
+        assert!(!is_model_weight("model.layers.1.ple.ple_embedding.ngram_embedding.7.weight"));
+        assert!(!is_model_weight("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.0.weight"));
+        assert!(!is_model_weight("vision_tower.blocks.0.attn.qkv.weight"));
+        assert!(!is_model_weight("model.visual.blocks.0.attn.qkv.weight"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mem_committed_reads_this_mac() {
+        let c = mem_committed().expect("host_statistics64");
+        assert!(c > 0 && c <= mem_total().unwrap(), "{c}");
     }
 
     #[test]

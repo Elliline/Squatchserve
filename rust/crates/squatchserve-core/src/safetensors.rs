@@ -335,6 +335,11 @@ impl Checkpoint {
         self.entries.keys()
     }
 
+    /// The bytes of the tensors whose names pass `keep`.
+    pub fn bytes_where(&self, keep: impl Fn(&str) -> bool) -> u64 {
+        self.entries.iter().filter(|(n, _)| keep(n)).map(|(_, e)| (e.end - e.start) as u64).sum()
+    }
+
     pub fn get(&self, name: &str) -> Result<TensorView> {
         let e = self.entries.get(name).ok_or_else(|| Error::model(format!("the checkpoint has no tensor {name}")))?;
         Ok(TensorView {

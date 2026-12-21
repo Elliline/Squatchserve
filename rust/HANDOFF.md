@@ -319,7 +319,13 @@ does it only while free memory (`MemAvailable` on Linux, free + inactive
 pages on macOS) stays at least the rest of the table plus a spare margin:
 30 GB on Linux; on macOS an eighth of the Mac's memory, from 8 GB up to 30 GB
 (8 GB on a 64 GB Studio). `SQUATCHSERVE_PLE_HEADROOM_GB` sets the margin
-(GiB, 0-1024) anywhere. It is checked again before each of the 128 shards; otherwise the rows are
+(GiB, 0-1024) anywhere. On macOS the table must also fit in the Mac's
+memory after the memory nothing can drop (wired, anonymous, compressed), the
+model's whole size (its weights are mapped and fill in as they are read, so
+right after loading they still look free) and the margin; the margin also
+has to cover what is allocated after the check (a DFlash2 drafter, the KV
+cache), and `SQUATCHSERVE_PLE_HEADROOM_GB=0` leaves nothing for it. It is checked
+again before each of the 128 shards; otherwise the rows are
 read from disk the first time they're needed. `on` always reads it (the
 old behaviour), `off` never does. The pages are ordinary reclaimable cache
 either way.

@@ -14,7 +14,7 @@ use crate::backend::*;
 use crate::numerics::{bf16_to_f32, quantize_fp8_block};
 use crate::config::{LayerKind, Qwen4Config};
 use crate::error::{Error, Result};
-use crate::ple::{mem_available, plenty_of_memory, prefetch_headroom, NgramTable, PlePrefetch};
+use crate::ple::{mem_available, prefetch_headroom, room_for_table, NgramTable, PlePrefetch};
 use crate::safetensors::{Checkpoint, StDtype, TensorView};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1346,6 +1346,8 @@ impl Model {
         let draft_lm = if ck.contains(&l.name("draft_head.weight")) { Some(l.linear_exact("draft_head", cfg.vocab_size, d)?) } else { None };
         let has_mtp = |ck: &Checkpoint, l: &Loader| ck.contains(&l.name("mtp.fc_embedding.weight")) || ck.contains("mtp.fc_embedding.scales");
         let mtp_vocab = if opts.load_mtp { mtp_vocab_env()? } else { None };
+        // bytes of an MTP head loaded from another folder (for the prefetch rule)
+        let mtp_dir_bytes = std::cell::Cell::new(0u64);
         let mtp = if !opts.load_mtp {
             None
         } else if cfg.mtp_layers > 0 && has_mtp(&ck, &l) {
@@ -1356,6 +1358,7 @@ impl Model {
                 _ => load_mtp(&l, cfg.mtp_layers, head)?,
             })
         } else if let Some(mdir) = &opts.mtp_dir {
+            let mtp_bytes = &mtp_dir_bytes;
             // the head from another checkpoint of the same model (same
             // sizes). It is a speed-up only: if it doesn't fit this model,
             // load without it (no drafting) rather than fail the load.
@@ -1375,6 +1378,7 @@ impl Model {
                     return Err(Error::model("the MTP checkpoint is for a different model"));
                 }
                 let mck = Checkpoint::open_dir(mdir)?;
+                mtp_bytes.set(mck.bytes_where(|n| n.starts_with("mtp.")));
                 let ml = Loader::exact(&mck, be, &mcfg, mdir);
                 if mcfg.mtp_layers == 0 || !has_mtp(&mck, &ml) {
                     return Err(Error::model("no MTP head in that checkpoint"));
@@ -1385,6 +1389,7 @@ impl Model {
                 Ok(m) => Some(m),
                 Err(e) => {
                     eprintln!("warning: MTP head from {} not used ({e}); loading without drafting", mdir.display());
+                    mtp_dir_bytes.set(0);
                     None
                 }
             }
@@ -1401,11 +1406,18 @@ impl Model {
         if !tables.is_empty() && mode != PlePrefetch::Never {
             let total: u64 = tables.iter().map(NgramTable::bytes).sum();
             let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            // The model's weights, all of them whether read yet or not (the
+            // table and the unused vision tower aside), plus an MTP head
+            // from another folder: Auto counts them as used (room_for_table).
+            let model_bytes = ck.bytes_where(crate::ple::is_model_weight) + mtp_dir_bytes.get();
             let free = mem_available();
-            if mode == PlePrefetch::Auto && !plenty_of_memory(free, total) {
+            if mode == PlePrefetch::Auto && !room_for_table(model_bytes, total) {
                 eprintln!(
-                    "ple-prefetch: skipped (auto): {:.1} GB free, needs {:.1} GB table + {:.0} GB spare; rows read from disk on demand",
+                    "ple-prefetch: skipped (auto): {:.1} GB free, {:.1} GB model, {} of {} GB in use and not reclaimable, needs {:.1} GB table + {:.1} GB spare; rows read from disk on demand",
                     gb(free.unwrap_or(0)),
+                    gb(model_bytes),
+                    crate::ple::mem_committed().map_or("unknown".to_string(), |c| format!("{:.1}", gb(c))),
+                    crate::ple::mem_total().map_or("unknown".to_string(), |t| format!("{:.0}", gb(t))),
                     gb(total),
                     gb(prefetch_headroom())
                 );
@@ -1422,14 +1434,14 @@ impl Model {
                     let mut done = 0u64;
                     for t in &tables {
                         let later = total - done - t.bytes();
-                        let read = t.prefetch(|left| mode == PlePrefetch::Always || plenty_of_memory(mem_available(), left + later));
+                        let read = t.prefetch(|left| mode == PlePrefetch::Always || room_for_table(model_bytes, left + later));
                         done += read;
                         if read < t.bytes() {
                             break;
                         }
                     }
                     if done < total {
-                        eprintln!("ple-prefetch: stopped after {:.1} of {:.1} GB: free memory fell below what was left + {:.0} GB spare", gb(done), gb(total), gb(prefetch_headroom()));
+                        eprintln!("ple-prefetch: stopped after {:.1} of {:.1} GB: no room left for the rest + {:.1} GB spare", gb(done), gb(total), gb(prefetch_headroom()));
                     } else {
                         eprintln!(
                             "ple-prefetch: done, {:.1} GB table in memory in {:.1} s; {} GB free now",
