@@ -404,11 +404,13 @@ impl NgramTable {
 /// Whether to read the n-gram table into memory when a model loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlePrefetch {
-    /// Only while free memory (MemAvailable) stays at least what is left to
-    /// read plus [`PREFETCH_HEADROOM`]; checked again before every shard.
-    /// MemAvailable counts page cache (the table's own pages too) as free,
-    /// so what stops it is other programs taking memory, e.g. a second
-    /// model being loaded. The default: it can't push a busy machine into
+    /// Only while free memory ([`mem_available`]: MemAvailable on Linux,
+    /// free + inactive pages on macOS) stays at least what is left to read
+    /// plus [`PREFETCH_HEADROOM`]; checked again before every shard. On
+    /// Linux MemAvailable counts page cache (the table's own pages too) as
+    /// free, so what stops it is other programs taking memory, e.g. a second
+    /// model being loaded; on macOS the table's pages turn active as they
+    /// are read and stop counting. The default: it can't push a busy machine into
     /// swap or out of memory.
     Auto,
     /// Always read the whole table (the old behaviour).
@@ -453,17 +455,54 @@ impl PlePrefetch {
 }
 
 /// `Auto`'s rule: the bytes still to read plus the headroom must be free.
-/// Unknown free memory (no /proc/meminfo) counts as not enough.
+/// Unknown free memory (see `mem_available`) counts as not enough.
 pub fn plenty_of_memory(available: Option<u64>, still_to_read: u64) -> bool {
     available.is_some_and(|a| a >= still_to_read.saturating_add(PREFETCH_HEADROOM))
 }
 
 /// MemAvailable from /proc/meminfo, in bytes (None where there is none).
+#[cfg(not(target_os = "macos"))]
 pub fn mem_available() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
+}
+
+/// Available memory on macOS, in bytes: free pages (which include the
+/// speculative ones) plus inactive pages, from host_statistics64: vm_stat's
+/// "free" + "speculative" + "inactive" lines. Like Linux's MemAvailable this counts memory the kernel
+/// can hand out by dropping or compressing pages nobody is using. None if the
+/// call fails.
+#[cfg(target_os = "macos")]
+pub fn mem_available() -> Option<u64> {
+    use std::sync::OnceLock;
+    // One host port for the whole run: each mach_host_self() adds a send right.
+    static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+    #[allow(deprecated)] // libc points to the mach2 crate; it is the same call
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: stats is a zeroed vm_statistics64 and count is its size in
+    // integer_t units, as HOST_VM_INFO64 expects; the kernel writes at most that.
+    let kr = unsafe { libc::host_statistics64(host, libc::HOST_VM_INFO64, stats.as_mut_ptr().cast(), &mut count) };
+    if kr != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: zeroed is a valid vm_statistics64 (plain integers) and the call succeeded.
+    let stats = unsafe { stats.assume_init() };
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page <= 0 {
+        return None;
+    }
+    Some(pages_to_bytes(stats.free_count, stats.inactive_count, page as u64))
+}
+
+/// (free + inactive) pages in bytes, without overflowing.
+#[cfg(any(target_os = "macos", test))]
+fn pages_to_bytes(free: u32, inactive: u32, page: u64) -> u64 {
+    (free as u64 + inactive as u64).saturating_mul(page)
 }
 
 #[cfg(test)]
@@ -488,6 +527,22 @@ mod tests {
         // near the end only the remaining shards need to fit
         assert!(plenty_of_memory(Some(31 * G), G));
         assert!(!plenty_of_memory(Some(29 * G), 0));
+    }
+
+    #[test]
+    fn pages_to_bytes_adds_and_saturates() {
+        assert_eq!(pages_to_bytes(2, 3, 16384), 5 * 16384);
+        assert_eq!(pages_to_bytes(u32::MAX, u32::MAX, u64::MAX), u64::MAX);
+    }
+
+    // Before the macOS path, mem_available() read /proc/meminfo only, which
+    // macOS doesn't have, so it was always None there and Auto never prefetched.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn mem_available_reads_this_machine() {
+        let a = mem_available().expect("available memory should be readable on macOS and Linux");
+        assert!(a > 0, "available memory read as 0");
+        assert!(a < 1 << 50, "available memory {a} is not believable");
     }
 
     #[test]
