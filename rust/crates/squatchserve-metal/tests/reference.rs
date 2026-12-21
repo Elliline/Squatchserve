@@ -344,7 +344,8 @@ fn gpu_group_choice_matches_the_host() {
 /// and 3 drafts, for a short prompt and one of 3,500 tokens (past 2,048 the
 /// indexer chooses key groups, and rejected drafts can leave half-written
 /// groups behind for the rollback to clean up). Prompts are the reference
-/// conversations' own tokens (varied text, so drafts are often rejected).
+/// conversations' own tokens; the long one ends on a question its earlier
+/// text doesn't answer, so the reply is new text and drafts get rejected.
 ///   SQUATCHSERVE_MODEL_DIR=<FP8 folder> (or an MLX folder with
 ///   SQUATCHSERVE_MTP_DIR=<FP8 folder>) cargo test --release -p squatchserve-metal -- --ignored mtp
 #[test]
@@ -360,20 +361,30 @@ fn mtp_drafting_matches_plain_greedy() {
     assert!(engine.model.mtp.is_some(), "no MTP head (set SQUATCHSERVE_MTP_DIR for MLX files)");
     let r = Reference::load(&reference_dir()).expect("reference");
     let short = r.prompts.iter().find(|p| p.id == "prose").expect("prose prompt").prompt_ids.clone();
+    // The long prompt is the other reference conversations (not prose: its
+    // answer must not be in the context), cut to make room for the prose
+    // question at the end, so the reply is new text. Ending on repeated
+    // conversations let the reply copy them and one MTP draft guess every
+    // token, so no draft was rejected and rollback went untested.
+    assert!(short.len() < 3500, "the prose prompt is {} tokens", short.len());
+    let fill = 3500 - short.len();
     let mut long = Vec::new();
-    while long.len() < 3500 {
-        for p in &r.prompts {
+    while long.len() < fill {
+        for p in r.prompts.iter().filter(|p| p.id != "prose") {
             long.extend(p.prompt_ids.iter().chain(&p.output_ids));
         }
     }
-    long.truncate(3500);
+    long.truncate(fill);
+    long.extend(&short);
+    assert_eq!(long.len(), 3500);
     squatchserve_core::spec_check::greedy_drafting_matches_plain(&engine, &[("short", short), ("3,500 tokens", long)], 96).unwrap();
 }
 
 /// MTP with 4-7 drafts a step (possible on Metal since `invariant_rows` is
 /// 8, through SQUATCHSERVE_MTP) gives exactly the plain greedy tokens, on
-/// the short and 3,500-token prompts of `mtp_drafting_matches_plain_greedy`
-/// (which checks 1-3) and a code prompt. On the Studio MTP's own guesses
+/// a short prompt and 3,500 tokens of the reference conversations repeated
+/// (`mtp_drafting_matches_plain_greedy`, which checks 1-3, ends its long
+/// prompt on a fresh question instead) and a code prompt. On the Studio MTP's own guesses
 /// never chain past about 4 tokens (5-7 drafts keep exactly what 4 do), so
 /// rows 6-8 deciding a step is shown by `dflash2_drafting_matches_plain_greedy`
 /// at blocks 6 and 8 and by `mtp_rollback_restores_state`, not here; this

@@ -14,7 +14,7 @@ use crate::backend::*;
 use crate::numerics::{bf16_to_f32, quantize_fp8_block};
 use crate::config::{LayerKind, Qwen4Config};
 use crate::error::{Error, Result};
-use crate::ple::{mem_available, plenty_of_memory, NgramTable, PlePrefetch, PREFETCH_HEADROOM};
+use crate::ple::{mem_available, plenty_of_memory, prefetch_headroom, NgramTable, PlePrefetch};
 use crate::safetensors::{Checkpoint, StDtype, TensorView};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1401,15 +1401,24 @@ impl Model {
         if !tables.is_empty() && mode != PlePrefetch::Never {
             let total: u64 = tables.iter().map(NgramTable::bytes).sum();
             let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-            if mode == PlePrefetch::Auto && !plenty_of_memory(mem_available(), total) {
+            let free = mem_available();
+            if mode == PlePrefetch::Auto && !plenty_of_memory(free, total) {
                 eprintln!(
                     "ple-prefetch: skipped (auto): {:.1} GB free, needs {:.1} GB table + {:.0} GB spare; rows read from disk on demand",
-                    gb(mem_available().unwrap_or(0)),
+                    gb(free.unwrap_or(0)),
                     gb(total),
-                    gb(PREFETCH_HEADROOM)
+                    gb(prefetch_headroom())
                 );
             } else {
+                let spare = if mode == PlePrefetch::Auto { format!(", {:.1} GB kept spare", gb(prefetch_headroom())) } else { String::new() };
+                eprintln!(
+                    "ple-prefetch: reading the {:.1} GB table into memory ({}): {} GB free{spare}",
+                    gb(total),
+                    mode.name(),
+                    free.map_or("unknown".to_string(), |f| format!("{:.1}", gb(f)))
+                );
                 let _ = std::thread::Builder::new().name("ple-prefetch".into()).spawn(move || {
+                    let started = std::time::Instant::now();
                     let mut done = 0u64;
                     for t in &tables {
                         let later = total - done - t.bytes();
@@ -1420,7 +1429,14 @@ impl Model {
                         }
                     }
                     if done < total {
-                        eprintln!("ple-prefetch: stopped after {:.1} of {:.1} GB: free memory fell below what was left + {:.0} GB spare", gb(done), gb(total), gb(PREFETCH_HEADROOM));
+                        eprintln!("ple-prefetch: stopped after {:.1} of {:.1} GB: free memory fell below what was left + {:.0} GB spare", gb(done), gb(total), gb(prefetch_headroom()));
+                    } else {
+                        eprintln!(
+                            "ple-prefetch: done, {:.1} GB table in memory in {:.1} s; {} GB free now",
+                            gb(total),
+                            started.elapsed().as_secs_f64(),
+                            mem_available().map_or("unknown".to_string(), |f| format!("{:.1}", gb(f)))
+                        );
                     }
                 });
             }

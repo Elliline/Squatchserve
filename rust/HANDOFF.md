@@ -315,8 +315,11 @@ had to be power-cycled. So:
 `SQUATCHSERVE_PLE_PREFETCH` for tests and examples, `LoadOptions::ple_prefetch`
 in code). After loading, the 20.5 GB n-gram table can be read into the page
 cache so decoding never waits on the disk for a row. `auto` (the default)
-does it only while `MemAvailable` stays at least the rest of the table plus
-30 GB, checked again before each of the 128 shards; otherwise the rows are
+does it only while free memory (`MemAvailable` on Linux, free + inactive
+pages on macOS) stays at least the rest of the table plus a spare margin:
+30 GB on Linux; on macOS an eighth of the Mac's memory, from 8 GB up to 30 GB
+(8 GB on a 64 GB Studio). `SQUATCHSERVE_PLE_HEADROOM_GB` sets the margin
+(GiB, 0-1024) anywhere. It is checked again before each of the 128 shards; otherwise the rows are
 read from disk the first time they're needed. `on` always reads it (the
 old behaviour), `off` never does. The pages are ordinary reclaimable cache
 either way.

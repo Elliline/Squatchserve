@@ -406,7 +406,8 @@ impl NgramTable {
 pub enum PlePrefetch {
     /// Only while free memory ([`mem_available`]: MemAvailable on Linux,
     /// free + inactive pages on macOS) stays at least what is left to read
-    /// plus [`PREFETCH_HEADROOM`]; checked again before every shard. On
+    /// plus the spare memory [`prefetch_headroom`] keeps; checked again
+    /// before every shard. On
     /// Linux MemAvailable counts page cache (the table's own pages too) as
     /// free, so what stops it is other programs taking memory, e.g. a second
     /// model being loaded; on macOS the table's pages turn active as they
@@ -419,8 +420,66 @@ pub enum PlePrefetch {
     Never,
 }
 
-/// Free memory to keep spare, beyond the table itself, before `Auto` reads it.
+/// Free memory to keep spare, beyond the table itself, before `Auto` reads
+/// it: the default everywhere but macOS, and the most macOS keeps.
 pub const PREFETCH_HEADROOM: u64 = 30 << 30;
+
+/// The least macOS keeps spare, however small the machine.
+pub const MAC_MIN_HEADROOM: u64 = 8 << 30;
+
+/// The spare memory `Auto` keeps on a Mac with `total` bytes of memory: an
+/// eighth of it, from [`MAC_MIN_HEADROOM`] up to [`PREFETCH_HEADROOM`]. A
+/// 64 GB Mac keeps 8 GB, a 128 GB one 16 GB, 240 GB and up 30 GB. Unknown
+/// memory keeps the full [`PREFETCH_HEADROOM`].
+pub fn headroom_for_machine(total: Option<u64>) -> u64 {
+    match total {
+        Some(t) => (t / 8).clamp(MAC_MIN_HEADROOM, PREFETCH_HEADROOM),
+        None => PREFETCH_HEADROOM,
+    }
+}
+
+/// SQUATCHSERVE_PLE_HEADROOM_GB as bytes: a number of GiB from 0 to 1024.
+/// None for anything else.
+fn parse_headroom_gb(v: &str) -> Option<u64> {
+    let gb: f64 = v.trim().parse().ok()?;
+    (gb.is_finite() && (0.0..=1024.0).contains(&gb)).then(|| (gb * (1u64 << 30) as f64) as u64)
+}
+
+/// The spare memory `Auto` keeps beyond the table: SQUATCHSERVE_PLE_HEADROOM_GB
+/// if set (GiB), else on macOS [`headroom_for_machine`] of this Mac's memory,
+/// else [`PREFETCH_HEADROOM`] (Linux and the rest: unchanged). Worked out once.
+pub fn prefetch_headroom() -> u64 {
+    use std::sync::OnceLock;
+    static HEADROOM: OnceLock<u64> = OnceLock::new();
+    *HEADROOM.get_or_init(|| {
+        let default = if cfg!(target_os = "macos") { headroom_for_machine(mem_total()) } else { PREFETCH_HEADROOM };
+        match std::env::var("SQUATCHSERVE_PLE_HEADROOM_GB") {
+            Err(_) => default,
+            Ok(v) => parse_headroom_gb(&v).unwrap_or_else(|| {
+                eprintln!("SQUATCHSERVE_PLE_HEADROOM_GB={v:?} not understood (GiB, 0 to 1024): using the default");
+                default
+            }),
+        }
+    })
+}
+
+/// This machine's memory in bytes (hw.memsize on macOS; None elsewhere,
+/// where nothing uses it).
+pub fn mem_total() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut v: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: the name is NUL-terminated, v is a u64 and len its size, as
+        // hw.memsize (a 64-bit integer) needs; no new value is set.
+        let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut v as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+        (r == 0 && len == std::mem::size_of::<u64>() && v > 0).then_some(v)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
 
 impl PlePrefetch {
     /// `auto`, `on`/`always`/`1`, `off`/`never`/`0`.
@@ -454,10 +513,15 @@ impl PlePrefetch {
     }
 }
 
-/// `Auto`'s rule: the bytes still to read plus the headroom must be free.
-/// Unknown free memory (see `mem_available`) counts as not enough.
+/// `Auto`'s rule: the bytes still to read plus [`prefetch_headroom`] must be
+/// free. Unknown free memory (see `mem_available`) counts as not enough.
 pub fn plenty_of_memory(available: Option<u64>, still_to_read: u64) -> bool {
-    available.is_some_and(|a| a >= still_to_read.saturating_add(PREFETCH_HEADROOM))
+    fits(available, still_to_read, prefetch_headroom())
+}
+
+/// `available` covers `still_to_read` plus `headroom`.
+pub fn fits(available: Option<u64>, still_to_read: u64, headroom: u64) -> bool {
+    available.is_some_and(|a| a >= still_to_read.saturating_add(headroom))
 }
 
 /// MemAvailable from /proc/meminfo, in bytes (None where there is none).
@@ -521,12 +585,50 @@ mod tests {
     #[test]
     fn auto_prefetch_needs_table_plus_headroom() {
         const G: u64 = 1 << 30;
-        assert!(!plenty_of_memory(None, 20 * G));
-        assert!(!plenty_of_memory(Some(49 * G), 20 * G));
-        assert!(plenty_of_memory(Some(50 * G), 20 * G));
+        let h = PREFETCH_HEADROOM;
+        assert!(!fits(None, 20 * G, h));
+        assert!(!fits(Some(49 * G), 20 * G, h));
+        assert!(fits(Some(50 * G), 20 * G, h));
         // near the end only the remaining shards need to fit
-        assert!(plenty_of_memory(Some(31 * G), G));
-        assert!(!plenty_of_memory(Some(29 * G), 0));
+        assert!(fits(Some(31 * G), G, h));
+        assert!(!fits(Some(29 * G), 0, h));
+    }
+
+    #[test]
+    fn mac_headroom_sized_to_the_machine() {
+        const G: u64 = 1 << 30;
+        let table = 10.7 * G as f64;
+        let table = table as u64;
+        // 64 GB Mac, ~34 GB free with the model loaded: the 10.7 GB table loads
+        // (the old flat 30 GB refused it).
+        assert_eq!(headroom_for_machine(Some(64 * G)), 8 * G);
+        assert!(fits(Some(34 * G), table, headroom_for_machine(Some(64 * G))));
+        assert!(!fits(Some(34 * G), table, PREFETCH_HEADROOM));
+        // small boxes still refuse: 16 GB can't have 18.7 GB free, 24 GB with 14 free
+        assert!(!fits(Some(12 * G), table, headroom_for_machine(Some(16 * G))));
+        assert!(!fits(Some(14 * G), table, headroom_for_machine(Some(24 * G))));
+        // bigger Macs keep more, never more than the old 30 GB; unknown keeps 30
+        assert_eq!(headroom_for_machine(Some(128 * G)), 16 * G);
+        assert_eq!(headroom_for_machine(Some(512 * G)), PREFETCH_HEADROOM);
+        assert_eq!(headroom_for_machine(None), PREFETCH_HEADROOM);
+    }
+
+    #[test]
+    fn headroom_setting_parses() {
+        const G: u64 = 1 << 30;
+        assert_eq!(parse_headroom_gb("12"), Some(12 * G));
+        assert_eq!(parse_headroom_gb(" 0.5 "), Some(G / 2));
+        assert_eq!(parse_headroom_gb("0"), Some(0));
+        for bad in ["", "-1", "nan", "inf", "2000", "lots"] {
+            assert_eq!(parse_headroom_gb(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mem_total_reads_this_mac() {
+        let t = mem_total().expect("hw.memsize");
+        assert!(t >= 1 << 30 && t < 1 << 50, "{t}");
     }
 
     #[test]
