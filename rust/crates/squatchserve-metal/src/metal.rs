@@ -29,7 +29,13 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 30] = [
+const EXTRA_KERNELS: [&str; 36] = [
+    "moe_gate_up_aff4_r4",
+    "moe_gate_up_aff8_r4",
+    "moe_down_comb4_r4",
+    "moe_down_comb5_r4",
+    "moe_down_comb6_r4",
+    "moe_down_comb8_r4",
     "gemv_affv4_2",
     "gemv_affv4_4",
     "gemv_affv8_2",
@@ -289,6 +295,8 @@ pub struct MetalBackend {
     /// kernels (`gemv_affv`, the same bits); `SQUATCHSERVE_GEMV_LEAN=0`
     /// goes back to `gemv_aff` for them.
     gemv_lean: std::sync::atomic::AtomicBool,
+    /// Decode expert kernels with the earlier 4 rows per simdgroup (tests).
+    moe_rows4: std::sync::atomic::AtomicBool,
     /// Which buffer arguments each kernel writes (bit i = buffer(i)), read
     /// from the kernel source: the concurrent encoder's dependency tracking.
     writes: HashMap<&'static str, u32>,
@@ -450,6 +458,7 @@ impl MetalBackend {
                     prompt_topk: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_PROMPT_TOPK").map_or(true, |v| v.trim() != "0")),
                     wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
                     gemv_lean: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_GEMV_LEAN").map(|v| v.trim() != "0").unwrap_or(true)),
+                    moe_rows4: std::sync::atomic::AtomicBool::new(false),
                     // 1 row group per threadgroup: fastest on the Mac Studio (studio-speed-5:
                     // plain 95.0 -> 96.2 tok/s); every row's arithmetic is the same either way
                     gemv_rows: std::sync::atomic::AtomicUsize::new(std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1)),
@@ -479,6 +488,12 @@ impl MetalBackend {
     /// (tests and benchmarks compare them with `gemv_aff`).
     pub fn set_gemv_lean(&self, on: bool) {
         self.gemv_lean.store(on, Ordering::Relaxed);
+    }
+
+    /// Rows per simdgroup in the decode expert kernels: 1 (the default) or
+    /// the earlier 4 (tests compare them bit for bit). Other values mean 1.
+    pub fn set_moe_rows(&self, rows: usize) {
+        self.moe_rows4.store(rows == 4, Ordering::Relaxed);
     }
 
     /// Row groups per threadgroup in the affine matrix-vector kernels
@@ -1159,8 +1174,8 @@ impl MetalBackend {
         Ok(Some(out))
     }
 
-    /// Decoding with MLX affine experts: gate/up (4 rows per simdgroup), then
-    /// down with the weighted combine fused in. Route i reads row `toks[i]` of
+    /// Decoding with MLX affine experts: gate/up, then down with the weighted
+    /// combine fused in, 1 row per simdgroup (4 with `set_moe_rows`). Route i reads row `toks[i]` of
     /// x, expert `exps[i]`, weight `wts[i]`; token t's routes in slot order
     /// are `tok_routes[tok_off[t]..tok_off[t+1]]`. Ok(false): shapes these
     /// kernels don't take (the caller uses the general ones).
@@ -1197,15 +1212,19 @@ impl MetalBackend {
         let n = tok_off.len() - 1;
         let (inter, d) = (pe.inter, pe.hidden);
         let ints = [i32_of(inter, "inter")?, i32_of(d, "hidden")?, gs, i32_of(ne, "experts")?, 4];
+        // rows per simdgroup: 1 (faster on the M5 Max), or the earlier 4 for
+        // tests (`set_moe_rows`); every row's arithmetic is the same
+        let rows = if self.moe_rows4.load(Ordering::Relaxed) { 4 } else { 1 };
+        let (gate_up, down) = if rows == 4 { (format!("{gate_up}_r4"), format!("{down}_r4")) } else { (gate_up.to_string(), down.to_string()) };
         let a = self.alloc(rn * inter * 2, false)?;
-        self.dispatch(r, gate_up, &[B::M(&a), B::T(x), toks, exps.clone(), B::M(&pe.table)], &ints, &[], (inter.div_ceil(16), rn), 128, &pe.resources)?;
+        self.dispatch(r, &gate_up, &[B::M(&a), B::T(x), toks, exps.clone(), B::M(&pe.table)], &ints, &[], (inter.div_ceil(rows * 4), rn), 128, &pe.resources)?;
         self.dispatch(
             r,
-            down,
+            &down,
             &[B::T(out), B::M(&a), B::H(bytes_of(tok_off)), B::H(bytes_of(tok_routes)), wts, exps, B::M(&pe.table)],
             &ints[..4],
             &[],
-            (d.div_ceil(4), n),
+            (d.div_ceil(rows), n),
             256,
             &pe.resources,
         )?;

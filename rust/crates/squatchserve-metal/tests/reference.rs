@@ -993,3 +993,48 @@ fn lean_multi_row_kernels_match_gemv_aff() {
     be.set_gemv_rows(1);
     assert_eq!(cases, shapes.len() * 8 * 2 * 3);
 }
+
+/// The decode expert kernels at 1 row per simdgroup (the default) against
+/// the earlier 4 rows, value by value: bit for bit for 1 to 17 tokens and
+/// every gate/up and down bit width they take (the kernels take only sizes
+/// that are multiples of 512, so every row group is full).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn decode_experts_one_row_per_simdgroup_match_four() {
+    use squatchserve_core::backend::*;
+    use squatchserve_core::numerics::f32_to_bf16_bits;
+    let be = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    // SQUATCHSERVE_GEMV_SIMPLE would send both runs to the general kernels
+    be.gemv_simple.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut seed = 91u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let bits_of = |t: &Tensor| -> Vec<u16> { be.to_host_f32(t).unwrap().iter().map(|&v| f32_to_bf16_bits(v)).collect() };
+    let mut cases = 0;
+    for (inter, hid, bgu, bd) in [(512usize, 2048usize, 4usize, 5usize), (1024, 512, 8, 8), (512, 1536, 4, 4), (1536, 1024, 8, 6)] {
+        let (ne, group, k) = (16usize, 64usize, 6usize);
+        let host: Vec<_> = (0..ne).map(|_| (affine_host(&mut next, inter, hid, bgu, group), affine_host(&mut next, inter, hid, bgu, group), affine_host(&mut next, hid, inter, bd, group))).collect();
+        let experts = host
+            .iter()
+            .map(|(g, u, d)| Expert { gate: affine_upload(&be, g, inter, hid, bgu, group), up: affine_upload(&be, u, inter, hid, bgu, group), down: affine_upload(&be, d, hid, inter, bd, group) })
+            .collect();
+        let set = be.prepare_experts(experts).unwrap();
+        assert!(set.packed.is_some(), "the experts weren't packed for the GPU kernels");
+        for n in [1usize, 2, 3, 8, 17] {
+            let xs: Vec<u16> = (0..n * hid).map(|_| f32_to_bf16_bits((next() % 2000) as f32 / 1000.0 - 1.0)).collect();
+            let lg: Vec<u16> = (0..n * ne).map(|_| f32_to_bf16_bits((next() % 4000) as f32 / 1000.0 - 2.0)).collect();
+            let x = be.upload(HostData::Bf16(&xs), &[n, hid]).unwrap();
+            let logits = be.upload(HostData::Bf16(&lg), &[n, ne]).unwrap();
+            be.set_moe_rows(4);
+            let old = bits_of(&be.moe_routed(&x, &logits, &set, k, true).unwrap());
+            be.set_moe_rows(1);
+            let new = bits_of(&be.moe_routed(&x, &logits, &set, k, true).unwrap());
+            assert!(new.iter().any(|&v| v != 0), "all zero output ({inter}x{hid}, {n} tokens)");
+            assert_eq!(old, new, "1 row per simdgroup differs from 4: {inter}x{hid} {bgu}/{bd}-bit, {n} tokens");
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 4 * 5);
+}

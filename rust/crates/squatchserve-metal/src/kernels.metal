@@ -790,28 +790,31 @@ inline void aff_load16(device const uint* w, device const ushort* s, device cons
     }
 }
 
-// Gate and up of one route: a[r, row] = rb(rb(silu(rb(g))) * rb(u)), 4 rows
-// per simdgroup. Grid (ceil(inter/(4·G)), routes), 32·G threads.
+// Gate and up of one route: a[r, row] = rb(rb(silu(rb(g))) * rb(u)), R rows
+// per simdgroup. Grid (ceil(inter/(R·G)), routes), 32·G threads. Decoding uses
+// R = 1 (on the M5 Max more simdgroups in flight beat 4 rows each: plain
+// 95.5 -> 97.2 tok/s); each row's arithmetic is the same for every R, and the
+// _r4 instantiations (the earlier 4 rows) are kept for the tests.
 // I: inter, hidden, gs, experts, G
-template <int BITS>
+template <int BITS, int R>
 kernel void moe_gate_up_aff(device ushort* a [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* rtok [[buffer(2)]],
                             device const uint* rexp [[buffer(3)]], device const ExpertAffine* ea [[buffer(4)]], IP,
                             uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     const int inter = I[0], hidden = I[1], G = I[4];
     const uint gsh = ctz(uint(I[2]));
-    const int row0 = (int(tg.x) * G + int(sg)) * AF_R;
+    const int row0 = (int(tg.x) * G + int(sg)) * R;
     if (row0 >= inter) return;
     const int r = tg.y;
     device const ExpertAffine& e = ea[min(rexp[r], uint(I[3] - 1))];
     device const ushort* xr = x + (ulong)rtok[r] * hidden;
-    int rows[AF_R];
-    for (int q = 0; q < AF_R; q++) rows[q] = min(row0 + q, inter - 1);
-    float ag[AF_R], au[AF_R];
-    for (int q = 0; q < AF_R; q++) ag[q] = au[q] = 0.0f;
+    int rows[R];
+    for (int q = 0; q < R; q++) rows[q] = min(row0 + q, inter - 1);
+    float ag[R], au[R];
+    for (int q = 0; q < R; q++) ag[q] = au[q] = 0.0f;
     for (int c = int(lane) * 16; c < hidden; c += 512) {
         float xv[16];
         for (int i = 0; i < 16; i++) xv[i] = b2f(xr[c + i]);
-        for (int q = 0; q < AF_R; q++) {
+        for (int q = 0; q < R; q++) {
             float gv[16], uv[16];
             aff_load16<BITS>(e.gw, e.gs, e.gb, uint(hidden), gsh, uint(rows[q]), uint(c), gv);
             aff_load16<BITS>(e.uw, e.us, e.ub, uint(hidden), gsh, uint(rows[q]), uint(c), uv);
@@ -826,42 +829,44 @@ kernel void moe_gate_up_aff(device ushort* a [[buffer(0)]], device const ushort*
             }
         }
     }
-    for (int q = 0; q < AF_R; q++) {
+    for (int q = 0; q < R; q++) {
         float g = simd_sum(ag[q]), u = simd_sum(au[q]);
         if (lane == 0 && row0 + q < inter) a[(ulong)r * inter + row0 + q] = f2b(rb(silu_f(rb(g))) * rb(u));
     }
 }
-template [[host_name("moe_gate_up_aff4")]] kernel void moe_gate_up_aff<4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
-template [[host_name("moe_gate_up_aff8")]] kernel void moe_gate_up_aff<8>(device ushort*, device const ushort*, device const uint*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_gate_up_aff4")]] kernel void moe_gate_up_aff<4, 1>(device ushort*, device const ushort*, device const uint*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_gate_up_aff4_r4")]] kernel void moe_gate_up_aff<4, 4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_gate_up_aff8")]] kernel void moe_gate_up_aff<8, 1>(device ushort*, device const ushort*, device const uint*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_gate_up_aff8_r4")]] kernel void moe_gate_up_aff<8, 4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
 
 // Down and combine for one token: out[t, row] = rb(Σ over the token's routes,
 // in slot order, of rb(rb(a[r] · down[row]) · w[r])), the same arithmetic as
-// moe_down then moe_combine. Simdgroup j takes routes j, j+8 (k <= 16), 4 rows
+// moe_down then moe_combine. Simdgroup j takes routes j, j+8 (k <= 16), R rows
 // each; the per-route values meet in threadgroup memory and are added in slot
-// order. Grid (ceil(hidden/4), tokens), 256 threads.
+// order. Grid (ceil(hidden/R), tokens), 256 threads.
 // I: inter, hidden, gs, experts
-template <int BITS>
+template <int BITS, int R>
 kernel void moe_down_comb(device ushort* out [[buffer(0)]], device const ushort* a [[buffer(1)]], device const uint* tok_off [[buffer(2)]],
                           device const uint* tok_routes [[buffer(3)]], device const float* wts [[buffer(4)]], device const uint* rexp [[buffer(5)]],
                           device const ExpertAffine* ea [[buffer(6)]], IP,
                           uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float red[16 * AF_R];
+    threadgroup float red[16 * R];
     const int inter = I[0], hidden = I[1];
     const uint gsh = ctz(uint(I[2]));
-    const int row0 = int(tg.x) * AF_R, t = tg.y;
+    const int row0 = int(tg.x) * R, t = tg.y;
     const uint q0 = tok_off[t], nq = min(tok_off[t + 1] - q0, 16u);
-    int rows[AF_R];
-    for (int q = 0; q < AF_R; q++) rows[q] = min(row0 + q, hidden - 1);
+    int rows[R];
+    for (int q = 0; q < R; q++) rows[q] = min(row0 + q, hidden - 1);
     for (uint j = sg; j < nq; j += 8) {
         const uint r = tok_routes[q0 + j];
         device const ExpertAffine& e = ea[min(rexp[r], uint(I[3] - 1))];
         device const ushort* ar = a + (ulong)r * inter;
-        float acc[AF_R];
-        for (int q = 0; q < AF_R; q++) acc[q] = 0.0f;
+        float acc[R];
+        for (int q = 0; q < R; q++) acc[q] = 0.0f;
         for (int c = int(lane) * 16; c < inter; c += 512) {
             float xv[16];
             for (int i = 0; i < 16; i++) xv[i] = b2f(ar[c + i]);
-            for (int q = 0; q < AF_R; q++) {
+            for (int q = 0; q < R; q++) {
                 float dv[16];
                 aff_load16<BITS>(e.dw, e.ds, e.db, uint(inter), gsh, uint(rows[q]), uint(c), dv);
                 for (int h = 0; h < 2; h++) {
@@ -872,21 +877,25 @@ kernel void moe_down_comb(device ushort* out [[buffer(0)]], device const ushort*
             }
         }
         const float wr = wts[r];
-        for (int q = 0; q < AF_R; q++) {
+        for (int q = 0; q < R; q++) {
             float v = simd_sum(acc[q]);
-            if (lane == 0) red[j * AF_R + q] = rb(rb(v) * wr);
+            if (lane == 0) red[j * R + q] = rb(rb(v) * wr);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0 || lane >= uint(AF_R) || row0 + int(lane) >= hidden) return;
+    if (sg != 0 || lane >= uint(R) || row0 + int(lane) >= hidden) return;
     float acc = 0.0f;
-    for (uint j = 0; j < nq; j++) acc += red[j * AF_R + lane];
+    for (uint j = 0; j < nq; j++) acc += red[j * R + lane];
     out[(ulong)t * hidden + row0 + lane] = f2b(acc);
 }
-template [[host_name("moe_down_comb4")]] kernel void moe_down_comb<4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
-template [[host_name("moe_down_comb5")]] kernel void moe_down_comb<5>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
-template [[host_name("moe_down_comb6")]] kernel void moe_down_comb<6>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
-template [[host_name("moe_down_comb8")]] kernel void moe_down_comb<8>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb4")]] kernel void moe_down_comb<4, 1>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb4_r4")]] kernel void moe_down_comb<4, 4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb5")]] kernel void moe_down_comb<5, 1>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb5_r4")]] kernel void moe_down_comb<5, 4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb6")]] kernel void moe_down_comb<6, 1>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb6_r4")]] kernel void moe_down_comb<6, 4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb8")]] kernel void moe_down_comb<8, 1>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+template [[host_name("moe_down_comb8_r4")]] kernel void moe_down_comb<8, 4>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
 
 
 // Prompt reading: grouped GEMM over all experts in one dispatch. Routes are
