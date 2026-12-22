@@ -588,6 +588,86 @@ template [[host_name("gemv_aff4_4")]] kernel void gemv_aff<4, 4>(device ushort*,
 template [[host_name("gemv_aff8_2")]] kernel void gemv_aff<8, 2>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
 template [[host_name("gemv_aff8_4")]] kernel void gemv_aff<8, 4>(device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint);
 
+// Several input rows (drafting checks), lean: the same per-row sums as
+// gemv_aff (blocks ks, ks+SK, ... in that order, an 8-term fma chain per
+// block per lane, then simd_sum and the SK partials in order), so each row
+// gets exactly the bits gemv_aff<BITS, 1> gives it alone; but RR output rows
+// per simdgroup (gemv_aff: 4), each lane's 8 inputs of a row in one 16-byte
+// load, and only the current pair of blocks' weight words in flight. The
+// fewer registers let more simdgroups run (on the M5 Max, 8 rows: dense
+// matrix time per token 11.5 -> 8.5 ms). I as gemv_aff. A threadgroup is G
+// row groups (RR rows each) × SK input splits; grid (ceil(m/(RR·G)),
+// ceil(n/NT)). x rows must start 16-byte aligned (k % 256 == 0 and the
+// buffer offset, host checked).
+template <int BITS, int NT, int RR>
+kernel void gemv_affv(device ushort* y [[buffer(0)]], device const ushort* x [[buffer(1)]], device const uint* w [[buffer(2)]],
+                      device const ushort* s [[buffer(3)]], device const ushort* bz [[buffer(4)]], IP, FP,
+                      uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[16 * RR * NT];
+    const int n = I[0], m = I[1], k = I[2], SK = I[5], G = I[6];
+    const int rg = int(sg) / SK, ks = int(sg) % SK;
+    const uint wpr = uint(k) * BITS / 32, gsh = ctz(uint(I[4])), gpr = uint(k) >> gsh;
+    const int row0 = (int(tg.x) * G + rg) * RR, t0 = int(tg.y) * NT, nn = min(NT, n - t0);
+    device const ushort* xs = x + (ulong)t0 * k;
+    int rows[RR];
+    for (int r = 0; r < RR; r++) rows[r] = min(row0 + r, m - 1);
+    float acc[RR][NT];
+    for (int r = 0; r < RR; r++)
+        for (int t = 0; t < NT; t++) acc[r][t] = 0.0f;
+    const int nb = k / 256;
+    for (int b = ks; b < nb; b += 2 * SK) {
+        const bool two = b + SK < nb;
+        AffRaw raw[2][RR];
+        for (int r = 0; r < RR; r++) raw[0][r] = aff_raw<BITS>(w, s, bz, wpr, gpr, gsh, rows[r], b * 256 + int(lane) * 8);
+        if (two)
+            for (int r = 0; r < RR; r++) raw[1][r] = aff_raw<BITS>(w, s, bz, wpr, gpr, gsh, rows[r], (b + SK) * 256 + int(lane) * 8);
+        for (int j = 0; j < 2; j++) {
+            if (j == 1 && !two) break;
+            float wv[RR][8];
+            for (int r = 0; r < RR; r++) aff_deq<BITS>(raw[j][r], wv[r]);
+            const int c = (b + j * SK) * 256 + int(lane) * 8;
+            for (int t = 0; t < NT; t++) {
+                // rows past the end re-read the last row and are never stored
+                const uint4 q = *((device const uint4*)(xs + (ulong)min(t, nn - 1) * k + c));
+                float xv[8];
+                xv[0] = as_type<float>(q.x << 16);
+                xv[1] = as_type<float>(q.x & 0xFFFF0000u);
+                xv[2] = as_type<float>(q.y << 16);
+                xv[3] = as_type<float>(q.y & 0xFFFF0000u);
+                xv[4] = as_type<float>(q.z << 16);
+                xv[5] = as_type<float>(q.z & 0xFFFF0000u);
+                xv[6] = as_type<float>(q.w << 16);
+                xv[7] = as_type<float>(q.w & 0xFFFF0000u);
+                for (int r = 0; r < RR; r++) {
+                    float a = 0.0f;
+                    for (int i = 0; i < 8; i++) a = fma(xv[i], wv[r][i], a);
+                    acc[r][t] += a;
+                }
+            }
+        }
+    }
+    for (int r = 0; r < RR; r++)
+        for (int t = 0; t < NT; t++) {
+            float v = simd_sum(acc[r][t]);
+            if (lane == 0) red[(int(sg) * RR + r) * NT + t] = v;
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks != 0) return;
+    for (int o = int(lane); o < RR * NT; o += 32) {
+        const int r = o / NT, t = o % NT;
+        if (row0 + r >= m || t >= nn) continue;
+        float v = 0.0f;
+        for (int q = 0; q < SK; q++) v += red[((rg * SK + q) * RR + r) * NT + t];
+        if (I[10] > 0) v = unary_chain(v, I[10], I + 11, F);
+        y[(ulong)(t0 + t) * m + row0 + r] = f2b(v);
+    }
+}
+#define AFV_ARGS (device ushort*, device const ushort*, device const uint*, device const ushort*, device const ushort*, constant int*, constant float*, uint2, uint, uint)
+template [[host_name("gemv_affv4_2")]] kernel void gemv_affv<4, 2, 2> AFV_ARGS;
+template [[host_name("gemv_affv4_4")]] kernel void gemv_affv<4, 4, 2> AFV_ARGS;
+template [[host_name("gemv_affv8_2")]] kernel void gemv_affv<8, 2, 2> AFV_ARGS;
+template [[host_name("gemv_affv8_4")]] kernel void gemv_affv<8, 4, 2> AFV_ARGS;
+
 // ---------------------------------------------------------------- MoE
 
 // Per-expert weight addresses (GPU addresses written by the host).
@@ -807,6 +887,7 @@ template [[host_name("moe_down_comb4")]] kernel void moe_down_comb<4>(device ush
 template [[host_name("moe_down_comb5")]] kernel void moe_down_comb<5>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
 template [[host_name("moe_down_comb6")]] kernel void moe_down_comb<6>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
 template [[host_name("moe_down_comb8")]] kernel void moe_down_comb<8>(device ushort*, device const ushort*, device const uint*, device const uint*, device const float*, device const uint*, device const ExpertAffine*, constant int*, uint2, uint, uint);
+
 
 // Prompt reading: grouped GEMM over all experts in one dispatch. Routes are
 // sorted by expert on the host; `tiles[t] = (expert, first sorted route,

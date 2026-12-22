@@ -937,3 +937,59 @@ fn prompt_sparse_attention_matches_the_host_choice() {
         }
     }
 }
+
+/// The lean several-row matrix-vector kernels (drafting checks) against
+/// gemv_aff, value by value: bit for bit at 2 to 17 rows, 4- and 8-bit,
+/// odd output counts, short and long inputs (including input splits with an
+/// odd number of blocks, so a last lone block), 1, 2 and 4 row groups per
+/// threadgroup, fused ops, and every row the same as that row alone (what
+/// MTP and DFlash2 checks rely on).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs macOS")]
+fn lean_multi_row_kernels_match_gemv_aff() {
+    use squatchserve_core::backend::*;
+    use squatchserve_core::numerics::f32_to_bf16_bits;
+    let be = squatchserve_metal::MetalBackend::new().expect("Metal GPU");
+    let mut seed = 57u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let bits_of = |t: &Tensor| -> Vec<u16> { be.to_host_f32(t).unwrap().iter().map(|&v| f32_to_bf16_bits(v)).collect() };
+    let mut cases = 0;
+    let shapes = [(7usize, 256usize, 8usize), (260, 8192, 8), (2049, 2048, 8), (512, 512, 8), (8192, 256, 8), (300, 2048, 4), (64, 4096, 4), (2048, 768, 8), (600, 1536, 8), (600, 1536, 4), (1024, 3328, 8), (8192, 768, 8), (2048, 4096, 8), (8192, 2048, 4)];
+    for (m, k, bits) in shapes {
+        let q: Vec<u8> = (0..m * k * bits / 8).map(|_| next() as u8).collect();
+        let sc: Vec<u16> = (0..m * k / 64).map(|_| f32_to_bf16_bits(0.002 + (next() % 100) as f32 * 2e-4)).collect();
+        let bi: Vec<u16> = (0..m * k / 64).map(|_| f32_to_bf16_bits(-0.1 + (next() % 100) as f32 * 2e-3)).collect();
+        let w = LinearWeight::Affine {
+            w: be.upload(HostData::U8(&q), &[m, k * bits / 8]).unwrap(),
+            scales: be.upload(HostData::Bf16(&sc), &[m, k / 64]).unwrap(),
+            biases: be.upload(HostData::Bf16(&bi), &[m, k / 64]).unwrap(),
+            bits,
+            group: 64,
+            out: m,
+            inp: k,
+        };
+        for n in [2usize, 3, 4, 5, 7, 8, 9, 17] {
+            let xs: Vec<u16> = (0..n * k).map(|_| f32_to_bf16_bits((next() % 2000) as f32 / 1000.0 - 1.0)).collect();
+            let x = be.upload(HostData::Bf16(&xs), &[n, k]).unwrap();
+            for (ops, g) in [&[][..], &[Unary::Scale(0.25), Unary::Silu][..]].into_iter().flat_map(|o| [1usize, 2, 4].map(|g| (o, g))) {
+                be.set_gemv_rows(g);
+                be.set_gemv_lean(false);
+                let old = bits_of(&be.linear_unary(&x, &w, ops).unwrap());
+                be.set_gemv_lean(true);
+                let new = bits_of(&be.linear_unary(&x, &w, ops).unwrap());
+                assert_eq!(old, new, "lean kernel differs: {m}x{k} {bits}-bit, {n} rows, {} ops, {g} row groups", ops.len());
+                for i in [0, n / 2, n - 1] {
+                    let xi = be.upload(HostData::Bf16(&xs[i * k..(i + 1) * k]), &[1, k]).unwrap();
+                    let alone = bits_of(&be.linear_unary(&xi, &w, ops).unwrap());
+                    assert_eq!(&new[i * m..(i + 1) * m], &alone[..], "row {i} of {n} differs from the row alone ({m}x{k} {bits}-bit)");
+                }
+                cases += 1;
+            }
+        }
+    }
+    be.set_gemv_rows(1);
+    assert_eq!(cases, shapes.len() * 8 * 2 * 3);
+}

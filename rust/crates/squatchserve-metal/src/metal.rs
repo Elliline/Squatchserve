@@ -29,7 +29,11 @@ const KERNELS: [&str; 30] = [
     "fill_zero", "copy_u16", "embedding", "strided_cols", "tile_cols", "rms_norm", "gated_rms_norm", "unary", "binary", "swiglu", "hc_mix",
     "hc_inject", "conv1d_causal", "conv_state_next", "deltanet_gates", "delta_rule_128", "rope", "mean_rows", "attention", "index_scores",
 ];
-const EXTRA_KERNELS: [&str; 26] = [
+const EXTRA_KERNELS: [&str; 30] = [
+    "gemv_affv4_2",
+    "gemv_affv4_4",
+    "gemv_affv8_2",
+    "gemv_affv8_4",
     "ple_gate",
     "argmax_rows",
     "attention_part",
@@ -280,7 +284,11 @@ pub struct MetalBackend {
     pub sparse_nax: std::sync::atomic::AtomicBool,
     /// SQUATCHSERVE_METAL_PROFILE=shapes: profile entries per kernel and grid.
     profile_shapes: bool,
-    gemv_rows: usize,
+    gemv_rows: std::sync::atomic::AtomicUsize,
+    /// Several input rows (drafting checks) take the lean matrix-vector
+    /// kernels (`gemv_affv`, the same bits); `SQUATCHSERVE_GEMV_LEAN=0`
+    /// goes back to `gemv_aff` for them.
+    gemv_lean: std::sync::atomic::AtomicBool,
     /// Which buffer arguments each kernel writes (bit i = buffer(i)), read
     /// from the kernel source: the concurrent encoder's dependency tracking.
     writes: HashMap<&'static str, u32>,
@@ -441,9 +449,10 @@ impl MetalBackend {
                     sparse_nax: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_SPARSE_NAX").map_or(true, |v| v.trim() != "0")),
                     prompt_topk: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_PROMPT_TOPK").map_or(true, |v| v.trim() != "0")),
                     wide_delta: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_METAL_WIDE_DELTA").map_or(true, |v| v.trim() != "0")),
+                    gemv_lean: std::sync::atomic::AtomicBool::new(std::env::var("SQUATCHSERVE_GEMV_LEAN").map(|v| v.trim() != "0").unwrap_or(true)),
                     // 1 row group per threadgroup: fastest on the Mac Studio (studio-speed-5:
                     // plain 95.0 -> 96.2 tok/s); every row's arithmetic is the same either way
-                    gemv_rows: std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+                    gemv_rows: std::sync::atomic::AtomicUsize::new(std::env::var("SQUATCHSERVE_GEMV_G").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1)),
                     writes,
                     concurrent: std::sync::atomic::AtomicBool::new(std::env::var_os("SQUATCHSERVE_METAL_SERIAL").is_none()),
                     nax: std::sync::atomic::AtomicBool::new(nax),
@@ -464,6 +473,18 @@ impl MetalBackend {
         let on = on && self.nax_built;
         self.nax.store(on, Ordering::Relaxed);
         on
+    }
+
+    /// Whether several input rows take the lean matrix-vector kernels
+    /// (tests and benchmarks compare them with `gemv_aff`).
+    pub fn set_gemv_lean(&self, on: bool) {
+        self.gemv_lean.store(on, Ordering::Relaxed);
+    }
+
+    /// Row groups per threadgroup in the affine matrix-vector kernels
+    /// (`SQUATCHSERVE_GEMV_G`; tests check every row's bits stay the same).
+    pub fn set_gemv_rows(&self, g: usize) {
+        self.gemv_rows.store(g, Ordering::Relaxed);
     }
 
     /// Let dispatches overlap (true) or run them one after another (tests:
@@ -886,7 +907,7 @@ impl MetalBackend {
                     while sk > lim {
                         sk /= 2;
                     }
-                    let g = self.gemv_rows.max(1).min(16 / sk).min(lim / sk).min(groups).max(1);
+                    let g = self.gemv_rows.load(Ordering::Relaxed).max(1).min(16 / sk).min(lim / sk).min(groups).max(1);
                     let tgs = groups.div_ceil(g);
                     // rows per threadgroup: the smallest variant that fits (a
                     // wider one keeps registers for rows it doesn't have);
@@ -908,6 +929,17 @@ impl MetalBackend {
                         _ => "gemv_aff8_8",
                     };
                     let ints = [ni, mi, ki, bi, gi, sk as i32, g as i32, 0, 0, 0, e0, e1, e2, e3, e4, v8];
+                    // several rows: the lean kernels (2 output rows per
+                    // simdgroup; 8 rows as two passes of 4), the same split
+                    // `sk` and so the same bits
+                    if n >= 2 && self.gemv_lean.load(Ordering::Relaxed) && self.buf(x)?.offset % 16 == 0 {
+                        let lnt = if n == 2 { 2 } else { 4 };
+                        let lname = if *bits == 4 { if lnt == 2 { "gemv_affv4_2" } else { "gemv_affv4_4" } } else if lnt == 2 { "gemv_affv8_2" } else { "gemv_affv8_4" };
+                        if self.pipes.get(lname).is_some_and(|p| p.1 >= 32 * sk * g) {
+                            self.dispatch(r, lname, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &fl, (m.div_ceil(2).div_ceil(g), n.div_ceil(lnt)), 32 * sk * g, &[])?;
+                            return Ok(fused);
+                        }
+                    }
                     self.dispatch(r, name, &[B::T(y), B::T(x), B::T(wt), B::T(scales), B::T(biases)], &ints, &fl, (tgs, n.div_ceil(nt)), 32 * sk * g, &[])?;
                     return Ok(fused);
                 }
